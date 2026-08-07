@@ -5,7 +5,7 @@ import type { StagedDelete, StagedPut, StagedWrite } from './types.js';
 
 export function normalizeWrite(write: StagedWrite): StagedWrite {
 	assertRecordKey(write);
-	if (write.swapRecord !== undefined && !isCid(write.swapRecord)) {
+	if (write.swapRecord !== undefined && write.swapRecord !== null && !isCid(write.swapRecord)) {
 		throw invalid(`Invalid swapRecord CID for ${write.collection}/${write.rkey}`);
 	}
 	if (write.action === 'delete') {

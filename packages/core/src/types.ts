@@ -53,7 +53,7 @@ export interface StagedPut {
 	rkey: AtprotoRecordKey;
 	record: Record<string, unknown>;
 	/** Compare-and-swap precondition for an existing record. */
-	swapRecord?: Cid;
+	swapRecord?: Cid | null;
 }
 
 export interface StagedDelete {
@@ -139,7 +139,7 @@ export interface PublicationQuery {
 }
 
 export interface AtprotoPutResult extends RepoRecordKey {
-	uri: CanonicalResourceUri | string;
+	uri: CanonicalResourceUri;
 	cid: Cid;
 }
 
@@ -175,7 +175,7 @@ export interface UploadBlobInput {
 
 export interface PutRecordInput extends RepoRecordKey {
 	record: Record<string, unknown>;
-	swapRecord?: Cid;
+	swapRecord?: Cid | null;
 	signal?: AbortSignal;
 }
 

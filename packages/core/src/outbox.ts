@@ -1,5 +1,5 @@
 import { isBlob } from '@atcute/lexicons/interfaces';
-import { isDid } from '@atcute/lexicons/syntax';
+import { isCanonicalResourceUri, isCid, isDid } from '@atcute/lexicons/syntax';
 import { OutboxError, throwIfAborted, toOutboxError } from './errors.js';
 import { materializeRecord } from './materialize.js';
 import { normalizeWrites } from './normalize.js';
@@ -148,6 +148,7 @@ export class AtprotoOutbox {
 		const digest = await sha256(blob);
 		const key = `sha256:${digest}` as const;
 		const mimeType = metadata.mimeType ?? (blob.type || 'application/octet-stream');
+		if (!mimeType.trim()) throw new TypeError('Blob MIME type must not be empty');
 		const stored = await this.#storage.putAsset({
 			key,
 			blob,
@@ -309,10 +310,24 @@ export class AtprotoOutbox {
 					targetDid: attempt.targetDid,
 					blobs: blobResults
 				});
-				await this.#validateRecord?.(materialized, {
-					targetDid: attempt.targetDid,
-					write
-				});
+				if (this.#validateRecord) {
+					try {
+						await this.#validateRecord(materialized, {
+							targetDid: attempt.targetDid,
+							write
+						});
+					} catch (cause) {
+						if (cause instanceof OutboxError) throw cause;
+						throw new OutboxError(
+							'invalid-record',
+							cause instanceof Error ? cause.message : 'Final record validation failed',
+							{
+								record: { collection: write.collection, rkey: write.rkey },
+								cause
+							}
+						);
+					}
+				}
 				this.#progress(options, {
 					attemptId,
 					phase: 'putting-record',
@@ -328,6 +343,12 @@ export class AtprotoOutbox {
 				if (write.swapRecord !== undefined) input.swapRecord = write.swapRecord;
 				if (options.signal !== undefined) input.signal = options.signal;
 				const result = await publisher.putRecord(input);
+				if (!isCanonicalResourceUri(result.uri) || !isCid(result.cid)) {
+					throw new OutboxError(
+						'publisher-error',
+						`Publisher returned an invalid URI or CID for ${write.collection}/${write.rkey}`
+					);
+				}
 				const stored: AtprotoPutResult = {
 					collection: write.collection,
 					rkey: write.rkey,

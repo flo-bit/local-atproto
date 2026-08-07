@@ -14,6 +14,9 @@ import {
 } from './model.js';
 
 const createdAt = new Date('2026-01-01T00:00:00.000Z');
+const notebookCid = `bafkrei${'a'.repeat(52)}`;
+const noteCid = `bafkrei${'b'.repeat(52)}`;
+const removedCid = `bafkrei${'c'.repeat(52)}`;
 
 function draft(): NotebookDraft {
 	const note = createNote(createdAt);
@@ -30,7 +33,7 @@ describe('Field Notes record planner', () => {
 	it('plans linked, actor-neutral notebook and note records', () => {
 		const writes = planWrites(draft());
 		expect(writes).toHaveLength(2);
-		expect(writes[0]).toMatchObject({
+		expect(writes[1]).toMatchObject({
 			action: 'put',
 			collection: NOTEBOOK_COLLECTION,
 			rkey: 'notebook',
@@ -39,7 +42,7 @@ describe('Field Notes record planner', () => {
 				notes: [{ $atprotoLocal: 'uri', collection: NOTE_COLLECTION, rkey: 'note-one' }]
 			}
 		});
-		expect(writes[1]).toMatchObject({
+		expect(writes[0]).toMatchObject({
 			action: 'put',
 			collection: NOTE_COLLECTION,
 			rkey: 'note-one',
@@ -63,19 +66,19 @@ describe('Field Notes record planner', () => {
 		const baseline: PublishedBaseline = {
 			targetDid: 'did:plc:alice',
 			records: new Map([
-				[JSON.stringify([NOTEBOOK_COLLECTION, 'notebook']), 'bafy-notebook'],
-				[JSON.stringify([NOTE_COLLECTION, 'note-one']), 'bafy-note'],
-				[JSON.stringify([NOTE_COLLECTION, 'removed']), 'bafy-removed']
+				[JSON.stringify([NOTEBOOK_COLLECTION, 'notebook']), notebookCid],
+				[JSON.stringify([NOTE_COLLECTION, 'note-one']), noteCid],
+				[JSON.stringify([NOTE_COLLECTION, 'removed']), removedCid]
 			])
 		};
 		const writes = planWrites(draft(), baseline);
-		expect(writes[0]).toMatchObject({ swapRecord: 'bafy-notebook' });
-		expect(writes[1]).toMatchObject({ swapRecord: 'bafy-note' });
+		expect(writes[0]).toMatchObject({ swapRecord: noteCid });
+		expect(writes[1]).toMatchObject({ swapRecord: notebookCid });
 		expect(writes[2]).toEqual({
 			action: 'delete',
 			collection: NOTE_COLLECTION,
 			rkey: 'removed',
-			swapRecord: 'bafy-removed'
+			swapRecord: removedCid
 		});
 	});
 
@@ -95,7 +98,7 @@ describe('Field Notes record planner', () => {
 					collection: NOTEBOOK_COLLECTION,
 					rkey: 'notebook',
 					uri: `at://did:plc:alice/${NOTEBOOK_COLLECTION}/notebook`,
-					cid: 'bafy-notebook'
+					cid: notebookCid
 				}
 			],
 			deletes: [],
@@ -104,7 +107,7 @@ describe('Field Notes record planner', () => {
 		const baseline = baselineFromResult(result);
 		expect(baseline.targetDid).toBe('did:plc:alice');
 		expect(baseline.records.get(JSON.stringify([NOTEBOOK_COLLECTION, 'notebook']))).toBe(
-			'bafy-notebook'
+			notebookCid
 		);
 	});
 

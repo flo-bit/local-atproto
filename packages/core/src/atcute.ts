@@ -36,7 +36,7 @@ export function createAtcutePublisher(options: AtcutePublisherOptions): RepoPubl
 				rkey: string;
 				record: Record<string, unknown>;
 				validate?: boolean;
-				swapRecord?: string;
+				swapRecord?: string | null;
 			} = {
 				repo: did,
 				collection: input.collection,

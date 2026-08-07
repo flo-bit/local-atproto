@@ -23,7 +23,7 @@ export function localUri(key: RepoRecordKey): LocalUriRef {
 }
 
 export function isLocalDidRef(value: unknown): value is LocalDidRef {
-	return isObject(value) && value.$atprotoLocal === 'did';
+	return isObject(value) && value.$atprotoLocal === 'did' && Object.keys(value).length === 1;
 }
 
 export function isLocalUriRef(value: unknown): value is LocalUriRef {
@@ -31,7 +31,8 @@ export function isLocalUriRef(value: unknown): value is LocalUriRef {
 		isObject(value) &&
 		value.$atprotoLocal === 'uri' &&
 		isNsid(value.collection) &&
-		isRecordKey(value.rkey)
+		isRecordKey(value.rkey) &&
+		Object.keys(value).length === 3
 	);
 }
 
@@ -45,7 +46,8 @@ export function isLocalBlobRef(value: unknown): value is LocalBlobRef {
 		value.mimeType.length > 0 &&
 		typeof value.size === 'number' &&
 		Number.isSafeInteger(value.size) &&
-		value.size >= 0
+		value.size >= 0 &&
+		Object.keys(value).length === 4
 	);
 }
 

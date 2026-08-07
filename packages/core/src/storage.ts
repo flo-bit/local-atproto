@@ -218,12 +218,9 @@ export class OutboxStorage {
 	async removeWorkspace(id: string): Promise<void> {
 		const tx = this.#db.transaction(['workspaces', 'writes'], 'readwrite');
 		await tx.objectStore('workspaces').delete([this.namespace, id]);
-		const writes = await tx.objectStore('writes').getAll();
-		for (const write of writes) {
-			if (write.namespace === this.namespace && write.workspaceId === id) {
-				await tx.objectStore('writes').delete(writeKey(write));
-			}
-		}
+		const writeStore = tx.objectStore('writes');
+		const writes = await writeStore.index('byWorkspace').getAll([this.namespace, id]);
+		for (const write of writes) await writeStore.delete(writeKey(write));
 		await tx.done;
 	}
 
@@ -256,16 +253,19 @@ export class OutboxStorage {
 						assetKey: ref.key
 					});
 				}
+				if (asset.size !== ref.size || asset.mimeType !== ref.mimeType) {
+					throw new OutboxError(
+						'invalid-record',
+						`Local asset metadata does not match ${ref.key}`,
+						{ assetKey: ref.key }
+					);
+				}
 			}
 		}
 
 		if (replace) {
-			const existing = await writeStore.getAll();
-			for (const write of existing) {
-				if (write.namespace === this.namespace && write.workspaceId === workspaceId) {
-					await writeStore.delete(writeKey(write));
-				}
-			}
+			const existing = await writeStore.index('byWorkspace').getAll([this.namespace, workspaceId]);
+			for (const write of existing) await writeStore.delete(writeKey(write));
 			workspace.nextSequence = 0;
 		}
 
@@ -296,9 +296,9 @@ export class OutboxStorage {
 	}
 
 	async listWrites(workspaceId: string): Promise<StagedWrite[]> {
-		const values = (await this.#db.getAll('writes'))
-			.filter((value) => value.namespace === this.namespace && value.workspaceId === workspaceId)
-			.sort((left, right) => left.sequence - right.sequence);
+		const values = (
+			await this.#db.getAllFromIndex('writes', 'byWorkspace', [this.namespace, workspaceId])
+		).sort((left, right) => left.sequence - right.sequence);
 		return values.map(publicWrite);
 	}
 
@@ -359,9 +359,11 @@ export class OutboxStorage {
 			createdAt: now,
 			updatedAt: now
 		};
-		const writes = await tx.objectStore('writes').getAll();
+		const writes = await tx
+			.objectStore('writes')
+			.index('byWorkspace')
+			.getAll([this.namespace, workspaceId]);
 		for (const write of writes) {
-			if (write.namespace !== this.namespace || write.workspaceId !== workspaceId) continue;
 			const snapshot: StoredAttemptWrite = {
 				...structuredClone(publicWrite(write)),
 				namespace: this.namespace,
@@ -411,9 +413,9 @@ export class OutboxStorage {
 	}
 
 	async listAttemptWrites(id: string): Promise<StoredAttemptWrite[]> {
-		return (await this.#db.getAll('attemptWrites'))
-			.filter((value) => value.namespace === this.namespace && value.attemptId === id)
-			.sort((left, right) => left.sequence - right.sequence);
+		return (
+			await this.#db.getAllFromIndex('attemptWrites', 'byAttempt', [this.namespace, id])
+		).sort((left, right) => left.sequence - right.sequence);
 	}
 
 	async putCheckpoint(
@@ -433,9 +435,7 @@ export class OutboxStorage {
 	}
 
 	async listCheckpoints(attemptId: string): Promise<StoredCheckpoint[]> {
-		return (await this.#db.getAll('checkpoints')).filter(
-			(value) => value.namespace === this.namespace && value.attemptId === attemptId
-		);
+		return this.#db.getAllFromIndex('checkpoints', 'byAttempt', [this.namespace, attemptId]);
 	}
 
 	async markWorkspacePublished(workspaceId: string): Promise<void> {
@@ -452,15 +452,13 @@ export class OutboxStorage {
 	async removePublication(id: string): Promise<void> {
 		const tx = this.#db.transaction(['attempts', 'attemptWrites', 'checkpoints'], 'readwrite');
 		await tx.objectStore('attempts').delete([this.namespace, id]);
-		for (const value of await tx.objectStore('attemptWrites').getAll()) {
-			if (value.namespace === this.namespace && value.attemptId === id) {
-				await tx.objectStore('attemptWrites').delete(attemptWriteKey(value));
-			}
+		const attemptWriteStore = tx.objectStore('attemptWrites');
+		for (const value of await attemptWriteStore.index('byAttempt').getAll([this.namespace, id])) {
+			await attemptWriteStore.delete(attemptWriteKey(value));
 		}
-		for (const value of await tx.objectStore('checkpoints').getAll()) {
-			if (value.namespace === this.namespace && value.attemptId === id) {
-				await tx.objectStore('checkpoints').delete(checkpointKey(value));
-			}
+		const checkpointStore = tx.objectStore('checkpoints');
+		for (const value of await checkpointStore.index('byAttempt').getAll([this.namespace, id])) {
+			await checkpointStore.delete(checkpointKey(value));
 		}
 		await tx.done;
 	}

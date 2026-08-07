@@ -176,10 +176,28 @@ describe('publication', () => {
 		outbox.close();
 	});
 
+	it('rejects malformed URI/CID results from custom publishers', async () => {
+		const outbox = await createOutbox({
+			namespace: 'test.publish',
+			databaseName: databaseName('publisher-result'),
+			broadcast: false
+		});
+		const workspace = await outbox.createWorkspace();
+		await outbox.stageWrites(workspace.id, [notebook('invalid publisher', 'one')]);
+		const attempt = await outbox.createPublication(workspace.id, { targetDid: DID });
+		const publisher = new FakePublisher();
+		publisher.putRecord = async () => ({ uri: 'not-an-at-uri', cid: 'not-a-cid' });
+		await expect(outbox.publish(attempt.id, publisher)).rejects.toMatchObject({
+			code: 'publisher-error'
+		});
+		expect((await outbox.getPublicationResult(attempt.id)).puts).toEqual([]);
+		outbox.close();
+	});
+
 	it('runs final record validation before the publisher', async () => {
 		const validate = vi.fn((record: Record<string, unknown>) => {
 			if (record.title === 'invalid') {
-				throw new OutboxError('invalid-record', 'Invalid title');
+				throw new Error('Invalid title');
 			}
 		});
 		const outbox = await createOutbox({

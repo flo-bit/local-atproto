@@ -104,7 +104,7 @@ await outbox.stageWrites(workspace.id, [
 ]);
 ```
 
-When editing data loaded from a PDS, pass its CID as `swapRecord` on a put/delete. The atcute adapter classifies failed compare-and-swap requests as `conflict`; merging is left to the application.
+When editing data loaded from a PDS, pass its CID as `swapRecord` on a put/delete. Use `swapRecord: null` on a put to require that the record does not exist yet. The atcute adapter classifies failed compare-and-swap requests as `conflict`; merging is left to the application.
 
 Writes are sequential and checkpointed in v1, not atomic. Puts run before deletes. A failed attempt can therefore be partially visible remotely, and `getPublicationResult(attempt.id)` reports completed operations.
 

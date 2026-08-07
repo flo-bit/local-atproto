@@ -103,12 +103,18 @@
 	}
 
 	function saveNow(): Promise<void> {
-		saveQueue = saveQueue.then(async () => {
-			if (!outbox || !workspace || !draft) return;
-			const baseline = await latestBaseline(outbox, workspace.id);
-			workspace = await outbox.replaceWrites(workspace.id, planWrites(draft, baseline));
-			localStatus = 'Saved in this browser';
-		});
+		if (saveTimer) {
+			clearTimeout(saveTimer);
+			saveTimer = undefined;
+		}
+		saveQueue = saveQueue
+			.catch(() => {})
+			.then(async () => {
+				if (!outbox || !workspace || !draft) return;
+				const baseline = await latestBaseline(outbox, workspace.id);
+				workspace = await outbox.replaceWrites(workspace.id, planWrites(draft, baseline));
+				localStatus = 'Saved in this browser';
+			});
 		return saveQueue.catch((cause) => {
 			error = message(cause);
 			localStatus = 'Local save failed';

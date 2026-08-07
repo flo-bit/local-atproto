@@ -39,7 +39,7 @@ describe('atcute publisher adapter', () => {
 			collection: 'test.atcute.note',
 			rkey: 'one',
 			record: { $type: 'test.atcute.note', text: 'hello' },
-			swapRecord: 'bafy-old'
+			swapRecord: `bafkrei${'b'.repeat(52)}`
 		});
 		await publisher.deleteRecord({ collection: 'test.atcute.note', rkey: 'old' });
 
@@ -55,7 +55,7 @@ describe('atcute publisher adapter', () => {
 				input: expect.objectContaining({
 					repo: DID,
 					validate: true,
-					swapRecord: 'bafy-old'
+					swapRecord: `bafkrei${'b'.repeat(52)}`
 				})
 			})
 		);

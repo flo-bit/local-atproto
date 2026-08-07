@@ -15,7 +15,7 @@ pnpm dev
 
 Open <http://127.0.0.1:5173>. Loopback OAuth is configured automatically.
 
-For a deployed static build, copy `.env.example` to `.env` and set `PUBLIC_ORIGIN` to the exact deployed origin:
+For a deployed static build, copy `.env.example` to `.env` and set `VITE_PUBLIC_ORIGIN` to the exact deployed origin:
 
 ```sh
 pnpm --filter field-notes build

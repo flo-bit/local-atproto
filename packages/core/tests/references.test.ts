@@ -6,7 +6,8 @@ import {
 	localDid,
 	localUri,
 	materializeRecord,
-	type LocalRecord
+	type LocalRecord,
+	type StagedPut
 } from '../src/index.js';
 import { databaseName, DID } from './helpers.js';
 
@@ -66,6 +67,13 @@ describe('local values', () => {
 			}
 		} satisfies LocalRecord<NoteRecord>;
 		expectTypeOf(value).toMatchTypeOf<LocalRecord<NoteRecord>>();
+		const staged: StagedPut = {
+			action: 'put',
+			collection: 'test.references.note',
+			rkey: 'typed',
+			record: value
+		};
+		expectTypeOf(staged.record).toEqualTypeOf<Record<string, unknown>>();
 	});
 
 	it('reports a missing uploaded blob during materialization', () => {

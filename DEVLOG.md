@@ -37,8 +37,10 @@ This file records implementation decisions and progress so work can resume safel
 - Added a Playwright browser test using real Chrome and IndexedDB. It edits a notebook, adds a local image, verifies staged records through the inspector, reloads, restores text/image state, and reaches the pre-OAuth login handoff without page exceptions.
 - Full checks/builds pass with zero Svelte diagnostics. The automated suite covers core, Svelte stores, Field Notes planning, browser persistence/UI, and cross-instance BroadcastChannel behavior.
 
-### Remaining release checklist
+### Final cleanup and verification
 
-1. Run the final formatting, check, test, build, and package-dry-run commands after cleanup.
-2. Review Git status/diff and commit the Field Notes/docs/hardening milestone.
-3. Do not push or publish; the repository must remain local as requested.
+- Added strict runtime validation for local placeholders, local asset metadata, swap CIDs (including create-only `swapRecord: null`), final publisher URIs/CIDs, and plain validator failures.
+- Switched hot storage paths to IndexedDB compound indexes and ordered Field Notes child puts before its root record to make partial publication less misleading.
+- Fixed the deployed OAuth-origin environment configuration, removed external font requests, and made local autosave recover after a failed save.
+- Final verification passed: formatting, TypeScript/Svelte checks (0 errors, 0 warnings), 21 core tests, 4 Svelte tests, 5 Field Notes planner tests, 1 real-browser Playwright test, all package/example builds, and dry-run package contents for both npm packages.
+- Package names were checked as available, but no package was published and no remote was pushed.

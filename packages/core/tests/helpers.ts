@@ -43,9 +43,11 @@ export class FakePublisher implements RepoPublisher {
 	async putRecord(input: PutRecordInput): Promise<{ uri: string; cid: string }> {
 		this.#maybeFail();
 		this.puts.push(structuredClone(input));
+		const alphabet = 'abcdefghijklmnopqrstuvwxyz234567';
+		const marker = alphabet[this.puts.length % alphabet.length] ?? 'a';
 		return {
 			uri: `at://${this.did}/${input.collection}/${input.rkey}`,
-			cid: `bafy-put-${this.puts.length}`
+			cid: `bafkrei${marker.repeat(52)}`
 		};
 	}
 

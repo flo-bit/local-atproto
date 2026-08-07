@@ -1,6 +1,6 @@
 # `@svelte-atproto/outbox`
 
-Thin Svelte readable stores for [`atproto-record-outbox`](../core/README.md). It does not own OAuth, UI, or publication policy.
+Thin Svelte readable stores for [`atproto-record-outbox`](https://www.npmjs.com/package/atproto-record-outbox). It does not own OAuth, UI, or publication policy.
 
 ## Install
 
@@ -46,7 +46,7 @@ Then bind a workspace and its staged writes:
 {#if $workspace.loading}
 	<p>Loading local workspace…</p>
 {:else if $workspace.error}
-	<p>{$workspace.error.message}</p>
+	<p>{String($workspace.error)}</p>
 {:else}
 	<p>Revision {$workspace.data?.revision}</p>
 	<pre>{JSON.stringify($writes.data, null, 2)}</pre>
@@ -80,4 +80,4 @@ Publication state and progress:
 
 `AsyncState` always keeps a correctly shaped `data` value and retains the last successful data if a refresh fails. Imports are SSR-safe; IndexedDB is only touched by the core when `createOutbox` is called.
 
-See [`examples/field-notes`](../../examples/field-notes) for OAuth handoff, editing, publication, retries, and continued updates.
+See the [Field Notes example](https://github.com/flo-bit/atproto-outbox/tree/main/examples/field-notes) for OAuth handoff, editing, publication, retries, and continued updates.

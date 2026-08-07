@@ -106,7 +106,7 @@ describe('Svelte stores', () => {
 			},
 			putRecord: async (input) => ({
 				uri: `at://did:plc:alice/${input.collection}/${input.rkey}`,
-				cid: 'bafy-result'
+				cid: `bafkrei${'a'.repeat(52)}`
 			}),
 			deleteRecord: async () => {}
 		});

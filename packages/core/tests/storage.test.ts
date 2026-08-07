@@ -106,6 +106,16 @@ describe('workspaces and IndexedDB storage', () => {
 				}
 			])
 		).rejects.toMatchObject({ code: 'missing-asset' });
+		await expect(
+			outbox.stageWrites(workspace.id, [
+				{
+					action: 'put',
+					collection,
+					rkey: 'wrong-metadata',
+					record: { image: { ...first, size: first.size + 1 } }
+				}
+			])
+		).rejects.toMatchObject({ code: 'invalid-record' });
 		outbox.close();
 	});
 
@@ -139,12 +149,34 @@ describe('workspaces and IndexedDB storage', () => {
 				link: localUri({ collection, rkey: 'other' })
 			}
 		});
+		await outbox.stageWrites(workspace.id, [
+			{
+				action: 'put',
+				collection,
+				rkey: 'create-only',
+				record: { text: 'new' },
+				swapRecord: null
+			}
+		]);
+		expect(await outbox.getWrite(workspace.id, { collection, rkey: 'create-only' })).toMatchObject({
+			swapRecord: null
+		});
 
 		await expect(
 			outbox.stageWrites(workspace.id, [
 				{ action: 'put', collection, rkey: 'float', record: { value: 1.5 } }
 			])
 		).rejects.toMatchObject({ code: 'invalid-record' });
+		await expect(
+			outbox.stageWrites(workspace.id, [
+				{
+					action: 'put',
+					collection,
+					rkey: 'placeholder',
+					record: { owner: { $atprotoLocal: 'did', extra: true } }
+				}
+			])
+		).rejects.toThrow(/Malformed local placeholder/);
 		await expect(
 			outbox.stageWrites(workspace.id, [
 				{

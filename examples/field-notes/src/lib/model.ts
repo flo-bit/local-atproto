@@ -84,9 +84,7 @@ export function planWrites(draft: NotebookDraft, baseline?: PublishedBaseline): 
 		createdAt: draft.createdAt,
 		updatedAt: draft.updatedAt
 	};
-	const writes: StagedWrite[] = [
-		put(NOTEBOOK_COLLECTION, draft.id, root, baselineCid(baseline, NOTEBOOK_COLLECTION, draft.id))
-	];
+	const writes: StagedWrite[] = [];
 	for (const note of draft.notes) {
 		const record: LocalRecord<NoteRecord> = {
 			$type: NOTE_COLLECTION,
@@ -100,6 +98,11 @@ export function planWrites(draft: NotebookDraft, baseline?: PublishedBaseline): 
 			put(NOTE_COLLECTION, note.id, record, baselineCid(baseline, NOTE_COLLECTION, note.id))
 		);
 	}
+	// Publish the root last so a partially completed first publication does not
+	// advertise note URIs before their records exist.
+	writes.push(
+		put(NOTEBOOK_COLLECTION, draft.id, root, baselineCid(baseline, NOTEBOOK_COLLECTION, draft.id))
+	);
 
 	if (baseline) {
 		const current = new Set(writes.map((write) => keyOf(write.collection, write.rkey)));
