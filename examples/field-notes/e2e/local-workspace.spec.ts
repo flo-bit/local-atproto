@@ -5,6 +5,23 @@ const pixel = Buffer.from(
 	'base64'
 );
 
+test('advertises record and image-upload OAuth scopes', async ({ request }) => {
+	const response = await request.get('/oauth-client-metadata.json');
+	expect(response.ok()).toBe(true);
+	const metadata = (await response.json()) as { scope: string };
+	const scopes = new Set(metadata.scope.split(' '));
+	for (const scope of [
+		'repo:dev.flo-bit.fieldNotesNotebook',
+		'repo:dev.flo-bit.fieldNotesNote',
+		'blob:image/png',
+		'blob:image/jpeg',
+		'blob:image/webp',
+		'blob:image/gif'
+	]) {
+		expect(scopes.has(scope), `missing OAuth scope ${scope}`).toBe(true);
+	}
+});
+
 test('canonicalizes localhost before origin-scoped data is created', async ({ page }) => {
 	await page.goto('http://localhost:4173/');
 	await expect(page).toHaveURL('http://127.0.0.1:4173/');

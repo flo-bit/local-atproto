@@ -11,7 +11,7 @@
 		type RepoPublisher,
 		type Workspace
 	} from 'atproto-record-outbox';
-	import { atproto } from '$lib/atproto.js';
+	import { atproto, FIELD_NOTES_IMAGE_MIME_TYPES } from '$lib/atproto.js';
 	import { ACTIVE_WORKSPACE_KEY, getOutbox } from '$lib/outbox.js';
 	import OutboxInspector from '$lib/OutboxInspector.svelte';
 	import {
@@ -28,6 +28,7 @@
 	} from '$lib/model.js';
 
 	const { user } = atproto;
+	const MAX_IMAGE_SIZE = 10_000_000;
 
 	let outbox = $state<AtprotoOutbox>();
 	let workspace = $state<Workspace>();
@@ -195,6 +196,10 @@
 		if (!file || !outbox || !draft) return;
 		error = undefined;
 		try {
+			if (!FIELD_NOTES_IMAGE_MIME_TYPES.some((mimeType) => mimeType === file.type)) {
+				throw new Error('Choose a PNG, JPEG, WebP, or GIF image');
+			}
+			if (file.size > MAX_IMAGE_SIZE) throw new Error('Images must be 10 MB or smaller');
 			const ref = await outbox.addBlob(file, { name: file.name });
 			note.image = ref;
 			touchNote(note);
@@ -481,7 +486,11 @@
 						<div class="note-actions">
 							<label class="text-button file-button">
 								{note.image ? 'Replace photo' : 'Add photo'}
-								<input type="file" accept="image/*" onchange={(event) => addImage(note, event)} />
+								<input
+									type="file"
+									accept={FIELD_NOTES_IMAGE_MIME_TYPES.join(',')}
+									onchange={(event) => addImage(note, event)}
+								/>
 							</label>
 							{#if note.image}
 								<button class="text-button" onclick={() => removeImage(note)}>Remove photo</button>

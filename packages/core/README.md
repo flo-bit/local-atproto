@@ -58,7 +58,7 @@ await outbox.markReady(workspace.id);
 // Start your OAuth flow. Keep workspace.id in the return URL or local state.
 ```
 
-After OAuth, ask the user to confirm the account. Do not publish automatically merely because a session exists.
+After OAuth, ask the user to confirm the account. Do not publish automatically merely because a session exists. The OAuth request must grant both the record collections and every blob MIME type the app can upload—for example, `repo:com.example.note blob:image/jpeg blob:image/png`. Otherwise `uploadBlob` fails with `ScopeMissingError` even when record writes are authorized.
 
 ```ts
 const attempt = await outbox.createPublication(workspace.id, {

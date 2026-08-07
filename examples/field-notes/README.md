@@ -27,13 +27,13 @@ pnpm --filter field-notes build
 - `localDid`, bidirectional `localUri` links, and explicit local blobs;
 - `replaceWrites` and reconstruction from ATProto-shaped staged records;
 - `@svelte-atproto/outbox` workspace/write stores;
-- `@svelte-atproto/oauth/browser` and the atcute publisher adapter;
+- `@svelte-atproto/oauth/browser` with explicit record and PNG/JPEG/WebP/GIF blob scopes, plus the atcute publisher adapter;
 - account confirmation, progress, durable checkpoints, forced failure, and retry;
 - a second publication with `swapRecord` updates and deletes;
 - direct readback through `com.atproto.repo.getRecord`;
 - an inspector showing the actual workspace and compacted writes.
 
-The custom lexicons live in [`lexicons/`](./lexicons). Collections are `dev.flo-bit.fieldNotesNotebook` and `dev.flo-bit.fieldNotesNote`.
+The custom lexicons live in [`lexicons/`](./lexicons). Collections are `dev.flo-bit.fieldNotesNotebook` and `dev.flo-bit.fieldNotesNote`. Attachments are limited locally to the lexicons' PNG, JPEG, WebP, and GIF types and 10 MB maximum before entering the outbox.
 
 The “Interrupt next publish” switch intentionally fails after one successful operation. Press Retry to verify that the completed operation is loaded from its IndexedDB checkpoint instead of repeated.
 
