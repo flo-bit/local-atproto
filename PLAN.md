@@ -194,23 +194,23 @@ export type Collection = `${string}.${string}.${string}`;
 export type Did = `did:${string}:${string}`;
 
 export interface RecordKey {
-  collection: Collection;
-  rkey: string;
+	collection: Collection;
+	rkey: string;
 }
 
 export interface LocalDidRef {
-  $atprotoLocal: 'did';
+	$atprotoLocal: 'did';
 }
 
 export interface LocalUriRef extends RecordKey {
-  $atprotoLocal: 'uri';
+	$atprotoLocal: 'uri';
 }
 
 export interface LocalBlobRef {
-  $atprotoLocal: 'blob';
-  key: `sha256:${string}`;
-  mimeType: string;
-  size: number;
+	$atprotoLocal: 'blob';
+	key: `sha256:${string}`;
+	mimeType: string;
+	size: number;
 }
 
 export type LocalPlaceholder = LocalDidRef | LocalUriRef | LocalBlobRef;
@@ -233,20 +233,20 @@ Staged writes:
 
 ```ts
 export interface StagedPut {
-  action: 'put';
-  collection: Collection;
-  rkey: string;
-  record: Record<string, unknown>;
-  /** CID precondition when editing a record loaded from a PDS. */
-  swapRecord?: string;
+	action: 'put';
+	collection: Collection;
+	rkey: string;
+	record: Record<string, unknown>;
+	/** CID precondition when editing a record loaded from a PDS. */
+	swapRecord?: string;
 }
 
 export interface StagedDelete {
-  action: 'delete';
-  collection: Collection;
-  rkey: string;
-  /** CID precondition when deleting a record loaded from a PDS. */
-  swapRecord?: string;
+	action: 'delete';
+	collection: Collection;
+	rkey: string;
+	/** CID precondition when deleting a record loaded from a PDS. */
+	swapRecord?: string;
 }
 
 export type StagedWrite = StagedPut | StagedDelete;
@@ -256,15 +256,15 @@ Workspace metadata is generic and intentionally small:
 
 ```ts
 export interface Workspace {
-  id: string;
-  namespace: string;
-  schemaVersion: number;
-  label?: string;
-  phase: 'editing' | 'ready';
-  revision: number;          // local storage revision, not a distributed clock
-  createdAt: number;
-  updatedAt: number;
-  lastPublishedAt?: number;
+	id: string;
+	namespace: string;
+	schemaVersion: number;
+	label?: string;
+	phase: 'editing' | 'ready';
+	revision: number; // local storage revision, not a distributed clock
+	createdAt: number;
+	updatedAt: number;
+	lastPublishedAt?: number;
 }
 ```
 
@@ -274,20 +274,14 @@ Publication attempts:
 
 ```ts
 export interface PublicationAttempt {
-  id: string;
-  workspaceId: string;
-  workspaceRevision: number;
-  targetDid: Did;
-  status:
-    | 'prepared'
-    | 'publishing'
-    | 'failed'
-    | 'conflict'
-    | 'succeeded'
-    | 'abandoned';
-  createdAt: number;
-  updatedAt: number;
-  error?: SerializedPublicationError;
+	id: string;
+	workspaceId: string;
+	workspaceRevision: number;
+	targetDid: Did;
+	status: 'prepared' | 'publishing' | 'failed' | 'conflict' | 'succeeded' | 'abandoned';
+	createdAt: number;
+	updatedAt: number;
+	error?: SerializedPublicationError;
 }
 ```
 
@@ -297,8 +291,8 @@ The intended shape is explicit rather than magical:
 
 ```ts
 const outbox = await createOutbox({
-  namespace: 'app.blento',
-  databaseName: 'atproto-record-outbox' // optional override
+	namespace: 'app.blento',
+	databaseName: 'atproto-record-outbox' // optional override
 });
 ```
 
@@ -389,30 +383,29 @@ The core package does not own authentication and does not require a specific ATP
 
 ```ts
 export interface RepoPublisher {
-  readonly did: Did;
+	readonly did: Did;
 
-  uploadBlob(input: {
-    blob: Blob;
-    mimeType: string;
-    signal?: AbortSignal;
-  }): Promise<AtprotoBlobRef>;
+	uploadBlob(input: {
+		blob: Blob;
+		mimeType: string;
+		signal?: AbortSignal;
+	}): Promise<AtprotoBlobRef>;
 
-  putRecord(input: {
-    collection: Collection;
-    rkey: string;
-    record: Record<string, unknown>;
-    swapRecord?: string;
-    signal?: AbortSignal;
-  }): Promise<{ uri: string; cid: string }>;
+	putRecord(input: {
+		collection: Collection;
+		rkey: string;
+		record: Record<string, unknown>;
+		swapRecord?: string;
+		signal?: AbortSignal;
+	}): Promise<{ uri: string; cid: string }>;
 
-  /** Missing records must be treated as an idempotent success. */
-  deleteRecord(input: {
-    collection: Collection;
-    rkey: string;
-    swapRecord?: string;
-    signal?: AbortSignal;
-  }): Promise<void>;
-
+	/** Missing records must be treated as an idempotent success. */
+	deleteRecord(input: {
+		collection: Collection;
+		rkey: string;
+		swapRecord?: string;
+		signal?: AbortSignal;
+	}): Promise<void>;
 }
 ```
 
@@ -506,7 +499,7 @@ The package should expose a `validateRecord` hook in its configuration so genera
 ### DID placeholder
 
 ```ts
-localDid()
+localDid();
 ```
 
 Materializes to the selected target DID string. It is for fields that explicitly contain the repo owner's DID.
@@ -514,7 +507,7 @@ Materializes to the selected target DID string. It is for fields that explicitly
 ### Weak URI placeholder
 
 ```ts
-localUri({ collection, rkey })
+localUri({ collection, rkey });
 ```
 
 Materializes to:
@@ -604,16 +597,16 @@ Errors should be structured rather than reduced to strings:
 
 ```ts
 export type PublicationErrorCode =
-  | 'wrong-account'
-  | 'auth-required'
-  | 'network'
-  | 'conflict'
-  | 'invalid-record'
-  | 'missing-asset'
-  | 'quota'
-  | 'aborted'
-  | 'publisher-error'
-  | 'storage-error';
+	| 'wrong-account'
+	| 'auth-required'
+	| 'network'
+	| 'conflict'
+	| 'invalid-record'
+	| 'missing-asset'
+	| 'quota'
+	| 'aborted'
+	| 'publisher-error'
+	| 'storage-error';
 ```
 
 Each serialized error includes a code, safe message, retryability, affected record/asset when applicable, and optional adapter-provided details.

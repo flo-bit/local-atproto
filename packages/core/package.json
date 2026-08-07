@@ -1,0 +1,46 @@
+{
+	"name": "atproto-record-outbox",
+	"version": "0.1.0",
+	"type": "module",
+	"license": "MIT",
+	"description": "IndexedDB-backed local staging and explicit publication for ATProto records",
+	"keywords": [
+		"atproto",
+		"indexeddb",
+		"offline",
+		"local-first",
+		"outbox"
+	],
+	"files": [
+		"dist"
+	],
+	"exports": {
+		".": {
+			"types": "./dist/index.d.mts",
+			"default": "./dist/index.mjs"
+		},
+		"./atcute": {
+			"types": "./dist/atcute.d.mts",
+			"default": "./dist/atcute.mjs"
+		}
+	},
+	"scripts": {
+		"build": "tsdown",
+		"check": "tsc --noEmit",
+		"test": "vitest",
+		"test:run": "vitest run"
+	},
+	"dependencies": {
+		"@atcute/atproto": "^4.0.4",
+		"@atcute/client": "^5.1.1",
+		"@atcute/lexicons": "^2.0.3",
+		"idb": "^8.0.3"
+	},
+	"devDependencies": {
+		"fake-indexeddb": "^6.2.5",
+		"tsdown": "^0.22.14"
+	},
+	"publishConfig": {
+		"access": "public"
+	}
+}
