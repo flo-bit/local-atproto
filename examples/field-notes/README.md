@@ -2,7 +2,7 @@
 
 A small but complete SvelteKit test application for ATProto Outbox.
 
-Users create a photo notebook before signing in. The app stores one notebook record, linked note records, and content-addressed images in IndexedDB. On Publish it survives browser OAuth, confirms the target DID, uploads an immutable snapshot, and supports interrupted-publication retry. A retained workspace can be edited and published again with CID preconditions and deletes.
+Users create a photo notebook before signing in. The app stores one notebook record, linked note records, and content-addressed images in IndexedDB. On Publish it survives browser OAuth, confirms the target DID, uploads an immutable snapshot, and restores interrupted publications after reload. A retained workspace can be edited and published again with CID preconditions and deletes scoped to that same target DID.
 
 ## Run
 
@@ -13,7 +13,7 @@ pnpm install
 pnpm dev
 ```
 
-Open <http://127.0.0.1:5173>. Loopback OAuth is configured automatically.
+Open **<http://127.0.0.1:5173> exactly as printed**. Loopback OAuth is configured automatically. Do not substitute `localhost`: IndexedDB is origin-scoped, while OAuth returns to `127.0.0.1`. Port 5173 is strict so Vite cannot silently choose a callback-incompatible port.
 
 For a deployed static build, copy `.env.example` to `.env` and set `VITE_PUBLIC_ORIGIN` to the exact deployed origin:
 

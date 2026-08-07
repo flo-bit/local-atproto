@@ -207,7 +207,7 @@ export class AtprotoOutbox {
 		if (this.#publishing.has(id)) {
 			throw new OutboxError('publisher-error', 'Cannot abandon an active publication');
 		}
-		const attempt = await this.#storage.updatePublication(id, 'abandoned');
+		const attempt = await this.#storage.abandonPublication(id);
 		this.#publicationChanged(attempt);
 		return attempt;
 	}
@@ -445,7 +445,11 @@ export class AtprotoOutbox {
 	}
 
 	#progress(options: PublishOptions, progress: PublicationProgress): void {
-		options.onProgress?.(progress);
+		try {
+			options.onProgress?.(progress);
+		} catch (error) {
+			reportListenerError(error);
+		}
 		this.#emit({ type: 'publication-progress', progress });
 	}
 
@@ -462,7 +466,13 @@ export class AtprotoOutbox {
 	}
 
 	#notify(event: OutboxEvent, broadcast: boolean): void {
-		for (const listener of this.#listeners) listener(event);
+		for (const listener of this.#listeners) {
+			try {
+				listener(event);
+			} catch (error) {
+				reportListenerError(error);
+			}
+		}
 		if (broadcast) this.#channel?.postMessage(event);
 	}
 }
@@ -497,6 +507,16 @@ function defaultId(): string {
 
 function channelName(databaseName: string, namespace: string): string {
 	return `atproto-outbox:${databaseName}:${namespace}`;
+}
+
+function reportListenerError(error: unknown): void {
+	const reporter = (globalThis as typeof globalThis & { reportError?: (error: unknown) => void })
+		.reportError;
+	try {
+		reporter?.call(globalThis, error);
+	} catch {
+		// Reporting must not turn a subscriber failure back into a mutation failure.
+	}
 }
 
 function isOutboxEvent(value: unknown): value is OutboxEvent {

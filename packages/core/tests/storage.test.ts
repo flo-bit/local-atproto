@@ -1,5 +1,5 @@
 import 'fake-indexeddb/auto';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createOutbox, localUri, type StagedWrite } from '../src/index.js';
 import { databaseName, DID } from './helpers.js';
 
@@ -214,6 +214,29 @@ describe('workspaces and IndexedDB storage', () => {
 		expect(attempt.workspaceRevision).not.toBe((await outbox.getWorkspace(workspace.id))?.revision);
 		// The immutable value itself is exercised by the publication tests.
 		outbox.close();
+	});
+
+	it('isolates subscriber failures from committed mutations and other listeners', async () => {
+		const reportError = vi.fn();
+		vi.stubGlobal('reportError', reportError);
+		const outbox = await createOutbox({
+			namespace: 'test.storage.events',
+			databaseName: databaseName('listener-errors'),
+			broadcast: false
+		});
+		const received = vi.fn();
+		outbox.subscribe(() => {
+			throw new Error('broken listener');
+		});
+		outbox.subscribe(received);
+		await expect(outbox.createWorkspace({ id: 'committed' })).resolves.toMatchObject({
+			id: 'committed'
+		});
+		expect(await outbox.getWorkspace('committed')).toBeDefined();
+		expect(received).toHaveBeenCalledOnce();
+		expect(reportError).toHaveBeenCalledOnce();
+		outbox.close();
+		vi.unstubAllGlobals();
 	});
 
 	it('broadcasts mutation events to another instance on the same origin', async () => {

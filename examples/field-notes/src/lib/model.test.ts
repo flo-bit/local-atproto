@@ -1,12 +1,14 @@
-import { describe, expect, it } from 'vitest';
-import type { PublicationResult } from 'atproto-record-outbox';
+import { describe, expect, it, vi } from 'vitest';
+import type { AtprotoOutbox, PublicationAttempt, PublicationResult } from 'atproto-record-outbox';
 import {
 	NOTEBOOK_COLLECTION,
 	NOTE_COLLECTION,
 	baselineFromResult,
 	createNote,
+	latestBaseline,
 	planWrites,
 	restoreDraft,
+	resumablePublication,
 	touchDraft,
 	touchNote,
 	type NotebookDraft,
@@ -71,7 +73,7 @@ describe('Field Notes record planner', () => {
 				[JSON.stringify([NOTE_COLLECTION, 'removed']), removedCid]
 			])
 		};
-		const writes = planWrites(draft(), baseline);
+		const writes = planWrites(draft(), baseline, 'did:plc:alice');
 		expect(writes[0]).toMatchObject({ swapRecord: noteCid });
 		expect(writes[1]).toMatchObject({ swapRecord: notebookCid });
 		expect(writes[2]).toEqual({
@@ -80,6 +82,19 @@ describe('Field Notes record planner', () => {
 			rkey: 'removed',
 			swapRecord: removedCid
 		});
+	});
+
+	it('does not carry another repo’s CIDs or deletes into a publication plan', () => {
+		const baseline: PublishedBaseline = {
+			targetDid: 'did:plc:alice',
+			records: new Map([
+				[JSON.stringify([NOTEBOOK_COLLECTION, 'notebook']), notebookCid],
+				[JSON.stringify([NOTE_COLLECTION, 'removed']), removedCid]
+			])
+		};
+		const writes = planWrites(draft(), baseline, 'did:plc:bob');
+		expect(writes).toHaveLength(2);
+		expect(writes.every((write) => write.swapRecord === undefined)).toBe(true);
 	});
 
 	it('derives a complete next baseline from publication results', () => {
@@ -109,6 +124,34 @@ describe('Field Notes record planner', () => {
 		expect(baseline.records.get(JSON.stringify([NOTEBOOK_COLLECTION, 'notebook']))).toBe(
 			notebookCid
 		);
+	});
+
+	it('recognizes durable attempts that can be resumed after reload', () => {
+		const attempt = (status: PublicationAttempt['status']): PublicationAttempt => ({
+			id: status,
+			workspaceId: 'workspace',
+			workspaceRevision: 1,
+			targetDid: 'did:plc:alice',
+			status,
+			createdAt: 1,
+			updatedAt: 1
+		});
+		expect(
+			resumablePublication([attempt('succeeded'), attempt('abandoned'), attempt('publishing')])
+				?.status
+		).toBe('publishing');
+		expect(resumablePublication([attempt('succeeded'), attempt('abandoned')])).toBeUndefined();
+	});
+
+	it('loads baselines only for the confirmed target repo', async () => {
+		const listPublications = vi.fn().mockResolvedValue([]);
+		const outbox = { listPublications } as unknown as AtprotoOutbox;
+		await latestBaseline(outbox, 'workspace', 'did:plc:bob');
+		expect(listPublications).toHaveBeenCalledWith({
+			workspaceId: 'workspace',
+			targetDid: 'did:plc:bob',
+			status: 'succeeded'
+		});
 	});
 
 	it('updates timestamps explicitly rather than during publication', () => {

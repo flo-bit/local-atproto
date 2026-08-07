@@ -395,6 +395,24 @@ export class OutboxStorage {
 			.map(publicAttempt);
 	}
 
+	async abandonPublication(id: string): Promise<PublicationAttempt> {
+		const tx = this.#db.transaction('attempts', 'readwrite');
+		const attempt = await tx.store.get([this.namespace, id]);
+		if (!attempt) throw publicationMissing(id);
+		if (attempt.status === 'succeeded') {
+			throw new OutboxError(
+				'publisher-error',
+				'Cannot abandon a publication that already succeeded'
+			);
+		}
+		attempt.status = 'abandoned';
+		attempt.updatedAt = this.#now();
+		delete attempt.error;
+		await tx.store.put(attempt);
+		await tx.done;
+		return publicAttempt(attempt);
+	}
+
 	async updatePublication(
 		id: string,
 		status: PublicationStatus,

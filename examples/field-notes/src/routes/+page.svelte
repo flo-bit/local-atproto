@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
 	import type { Client } from '@atcute/client';
+	import type { Did } from '@atcute/lexicons';
 	import { createAtcutePublisher } from 'atproto-record-outbox/atcute';
 	import {
 		OutboxError,
@@ -19,6 +20,7 @@
 		latestBaseline,
 		planWrites,
 		restoreDraft,
+		resumablePublication,
 		touchDraft,
 		touchNote,
 		type NotebookDraft,
@@ -43,14 +45,26 @@
 	let failAfterFirstOperation = $state(false);
 	let readback = $state<unknown[]>();
 	let previews = $state<Record<string, string>>({});
-	let saveTimer: ReturnType<typeof setTimeout> | undefined;
-	let saveQueue = Promise.resolve();
+	let saveRequested = false;
+	let saveLoop: Promise<void> | undefined;
+	let restoredPublicationKey = '';
 
 	$effect(() => {
-		if ($user.isLoggedIn && workspace?.phase === 'ready' && !publishing) {
-			showLogin = false;
-			showConfirmation = true;
+		const did = $user.did;
+		const currentWorkspace = workspace;
+		if (!$user.isLoggedIn || !did || !currentWorkspace || publishing) {
+			if (!$user.isLoggedIn) {
+				restoredPublicationKey = '';
+				failedAttemptId = undefined;
+				result = undefined;
+			}
+			return;
 		}
+		showLogin = false;
+		const key = `${currentWorkspace.id}:${did}`;
+		if (restoredPublicationKey === key) return;
+		restoredPublicationKey = key;
+		void restoreAccountPublications(currentWorkspace, did, key);
 	});
 
 	onMount(() => {
@@ -64,7 +78,6 @@
 	});
 
 	onDestroy(() => {
-		if (saveTimer) clearTimeout(saveTimer);
 		for (const url of Object.values(previews)) URL.revokeObjectURL(url);
 	});
 
@@ -85,41 +98,74 @@
 			await saveNow();
 		}
 		await loadPreviews();
-		const [published] = await outbox.listPublications({
-			workspaceId: workspace.id,
-			status: 'succeeded'
-		});
-		if (published) result = await outbox.getPublicationResult(published.id);
 		localStatus = 'Saved in this browser';
 		loading = false;
 	}
 
+	async function restoreAccountPublications(
+		currentWorkspace: Workspace,
+		targetDid: Did,
+		key: string
+	) {
+		if (!outbox) return;
+		try {
+			const attempts = await outbox.listPublications({
+				workspaceId: currentWorkspace.id,
+				targetDid
+			});
+			if (restoredPublicationKey !== key) return;
+			const resumable = resumablePublication(attempts);
+			const succeeded = attempts.find((attempt) => attempt.status === 'succeeded');
+			const restoredResult = succeeded
+				? await outbox.getPublicationResult(succeeded.id)
+				: undefined;
+			if (restoredPublicationKey !== key) return;
+			failedAttemptId = resumable?.id;
+			result = restoredResult;
+			showConfirmation = currentWorkspace.phase === 'ready' && !resumable;
+		} catch (cause) {
+			if (restoredPublicationKey === key) error = message(cause);
+		}
+	}
+
 	function scheduleSave() {
 		localStatus = 'Saving locally…';
-		if (saveTimer) clearTimeout(saveTimer);
-		saveTimer = setTimeout(() => {
-			void saveNow();
-		}, 350);
+		// Start persistence in the same event turn. A debounce window can discard
+		// the final edit when the page reloads or navigates away.
+		void saveNow().catch(() => {});
 	}
 
 	function saveNow(): Promise<void> {
-		if (saveTimer) {
-			clearTimeout(saveTimer);
-			saveTimer = undefined;
-		}
-		saveQueue = saveQueue
-			.catch(() => {})
-			.then(async () => {
-				if (!outbox || !workspace || !draft) return;
-				const baseline = await latestBaseline(outbox, workspace.id);
-				workspace = await outbox.replaceWrites(workspace.id, planWrites(draft, baseline));
-				localStatus = 'Saved in this browser';
+		saveRequested = true;
+		if (!saveLoop) {
+			saveLoop = persistRequestedSaves().finally(() => {
+				saveLoop = undefined;
 			});
-		return saveQueue.catch((cause) => {
+		}
+		return saveLoop;
+	}
+
+	async function persistRequestedSaves(): Promise<void> {
+		try {
+			// Coalesce rapid input while still ensuring the newest state gets a turn
+			// after any write already in progress.
+			while (saveRequested) {
+				saveRequested = false;
+				if (!outbox || !workspace || !draft) continue;
+				const baseline = $user.did
+					? await latestBaseline(outbox, workspace.id, $user.did)
+					: undefined;
+				workspace = await outbox.replaceWrites(
+					workspace.id,
+					planWrites(draft, baseline, $user.did ?? undefined)
+				);
+				localStatus = 'Saved in this browser';
+			}
+		} catch (cause) {
 			error = message(cause);
 			localStatus = 'Local save failed';
 			throw cause;
-		});
+		}
 	}
 
 	function updateTitle(value: string) {
@@ -204,6 +250,18 @@
 		try {
 			await requestPublish();
 			await atproto.signup();
+		} catch (cause) {
+			error = message(cause);
+		}
+	}
+
+	async function signOut() {
+		error = undefined;
+		try {
+			await atproto.logout();
+			if (outbox && workspace && draft) {
+				workspace = await outbox.replaceWrites(workspace.id, planWrites(draft));
+			}
 		} catch (cause) {
 			error = message(cause);
 		}
@@ -367,7 +425,7 @@
 			<span>Checking account…</span>
 		{:else if $user.isLoggedIn}
 			<span class="did">{$user.did}</span>
-			<button class="text-button" onclick={() => atproto.logout()}>Sign out</button>
+			<button class="text-button" onclick={signOut}>Sign out</button>
 		{:else}
 			<span>Local mode</span>
 		{/if}

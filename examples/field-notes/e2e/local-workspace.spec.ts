@@ -5,6 +5,19 @@ const pixel = Buffer.from(
 	'base64'
 );
 
+test('canonicalizes localhost before origin-scoped data is created', async ({ page }) => {
+	await page.goto('http://localhost:4173/');
+	await expect(page).toHaveURL('http://127.0.0.1:4173/');
+});
+
+test('persists an edit when the page reloads immediately after input', async ({ page }) => {
+	await page.goto('/');
+	await expect(page.locator('.local-status')).toHaveText('Saved in this browser');
+	await page.locator('#notebook-title').fill('Last-second observation');
+	await page.reload();
+	await expect(page.locator('#notebook-title')).toHaveValue('Last-second observation');
+});
+
 test('creates, persists, and restores a linked photo notebook before login', async ({ page }) => {
 	const pageErrors: Error[] = [];
 	page.on('pageerror', (error) => pageErrors.push(error));

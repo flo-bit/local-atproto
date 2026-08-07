@@ -44,3 +44,14 @@ This file records implementation decisions and progress so work can resume safel
 - Fixed the deployed OAuth-origin environment configuration, removed external font requests, and made local autosave recover after a failed save.
 - Final verification passed: formatting, TypeScript/Svelte checks (0 errors, 0 warnings), 21 core tests, 4 Svelte tests, 5 Field Notes planner tests, 1 real-browser Playwright test, all package/example builds, and dry-run package contents for both npm packages.
 - Package names were checked as available, but no package was published and no remote was pushed.
+
+## 2026-08-07 — live-PDS diagnosis and review hardening
+
+- Reproduced publication against a dedicated Eurosky test account without storing its credentials. Direct PDS writes, a complete core outbox run with a real PNG blob, and the actual Field Notes browser OAuth flow all published successfully; all diagnostic records were deleted afterward.
+- Verified the durable browser path live: interrupted after the first remote put, reloaded the app, restored the failed attempt, retried from its checkpoint without repeating the completed put, and completed publication.
+- Canonicalized `localhost` to `127.0.0.1` before local data is created, made Vite port 5173 strict, and documented the exact loopback URL. This prevents OAuth from returning to a different IndexedDB origin or silently selected port.
+- Scoped Field Notes baselines to the confirmed target DID and added a second target check in the planner, preventing one repo's CIDs/deletes from entering another repo's write plan.
+- Restored prepared, publishing, failed, and conflicted attempts for the matching workspace/account after reload.
+- Preserved abort classification in the atcute adapter, isolated subscriber/progress callback exceptions, atomically rejected abandonment of successful attempts, and removed the edit debounce that could lose teardown-time edits.
+- Added regressions for cross-account planning, resumable-attempt selection, aborts, subscriber failures, successful-attempt abandonment, immediate reload persistence, and loopback-origin canonicalization.
+- Final verification passed: formatting, checks with 0 Svelte diagnostics, 24 core tests, 4 Svelte tests, 8 Field Notes planner tests, 3 Chrome/Playwright tests, all builds, and both package dry-runs.

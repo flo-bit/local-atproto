@@ -1,7 +1,7 @@
 import type {} from '@atcute/atproto';
 import { type Client, type FailedClientResponse } from '@atcute/client';
 import type { Did } from '@atcute/lexicons';
-import { OutboxError } from './errors.js';
+import { OutboxError, toOutboxError } from './errors.js';
 import type { RepoPublisher } from './types.js';
 
 export interface AtcutePublisherOptions {
@@ -119,13 +119,5 @@ function isMissingRecord(response: FailedClientResponse): boolean {
 }
 
 function networkError(error: unknown): OutboxError {
-	if (error instanceof OutboxError) return error;
-	return new OutboxError(
-		'network',
-		error instanceof Error ? error.message : 'Network request failed',
-		{
-			retryable: true,
-			cause: error
-		}
-	);
+	return toOutboxError(error, 'network');
 }

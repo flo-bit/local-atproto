@@ -83,6 +83,17 @@ describe('atcute publisher adapter', () => {
 		).rejects.toMatchObject({ code: 'conflict' });
 	});
 
+	it('preserves abort errors from the atcute client', async () => {
+		const post = vi.fn().mockRejectedValue(new DOMException('stopped', 'AbortError'));
+		const publisher = createAtcutePublisher({
+			did: DID,
+			client: { post } as unknown as Client
+		});
+		await expect(
+			publisher.uploadBlob({ blob: new Blob(['x']), mimeType: 'application/octet-stream' })
+		).rejects.toMatchObject({ code: 'aborted' });
+	});
+
 	it('treats deleting a missing record as idempotent success', async () => {
 		const post = vi.fn(async () =>
 			response({ error: 'RecordNotFound', message: 'record not found' }, false, 400)

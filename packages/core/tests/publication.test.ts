@@ -80,6 +80,23 @@ describe('publication', () => {
 		outbox.close();
 	});
 
+	it('does not abandon durable history after publication succeeds', async () => {
+		const outbox = await createOutbox({
+			namespace: 'test.publish',
+			databaseName: databaseName('abandon-succeeded'),
+			broadcast: false
+		});
+		const workspace = await outbox.createWorkspace();
+		await outbox.stageWrites(workspace.id, [notebook('published', 'one')]);
+		const attempt = await outbox.createPublication(workspace.id, { targetDid: DID });
+		await outbox.publish(attempt.id, new FakePublisher());
+		await expect(outbox.abandonPublication(attempt.id)).rejects.toMatchObject({
+			code: 'publisher-error'
+		});
+		expect(await outbox.getPublication(attempt.id)).toMatchObject({ status: 'succeeded' });
+		outbox.close();
+	});
+
 	it('publishes the frozen snapshot instead of newer workspace edits', async () => {
 		const outbox = await createOutbox({
 			namespace: 'test.publish',

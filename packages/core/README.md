@@ -92,7 +92,7 @@ try {
 }
 ```
 
-A publication attempt is permanently bound to `targetDid`. Passing a publisher for another DID fails before network access.
+A publication attempt is permanently bound to `targetDid`. Passing a publisher for another DID fails before network access. Successful attempts cannot subsequently be marked abandoned; use explicit history removal only when the application intentionally wants to discard their checkpoints.
 
 ### Updates, deletes, and conflicts
 
@@ -129,7 +129,7 @@ Throw `OutboxError` with `network`, `auth-required`, `conflict`, or another docu
 - Writes: `stageWrites`, `replaceWrites`, `getWrite`, `listWrites`, `removeWrite`.
 - Assets: `addBlob`, `getBlob`, `hasBlob`, `collectGarbage`, `requestPersistentStorage`.
 - Publication: `createPublication`, `publish`, `retryPublication`, `getPublicationResult`, `abandonPublication`, `removePublication`.
-- Reactivity: `subscribe` emits workspace, write, attempt, asset, and progress events, including changes from another tab through `BroadcastChannel`.
+- Reactivity: `subscribe` emits workspace, write, attempt, asset, and progress events, including changes from another tab through `BroadcastChannel`. Subscriber failures are reported through `globalThis.reportError` when available and do not turn committed mutations into rejected calls.
 
 ## Type-safe local records
 

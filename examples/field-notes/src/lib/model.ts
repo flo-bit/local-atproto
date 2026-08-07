@@ -8,6 +8,7 @@ import {
 	type AtprotoOutbox,
 	type LocalBlobRef,
 	type LocalRecord,
+	type PublicationAttempt,
 	type PublicationResult,
 	type StagedWrite
 } from 'atproto-record-outbox';
@@ -75,7 +76,12 @@ export function createNote(now = new Date()): NoteDraft {
 	};
 }
 
-export function planWrites(draft: NotebookDraft, baseline?: PublishedBaseline): StagedWrite[] {
+export function planWrites(
+	draft: NotebookDraft,
+	baseline?: PublishedBaseline,
+	targetDid?: Did
+): StagedWrite[] {
+	const applicableBaseline = baseline?.targetDid === targetDid ? baseline : undefined;
 	const root: LocalRecord<NotebookRecord> = {
 		$type: NOTEBOOK_COLLECTION,
 		title: draft.title.trim() || 'Untitled field notes',
@@ -95,18 +101,28 @@ export function planWrites(draft: NotebookDraft, baseline?: PublishedBaseline): 
 		};
 		if (note.image) record.image = note.image;
 		writes.push(
-			put(NOTE_COLLECTION, note.id, record, baselineCid(baseline, NOTE_COLLECTION, note.id))
+			put(
+				NOTE_COLLECTION,
+				note.id,
+				record,
+				baselineCid(applicableBaseline, NOTE_COLLECTION, note.id)
+			)
 		);
 	}
 	// Publish the root last so a partially completed first publication does not
 	// advertise note URIs before their records exist.
 	writes.push(
-		put(NOTEBOOK_COLLECTION, draft.id, root, baselineCid(baseline, NOTEBOOK_COLLECTION, draft.id))
+		put(
+			NOTEBOOK_COLLECTION,
+			draft.id,
+			root,
+			baselineCid(applicableBaseline, NOTEBOOK_COLLECTION, draft.id)
+		)
 	);
 
-	if (baseline) {
+	if (applicableBaseline) {
 		const current = new Set(writes.map((write) => keyOf(write.collection, write.rkey)));
-		for (const [key, cid] of baseline.records) {
+		for (const [key, cid] of applicableBaseline.records) {
 			if (current.has(key)) continue;
 			const parsed = parseKey(key);
 			if (!parsed) continue;
@@ -171,10 +187,27 @@ export function baselineFromResult(result: PublicationResult): PublishedBaseline
 
 export async function latestBaseline(
 	outbox: AtprotoOutbox,
-	workspaceId: string
+	workspaceId: string,
+	targetDid: Did
 ): Promise<PublishedBaseline | undefined> {
-	const [latest] = await outbox.listPublications({ workspaceId, status: 'succeeded' });
+	const [latest] = await outbox.listPublications({
+		workspaceId,
+		targetDid,
+		status: 'succeeded'
+	});
 	return latest ? baselineFromResult(await outbox.getPublicationResult(latest.id)) : undefined;
+}
+
+export function resumablePublication(
+	attempts: readonly PublicationAttempt[]
+): PublicationAttempt | undefined {
+	return attempts.find(
+		(attempt) =>
+			attempt.status === 'prepared' ||
+			attempt.status === 'publishing' ||
+			attempt.status === 'failed' ||
+			attempt.status === 'conflict'
+	);
 }
 
 export function touchDraft(draft: NotebookDraft, now = new Date()): void {
