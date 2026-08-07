@@ -8,7 +8,7 @@ ATProto Outbox is an IndexedDB-backed staging and publication layer for ATProto 
 
 - [`atproto-record-outbox`](./packages/core/README.md) — framework-neutral browser API and atcute publisher adapter.
 - [`@svelte-atproto/outbox`](./packages/svelte/README.md) — reactive Svelte stores over the core API.
-- [`Field Notes`](./examples/field-notes/README.md) — complete SvelteKit test application: anonymous photo-notebook editing, OAuth handoff, publication, updates/deletes, interruption, and retry.
+- [`Field Notes`](./examples/field-notes/README.md) — complete SvelteKit test application: anonymous photo-notebook editing, OAuth handoff, publication, updates/deletes, interruption/retry, and a public account notebook reader.
 
 ## Principles
 

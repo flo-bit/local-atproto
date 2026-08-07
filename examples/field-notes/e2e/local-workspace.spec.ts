@@ -22,6 +22,68 @@ test('advertises record and image-upload OAuth scopes', async ({ request }) => {
 	}
 });
 
+test('loads a public account notebook and its image from the PDS', async ({ page }) => {
+	const did = 'did:plc:viewer';
+	const notebookCollection = 'dev.flo-bit.fieldNotesNotebook';
+	const noteCollection = 'dev.flo-bit.fieldNotesNote';
+	const noteUri = `at://${did}/${noteCollection}/note-one`;
+	await page.route('https://slingshot.microcosm.blue/**', async (route) => {
+		await route.fulfill({
+			json: { did, handle: 'reader.example.com', pds: 'https://pds.viewer.test' }
+		});
+	});
+	await page.route('https://pds.viewer.test/**', async (route) => {
+		const url = new URL(route.request().url());
+		if (url.pathname.endsWith('com.atproto.sync.getBlob')) {
+			await route.fulfill({ body: pixel, contentType: 'image/png' });
+			return;
+		}
+		const collection = url.searchParams.get('collection');
+		const records =
+			collection === notebookCollection
+				? [
+						{
+							uri: `at://${did}/${notebookCollection}/notebook-one`,
+							cid: `bafkrei${'b'.repeat(52)}`,
+							value: {
+								$type: notebookCollection,
+								title: 'Public coast notes',
+								owner: did,
+								notes: [noteUri],
+								createdAt: '2026-08-07T10:00:00.000Z',
+								updatedAt: '2026-08-07T10:00:00.000Z'
+							}
+						}
+					]
+				: [
+						{
+							uri: noteUri,
+							cid: `bafkrei${'c'.repeat(52)}`,
+							value: {
+								$type: noteCollection,
+								notebook: `at://${did}/${notebookCollection}/notebook-one`,
+								text: 'Sea thrift between the rocks.',
+								image: {
+									$type: 'blob',
+									ref: { $link: `bafkrei${'a'.repeat(52)}` },
+									mimeType: 'image/png',
+									size: pixel.length
+								},
+								createdAt: '2026-08-07T10:00:00.000Z',
+								updatedAt: '2026-08-07T10:00:00.000Z'
+							}
+						}
+					];
+		await route.fulfill({ json: { records } });
+	});
+
+	await page.goto('/view?actor=reader.example.com');
+	await expect(page.getByRole('heading', { name: 'Public coast notes' })).toBeVisible();
+	await expect(page.getByText('Sea thrift between the rocks.')).toBeVisible();
+	await expect(page.locator('.remote-note img')).toBeVisible();
+	await expect(page.getByLabel('Loaded account')).toContainText('@reader.example.com');
+});
+
 test('canonicalizes localhost before origin-scoped data is created', async ({ page }) => {
 	await page.goto('http://localhost:4173/');
 	await expect(page).toHaveURL('http://127.0.0.1:4173/');

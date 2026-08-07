@@ -426,6 +426,7 @@
 		<strong>Field Notes</strong>
 	</a>
 	<div class="account">
+		<a class="nav-link" href="/view">Browse notebooks</a>
 		{#if $user.isInitializing}
 			<span>Checking account…</span>
 		{:else if $user.isLoggedIn}
