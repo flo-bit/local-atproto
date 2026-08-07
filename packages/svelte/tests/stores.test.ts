@@ -1,13 +1,12 @@
 import 'fake-indexeddb/auto';
 import { describe, expect, it } from 'vitest';
-import { createOutbox } from 'atproto-record-outbox';
+import { createOutbox, type AtprotoOutbox, type OutboxEvent } from 'atproto-record-outbox';
 import type { Readable } from 'svelte/store';
 import {
 	publicationProgressStore,
 	workspaceListStore,
 	workspaceStore,
-	writesStore,
-	type AsyncState
+	writesStore
 } from '../src/index.js';
 
 function databaseName(label: string): string {
@@ -115,8 +114,35 @@ describe('Svelte stores', () => {
 		outbox.close();
 	});
 
-	it('retains the last known shape when a query fails', () => {
-		const state: AsyncState<string[]> = { loading: false, data: [], error: new Error('failure') };
-		expect(state.data).toEqual([]);
+	it('retains the last successful data when a refresh fails', async () => {
+		let fail = false;
+		const listeners = new Set<(event: OutboxEvent) => void>();
+		const fake = {
+			async listWorkspaces() {
+				if (fail) throw new Error('refresh failed');
+				return [
+					{
+						id: 'one',
+						namespace: 'test.svelte',
+						schemaVersion: 1,
+						phase: 'editing' as const,
+						revision: 0,
+						createdAt: 1,
+						updatedAt: 1
+					}
+				];
+			},
+			subscribe(listener: (event: OutboxEvent) => void) {
+				listeners.add(listener);
+				return () => listeners.delete(listener);
+			}
+		} as unknown as AtprotoOutbox;
+		const store = workspaceListStore(fake);
+		await waitFor(store, (value) => !value.loading && value.data.length === 1);
+		fail = true;
+		for (const listener of listeners) listener({ type: 'workspace-changed', workspaceId: 'one' });
+		const failed = await waitFor(store, (value) => !value.loading && value.error !== undefined);
+		expect(failed.data).toHaveLength(1);
+		expect(failed.error).toBeInstanceOf(Error);
 	});
 });

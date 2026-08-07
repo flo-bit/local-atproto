@@ -176,6 +176,7 @@ export class AtprotoOutbox {
 	}
 
 	async requestPersistentStorage(): Promise<boolean> {
+		if (typeof navigator === 'undefined') return false;
 		return (await navigator.storage?.persist?.()) ?? false;
 	}
 

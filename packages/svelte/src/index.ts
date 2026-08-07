@@ -96,6 +96,7 @@ function queryStore<T>(
 	initial: T,
 	shouldReload: (event: OutboxEvent) => boolean
 ): Readable<AsyncState<T>> {
+	let latest = initial;
 	return readable<AsyncState<T>>({ loading: true, data: initial }, (set) => {
 		let active = true;
 		let request = 0;
@@ -103,9 +104,10 @@ function queryStore<T>(
 			const current = ++request;
 			try {
 				const data = await load();
+				latest = data;
 				if (active && current === request) set({ loading: false, data });
 			} catch (error) {
-				if (active && current === request) set({ loading: false, data: initial, error });
+				if (active && current === request) set({ loading: false, data: latest, error });
 			}
 		};
 		void refresh();

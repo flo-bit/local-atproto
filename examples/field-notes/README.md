@@ -1,0 +1,40 @@
+# Field Notes
+
+A small but complete SvelteKit test application for ATProto Outbox.
+
+Users create a photo notebook before signing in. The app stores one notebook record, linked note records, and content-addressed images in IndexedDB. On Publish it survives browser OAuth, confirms the target DID, uploads an immutable snapshot, and supports interrupted-publication retry. A retained workspace can be edited and published again with CID preconditions and deletes.
+
+## Run
+
+From the repository root:
+
+```sh
+pnpm install
+pnpm dev
+```
+
+Open <http://127.0.0.1:5173>. Loopback OAuth is configured automatically.
+
+For a deployed static build, copy `.env.example` to `.env` and set `PUBLIC_ORIGIN` to the exact deployed origin:
+
+```sh
+pnpm --filter field-notes build
+```
+
+## What it exercises
+
+- anonymous IndexedDB editing and reload restoration;
+- `localDid`, bidirectional `localUri` links, and explicit local blobs;
+- `replaceWrites` and reconstruction from ATProto-shaped staged records;
+- `@svelte-atproto/outbox` workspace/write stores;
+- `@svelte-atproto/oauth/browser` and the atcute publisher adapter;
+- account confirmation, progress, durable checkpoints, forced failure, and retry;
+- a second publication with `swapRecord` updates and deletes;
+- direct readback through `com.atproto.repo.getRecord`;
+- an inspector showing the actual workspace and compacted writes.
+
+The custom lexicons live in [`lexicons/`](./lexicons). Collections are `dev.flo-bit.fieldNotesNotebook` and `dev.flo-bit.fieldNotesNote`.
+
+The “Interrupt next publish” switch intentionally fails after one successful operation. Press Retry to verify that the completed operation is loaded from its IndexedDB checkpoint instead of repeated.
+
+This is an example/test application, not a production service or appview.

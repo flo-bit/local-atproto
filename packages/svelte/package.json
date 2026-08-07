@@ -3,6 +3,14 @@
 	"version": "0.1.0",
 	"type": "module",
 	"license": "MIT",
+	"author": "flo-bit",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/flo-bit/atproto-outbox.git",
+		"directory": "packages/svelte"
+	},
+	"homepage": "https://github.com/flo-bit/atproto-outbox/tree/main/packages/svelte#readme",
+	"bugs": "https://github.com/flo-bit/atproto-outbox/issues",
 	"description": "Svelte stores for atproto-record-outbox",
 	"keywords": [
 		"atproto",

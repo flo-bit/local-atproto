@@ -155,6 +155,17 @@ describe('workspaces and IndexedDB storage', () => {
 				}
 			])
 		).rejects.toThrow(/addBlob/);
+		await expect(
+			outbox.stageWrites(workspace.id, [
+				{
+					action: 'put',
+					collection,
+					rkey: 'bad-cid',
+					record: { text: 'hello' },
+					swapRecord: 'not-a-cid'
+				}
+			])
+		).rejects.toThrow(/Invalid swapRecord CID/);
 		outbox.close();
 	});
 
@@ -171,6 +182,25 @@ describe('workspaces and IndexedDB storage', () => {
 		expect(attempt.workspaceRevision).not.toBe((await outbox.getWorkspace(workspace.id))?.revision);
 		// The immutable value itself is exercised by the publication tests.
 		outbox.close();
+	});
+
+	it('broadcasts mutation events to another instance on the same origin', async () => {
+		const name = databaseName('broadcast');
+		const first = await createOutbox({ namespace: 'test.storage.events', databaseName: name });
+		const second = await createOutbox({ namespace: 'test.storage.events', databaseName: name });
+		const received = new Promise<string>((resolve, reject) => {
+			const timeout = setTimeout(() => reject(new Error('Broadcast event timed out')), 2_000);
+			const unsubscribe = second.subscribe((event) => {
+				if (event.type !== 'workspace-changed') return;
+				clearTimeout(timeout);
+				unsubscribe();
+				resolve(event.workspaceId);
+			});
+		});
+		await first.createWorkspace({ id: 'shared' });
+		await expect(received).resolves.toBe('shared');
+		first.close();
+		second.close();
 	});
 
 	it('collects assets only after no workspace or snapshot references them', async () => {

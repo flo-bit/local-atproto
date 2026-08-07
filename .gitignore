@@ -3,6 +3,8 @@ dist/
 build/
 .svelte-kit/
 coverage/
+playwright-report/
+test-results/
 .vite/
 *.tsbuildinfo
 .env

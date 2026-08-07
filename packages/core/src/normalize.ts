@@ -1,9 +1,13 @@
+import { isCid } from '@atcute/lexicons/syntax';
 import { OutboxError } from './errors.js';
 import { assertRecordKey, isLocalPlaceholder, isReservedLocalValue } from './references.js';
 import type { StagedDelete, StagedPut, StagedWrite } from './types.js';
 
 export function normalizeWrite(write: StagedWrite): StagedWrite {
 	assertRecordKey(write);
+	if (write.swapRecord !== undefined && !isCid(write.swapRecord)) {
+		throw invalid(`Invalid swapRecord CID for ${write.collection}/${write.rkey}`);
+	}
 	if (write.action === 'delete') {
 		const normalized: StagedDelete = {
 			action: 'delete',

@@ -1,0 +1,118 @@
+import { describe, expect, it } from 'vitest';
+import type { PublicationResult } from 'atproto-record-outbox';
+import {
+	NOTEBOOK_COLLECTION,
+	NOTE_COLLECTION,
+	baselineFromResult,
+	createNote,
+	planWrites,
+	restoreDraft,
+	touchDraft,
+	touchNote,
+	type NotebookDraft,
+	type PublishedBaseline
+} from './model.js';
+
+const createdAt = new Date('2026-01-01T00:00:00.000Z');
+
+function draft(): NotebookDraft {
+	const note = createNote(createdAt);
+	return {
+		id: 'notebook',
+		title: 'Coast walk',
+		createdAt: createdAt.toISOString(),
+		updatedAt: createdAt.toISOString(),
+		notes: [{ ...note, id: 'note-one', text: 'Windy.' }]
+	};
+}
+
+describe('Field Notes record planner', () => {
+	it('plans linked, actor-neutral notebook and note records', () => {
+		const writes = planWrites(draft());
+		expect(writes).toHaveLength(2);
+		expect(writes[0]).toMatchObject({
+			action: 'put',
+			collection: NOTEBOOK_COLLECTION,
+			rkey: 'notebook',
+			record: {
+				owner: { $atprotoLocal: 'did' },
+				notes: [{ $atprotoLocal: 'uri', collection: NOTE_COLLECTION, rkey: 'note-one' }]
+			}
+		});
+		expect(writes[1]).toMatchObject({
+			action: 'put',
+			collection: NOTE_COLLECTION,
+			rkey: 'note-one',
+			record: {
+				notebook: {
+					$atprotoLocal: 'uri',
+					collection: NOTEBOOK_COLLECTION,
+					rkey: 'notebook'
+				}
+			}
+		});
+	});
+
+	it('restores editor state from staged records', () => {
+		const original = draft();
+		const restored = restoreDraft(planWrites(original));
+		expect(restored).toEqual(original);
+	});
+
+	it('uses baseline CIDs for updates and deleted published notes', () => {
+		const baseline: PublishedBaseline = {
+			targetDid: 'did:plc:alice',
+			records: new Map([
+				[JSON.stringify([NOTEBOOK_COLLECTION, 'notebook']), 'bafy-notebook'],
+				[JSON.stringify([NOTE_COLLECTION, 'note-one']), 'bafy-note'],
+				[JSON.stringify([NOTE_COLLECTION, 'removed']), 'bafy-removed']
+			])
+		};
+		const writes = planWrites(draft(), baseline);
+		expect(writes[0]).toMatchObject({ swapRecord: 'bafy-notebook' });
+		expect(writes[1]).toMatchObject({ swapRecord: 'bafy-note' });
+		expect(writes[2]).toEqual({
+			action: 'delete',
+			collection: NOTE_COLLECTION,
+			rkey: 'removed',
+			swapRecord: 'bafy-removed'
+		});
+	});
+
+	it('derives a complete next baseline from publication results', () => {
+		const result = {
+			attempt: {
+				id: 'attempt',
+				workspaceId: 'workspace',
+				workspaceRevision: 1,
+				targetDid: 'did:plc:alice',
+				status: 'succeeded',
+				createdAt: 1,
+				updatedAt: 2
+			},
+			puts: [
+				{
+					collection: NOTEBOOK_COLLECTION,
+					rkey: 'notebook',
+					uri: `at://did:plc:alice/${NOTEBOOK_COLLECTION}/notebook`,
+					cid: 'bafy-notebook'
+				}
+			],
+			deletes: [],
+			blobs: []
+		} satisfies PublicationResult;
+		const baseline = baselineFromResult(result);
+		expect(baseline.targetDid).toBe('did:plc:alice');
+		expect(baseline.records.get(JSON.stringify([NOTEBOOK_COLLECTION, 'notebook']))).toBe(
+			'bafy-notebook'
+		);
+	});
+
+	it('updates timestamps explicitly rather than during publication', () => {
+		const value = draft();
+		touchDraft(value, new Date('2026-02-01T00:00:00.000Z'));
+		touchNote(value.notes[0]!, new Date('2026-02-02T00:00:00.000Z'));
+		expect(value.updatedAt).toBe('2026-02-01T00:00:00.000Z');
+		expect(value.notes[0]?.updatedAt).toBe('2026-02-02T00:00:00.000Z');
+	});
+});

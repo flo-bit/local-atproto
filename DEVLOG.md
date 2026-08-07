@@ -25,9 +25,20 @@ This file records implementation decisions and progress so work can resume safel
 - Added 23 passing useful tests across core and Svelte, including reload persistence, namespace isolation, blob dedupe, normalization, immutable snapshots, wrong-account rejection, materialization, interrupted publication/retry, conflicts, validation, atcute mapping, and reactive stores.
 - Kept the agreed scope cuts: local strong refs, automatic nested Blob ingestion, cross-tab publication leases, and `applyWrites` remain deferred.
 
-### Immediate next steps
+## 2026-08-07 — complete v1 and Field Notes
 
-1. Commit the tested core and Svelte vertical slice.
-2. Build Field Notes as the end-to-end SvelteKit browser-OAuth prototype.
-3. Add concise complete vanilla and Svelte package documentation.
-4. Harden, run the full suite/build, and do a cleanup/API review.
+- Built `examples/field-notes`, a static SvelteKit browser-OAuth app using `@svelte-atproto/oauth/browser`, the outbox's atcute publisher, and Svelte outbox stores.
+- Field Notes stores linked notebook/note records and local images, reconstructs its editor from staged writes after reload, confirms the target account, reports publication progress, can intentionally fail after one operation, retries from checkpoints, reads records back from the PDS, and plans CID-guarded updates/deletes for later publications.
+- Added custom `dev.flo-bit.fieldNotesNotebook` and `dev.flo-bit.fieldNotesNote` lexicons plus planner tests.
+- Added concise complete core/vanilla, Svelte, repository, and Field Notes documentation.
+- Added Changesets configuration, package metadata/licenses, CI, static production build, and package dry-run checks. Both proposed package names were available on npm when checked; nothing was published.
+- Hardened runtime validation (including CIDs), persistent-storage SSR behavior, Svelte store refresh behavior, and content-addressed asset retention.
+- Manually smoke-tested the built Field Notes app in headless Chrome through the DevTools protocol. It initialized IndexedDB, created/restored a notebook, rendered the editor and inspector, and reported “Saved in this browser” without page exceptions.
+- Added a Playwright browser test using real Chrome and IndexedDB. It edits a notebook, adds a local image, verifies staged records through the inspector, reloads, restores text/image state, and reaches the pre-OAuth login handoff without page exceptions.
+- Full checks/builds pass with zero Svelte diagnostics. The automated suite covers core, Svelte stores, Field Notes planning, browser persistence/UI, and cross-instance BroadcastChannel behavior.
+
+### Remaining release checklist
+
+1. Run the final formatting, check, test, build, and package-dry-run commands after cleanup.
+2. Review Git status/diff and commit the Field Notes/docs/hardening milestone.
+3. Do not push or publish; the repository must remain local as requested.

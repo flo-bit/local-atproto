@@ -1,6 +1,6 @@
 # ATProto Outbox — v1 plan
 
-Status: design plan; implementation has not started.
+Status: v1 implemented locally; packages are release-ready but intentionally not published.
 
 ## 1. Summary
 
@@ -920,8 +920,8 @@ Exit criterion: a visitor can build a photo notebook before login and publish it
 
 V1 is complete when:
 
-- the framework-neutral package is published and documented;
-- the Svelte wrapper is published and documented;
+- the framework-neutral package is buildable, packable, and documented;
+- the Svelte wrapper is buildable, packable, and documented;
 - all supported browsers can persist and restore workspaces containing records and blobs;
 - OAuth credentials never enter outbox storage;
 - account confirmation and DID matching are enforced;
