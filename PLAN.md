@@ -1,10 +1,10 @@
-# ATProto Outbox — v1 plan
+# local-atproto — v1 plan
 
-Status: v1 implemented locally; packages are release-ready but intentionally not published.
+Status: historical v1 plan, superseded by [PUBLICATION_SEMANTICS.md](./PUBLICATION_SEMANTICS.md). The review follow-up separates portable content from target plans and implements reconciliation, leases, preflight and optional atomic writes. Packages remain unpublished and do not maintain prototype compatibility; the dedicated live-PDS contract test passed on Eurosky. The original design below is retained as history, not the current API contract.
 
 ## 1. Summary
 
-ATProto Outbox is a browser-side, IndexedDB-backed staging layer for ATProto repository writes. It lets an application create complete ATProto-shaped records before a user is authenticated, retain them across reloads and OAuth redirects, and publish them after the user explicitly selects an account.
+local-atproto is a browser-side, IndexedDB-backed staging layer for ATProto repository writes. It lets an application create complete ATProto-shaped records before a user is authenticated, retain them across reloads and OAuth redirects, and publish them after the user explicitly selects an account.
 
 The core primitive is not an application-specific draft. It is a portable workspace containing compacted `put` and `delete` operations addressed by `(collection, rkey)`. Record values may contain local-only placeholders for:
 
@@ -14,10 +14,10 @@ The core primitive is not an application-specific draft. It is a portable worksp
 
 Publishing takes an immutable snapshot of a workspace, binds it to one target DID, resolves those placeholders, uploads blobs, and executes the repo writes with resumable checkpoints.
 
-The working repository/folder name is **ATProto Outbox**. Proposed package names are:
+The repository name is **local-atproto**, in folder `05-local-atproto`. Package names are:
 
-- `atproto-record-outbox` — framework-neutral browser package;
-- `@svelte-atproto/outbox` — thin Svelte wrapper.
+- `local-atproto` — framework-neutral browser package;
+- `@svelte-atproto/local` — thin Svelte wrapper.
 
 Package-name availability should be checked before the first release, but the product and API terminology below should remain usable regardless of the final npm names.
 
@@ -27,7 +27,7 @@ An ATProto application currently tends to require authentication or account crea
 
 Applications also repeatedly implement their own partial solutions using `localStorage`, IndexedDB, and ad hoc OAuth return handling. These implementations usually do not share behavior for blobs, retries, account selection, or multiple related records.
 
-ATProto Outbox should make this flow ordinary:
+local-atproto should make this flow ordinary:
 
 1. The application creates or edits ATProto-shaped records.
 2. The records and local assets are staged in IndexedDB.
@@ -157,13 +157,13 @@ A reference requiring both an AT URI and the target record CID. It creates a pub
 ## 7. Proposed repository structure
 
 ```text
-05-atproto-outbox/
+05-local-atproto/
 ├── PLAN.md
 ├── README.md
 ├── package.json
 ├── pnpm-workspace.yaml
 ├── packages/
-│   ├── core/                 # atproto-record-outbox
+│   ├── core/                 # local-atproto
 │   │   ├── src/
 │   │   │   ├── index.ts
 │   │   │   ├── outbox.ts
@@ -175,7 +175,7 @@ A reference requiring both an AT URI and the target record CID. It creates a pub
 │   │   │   ├── errors.ts
 │   │   │   └── types.ts
 │   │   └── tests/
-│   └── svelte/               # @svelte-atproto/outbox
+│   └── svelte/               # @svelte-atproto/local
 │       ├── src/
 │       └── tests/
 └── examples/
@@ -292,7 +292,7 @@ The intended shape is explicit rather than magical:
 ```ts
 const outbox = await createOutbox({
 	namespace: 'app.blento',
-	databaseName: 'atproto-record-outbox' // optional override
+	databaseName: 'local-atproto' // optional override
 });
 ```
 
@@ -420,7 +420,7 @@ V1 executes `putRecord`/`deleteRecord` calls and checkpoints them individually. 
 
 ## 11. IndexedDB schema
 
-Database name defaults to `atproto-record-outbox`. All rows include `namespace` so independent consumers on the same origin cannot see each other's data through the package API.
+Database name defaults to `local-atproto`. All rows include `namespace` so independent consumers on the same origin cannot see each other's data through the package API.
 
 Object stores:
 
@@ -474,9 +474,9 @@ Checkpoint kinds include:
 - `put` — record key to resulting URI/CID;
 - `delete` — completed deletion.
 
-### Schema migration policy
+### Storage policy
 
-IndexedDB upgrades must be forward-only, transactional, and covered by migration tests. Unsupported future database versions should fail without deleting data. Application record-schema migration is left to the application in v1.
+The unpublished prototype initializes a complete fresh schema; there are no compatibility migrations. Old local development databases must be cleared explicitly. Unsupported future database versions fail without deleting data. Application record schemas remain application-owned.
 
 ## 12. Record normalization
 
@@ -659,7 +659,7 @@ V1 does not coordinate concurrent publication across tabs. An in-process guard p
 
 ## 21. Svelte wrapper
 
-`@svelte-atproto/outbox` should remain thin and should not depend on `@svelte-atproto/oauth`.
+`@svelte-atproto/local` should remain thin and should not depend on `@svelte-atproto/oauth`.
 
 It provides Svelte-readable views over core subscriptions, for example:
 

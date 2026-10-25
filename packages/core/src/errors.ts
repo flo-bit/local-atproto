@@ -22,7 +22,8 @@ export class OutboxError extends Error {
 		this.name = 'OutboxError';
 		this.code = code;
 		this.retryable = options.retryable ?? false;
-		if (options.record !== undefined) this.record = options.record;
+		if (options.record !== undefined)
+			this.record = { collection: options.record.collection, rkey: options.record.rkey };
 		if (options.assetKey !== undefined) this.assetKey = options.assetKey;
 		if (options.details !== undefined) this.details = options.details;
 	}
@@ -35,7 +36,13 @@ export class OutboxError extends Error {
 		};
 		if (this.record !== undefined) result.record = this.record;
 		if (this.assetKey !== undefined) result.assetKey = this.assetKey;
-		if (this.details !== undefined) result.details = this.details;
+		if (this.details !== undefined) {
+			try {
+				result.details = structuredClone(this.details);
+			} catch {
+				/* Adapter details must never prevent durable error recording. */
+			}
+		}
 		return result;
 	}
 }
@@ -55,7 +62,7 @@ export function toOutboxError(error: unknown, fallbackCode: PublicationErrorCode
 		});
 	}
 	const message = error instanceof Error ? error.message : String(error);
-	return new OutboxError(fallbackCode, message || 'ATProto outbox operation failed', {
+	return new OutboxError(fallbackCode, message || 'local-atproto operation failed', {
 		retryable: fallbackCode === 'network' || fallbackCode === 'storage-error',
 		cause: error
 	});
@@ -63,22 +70,27 @@ export function toOutboxError(error: unknown, fallbackCode: PublicationErrorCode
 
 export function isAbortError(error: unknown): boolean {
 	return (
-		(error instanceof DOMException && error.name === 'AbortError') ||
+		(typeof DOMException !== 'undefined' &&
+			error instanceof DOMException &&
+			error.name === 'AbortError') ||
 		(error instanceof Error && error.name === 'AbortError')
 	);
 }
 
 export function isQuotaError(error: unknown): boolean {
 	return (
-		(error instanceof DOMException && error.name === 'QuotaExceededError') ||
+		(typeof DOMException !== 'undefined' &&
+			error instanceof DOMException &&
+			error.name === 'QuotaExceededError') ||
 		(error instanceof Error && error.name === 'QuotaExceededError')
 	);
 }
 
 export function throwIfAborted(signal?: AbortSignal): void {
 	if (signal?.aborted) {
-		throw signal.reason instanceof Error
-			? signal.reason
-			: new DOMException('Publication was aborted', 'AbortError');
+		throw new OutboxError('aborted', 'Publication was aborted', {
+			retryable: true,
+			cause: signal.reason
+		});
 	}
 }

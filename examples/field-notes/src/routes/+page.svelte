@@ -2,18 +2,23 @@
 	import { onDestroy, onMount } from 'svelte';
 	import type { Client } from '@atcute/client';
 	import type { Did } from '@atcute/lexicons';
-	import { createAtcutePublisher } from 'atproto-record-outbox/atcute';
+	import { createAtcutePublisher } from 'local-atproto/atcute';
+	import { loadMiniDoc } from '@svelte-atproto/oauth/helper';
 	import {
 		OutboxError,
 		type AtprotoOutbox,
+		type PublicationAttempt,
+		type PublicationPreview,
+		type StagedWrite,
 		type PublicationProgress,
 		type PublicationResult,
 		type RepoPublisher,
 		type Workspace
-	} from 'atproto-record-outbox';
+	} from 'local-atproto';
 	import { atproto, FIELD_NOTES_IMAGE_MIME_TYPES } from '$lib/atproto.js';
 	import { ACTIVE_WORKSPACE_KEY, getOutbox } from '$lib/outbox.js';
 	import OutboxInspector from '$lib/OutboxInspector.svelte';
+	import { validateDraft } from '$lib/validation.js';
 	import {
 		createNotebook,
 		createNote,
@@ -29,6 +34,8 @@
 
 	const { user } = atproto;
 	const MAX_IMAGE_SIZE = 10_000_000;
+	const STORAGE_LIFECYCLE_MESSAGE =
+		'Browser storage was upgraded or blocked by another tab. Close other tabs and reload; do not publish until your local save succeeds.';
 
 	let outbox = $state<AtprotoOutbox>();
 	let workspace = $state<Workspace>();
@@ -43,20 +50,36 @@
 	let progress = $state<PublicationProgress>();
 	let result = $state<PublicationResult>();
 	let failedAttemptId = $state<string>();
+	let failedAttempt = $state<PublicationAttempt>();
+	let preparedPlan = $state<{
+		targetDid: Did;
+		handle?: string;
+		revision: number;
+		writes: StagedWrite[];
+		preview: PublicationPreview;
+	}>();
+	let rebaseDid: Did | undefined;
 	let failAfterFirstOperation = $state(false);
 	let readback = $state<unknown[]>();
 	let previews = $state<Record<string, string>>({});
 	let saveRequested = false;
 	let saveLoop: Promise<void> | undefined;
 	let restoredPublicationKey = '';
+	let alive = true;
+	let unsubscribeOutbox: (() => void) | undefined;
 
 	$effect(() => {
 		const did = $user.did;
 		const currentWorkspace = workspace;
+		if (loading || !draft) return;
 		if (!$user.isLoggedIn || !did || !currentWorkspace || publishing) {
 			if (!$user.isLoggedIn) {
 				restoredPublicationKey = '';
 				failedAttemptId = undefined;
+				failedAttempt = undefined;
+				preparedPlan = undefined;
+				showConfirmation = false;
+				rebaseDid = undefined;
 				result = undefined;
 			}
 			return;
@@ -79,11 +102,21 @@
 	});
 
 	onDestroy(() => {
+		alive = false;
+		unsubscribeOutbox?.();
 		for (const url of Object.values(previews)) URL.revokeObjectURL(url);
 	});
 
 	async function initialize() {
-		outbox = await getOutbox();
+		outbox = await getOutbox(() => {
+			if (alive) error = STORAGE_LIFECYCLE_MESSAGE;
+		});
+		if (!alive) return;
+		if (error === STORAGE_LIFECYCLE_MESSAGE) error = undefined;
+		unsubscribeOutbox = outbox.subscribe((event) => {
+			if (event.type === 'storage-closed' || event.type === 'storage-blocked')
+				error = STORAGE_LIFECYCLE_MESSAGE;
+		});
 		const remembered = localStorage.getItem(ACTIVE_WORKSPACE_KEY);
 		workspace = remembered ? await outbox.getWorkspace(remembered) : undefined;
 		if (!workspace) [workspace] = await outbox.listWorkspaces();
@@ -96,7 +129,7 @@
 		if (!draft) {
 			draft = createNotebook();
 			draft.notes.push(createNote());
-			await saveNow();
+			await saveNow(true);
 		}
 		await loadPreviews();
 		localStatus = 'Saved in this browser';
@@ -122,8 +155,10 @@
 				: undefined;
 			if (restoredPublicationKey !== key) return;
 			failedAttemptId = resumable?.id;
+			failedAttempt = resumable;
+			progress = resumable ? await outbox.getPublicationProgress(resumable.id) : undefined;
 			result = restoredResult;
-			showConfirmation = currentWorkspace.phase === 'ready' && !resumable;
+			if (currentWorkspace.phase === 'ready' && !resumable) await prepareConfirmation();
 		} catch (cause) {
 			if (restoredPublicationKey === key) error = message(cause);
 		}
@@ -133,11 +168,12 @@
 		localStatus = 'Saving locally…';
 		// Start persistence in the same event turn. A debounce window can discard
 		// the final edit when the page reloads or navigates away.
-		void saveNow().catch(() => {});
+		void saveNow(true).catch(() => {});
 	}
 
-	function saveNow(): Promise<void> {
-		saveRequested = true;
+	function saveNow(force = false): Promise<void> {
+		saveRequested ||= force;
+		if (!saveRequested && !saveLoop) return Promise.resolve();
 		if (!saveLoop) {
 			saveLoop = persistRequestedSaves().finally(() => {
 				saveLoop = undefined;
@@ -153,16 +189,15 @@
 			while (saveRequested) {
 				saveRequested = false;
 				if (!outbox || !workspace || !draft) continue;
-				const baseline = $user.did
-					? await latestBaseline(outbox, workspace.id, $user.did)
-					: undefined;
-				workspace = await outbox.replaceWrites(
-					workspace.id,
-					planWrites(draft, baseline, $user.did ?? undefined)
-				);
+				workspace = await outbox.replaceWrites(workspace.id, planWrites(draft), {
+					expectedRevision: workspace.revision
+				});
 				localStatus = 'Saved in this browser';
 			}
 		} catch (cause) {
+			// Keep unsaved content dirty. Publish/OAuth must retry persistence, not
+			// mistake a previously rejected save promise for a completed save.
+			saveRequested = true;
 			error = message(cause);
 			localStatus = 'Local save failed';
 			throw cause;
@@ -205,7 +240,7 @@
 			touchNote(note);
 			touchDraft(draft);
 			setPreview(note.id, URL.createObjectURL(file));
-			await saveNow();
+			await saveNow(true);
 		} catch (cause) {
 			error = message(cause);
 		} finally {
@@ -230,12 +265,54 @@
 	}
 
 	async function requestPublish() {
-		if (!outbox || !workspace) return;
+		if (!outbox || !workspace) return false;
 		error = undefined;
+		try {
+			if (failedAttemptId)
+				throw new Error('Resume or explicitly supersede the interrupted snapshot first.');
+			if (draft) validateDraft(draft);
+			await saveNow();
+			workspace = await outbox.markReady(workspace.id);
+			if ($user.isLoggedIn) await prepareConfirmation();
+			else showLogin = true;
+			return true;
+		} catch (cause) {
+			error = message(cause);
+			return false;
+		}
+	}
+
+	async function prepareConfirmation() {
+		if (!outbox || !workspace || !draft || !$user.did || !$user.client) return;
 		await saveNow();
-		workspace = await outbox.markReady(workspace.id);
-		if ($user.isLoggedIn) showConfirmation = true;
-		else showLogin = true;
+		const targetDid = $user.did;
+		const client = $user.client;
+		const current = workspace;
+		const snapshot = structuredClone($state.snapshot(draft));
+		validateDraft(snapshot);
+		const publisher = createAtcutePublisher({ did: targetDid, client });
+		const [baseline, identity] = await Promise.all([
+			latestBaseline(outbox, current.id, targetDid, publisher, rebaseDid === targetDid),
+			loadMiniDoc(targetDid).catch(() => undefined)
+		]);
+		const writes = planWrites(snapshot, baseline, targetDid);
+		const preview = await outbox.previewPublication(current.id, {
+			targetDid,
+			writes,
+			expectedRevision: current.revision
+		});
+		if ($user.did !== targetDid || workspace.id !== current.id)
+			throw new Error('Account or workspace changed; confirm again.');
+		preparedPlan = {
+			targetDid,
+			...(identity?.handle && identity.handle !== 'handle.invalid'
+				? { handle: identity.handle }
+				: {}),
+			revision: current.revision,
+			writes,
+			preview
+		};
+		showConfirmation = true;
 	}
 
 	async function signIn(event: SubmitEvent) {
@@ -243,7 +320,7 @@
 		if (!loginHandle.trim()) return;
 		error = undefined;
 		try {
-			await requestPublish();
+			if (!(await requestPublish())) return;
 			await atproto.login(loginHandle.trim());
 		} catch (cause) {
 			error = message(cause);
@@ -253,7 +330,7 @@
 	async function signUp() {
 		error = undefined;
 		try {
-			await requestPublish();
+			if (!(await requestPublish())) return;
 			await atproto.signup();
 		} catch (cause) {
 			error = message(cause);
@@ -264,28 +341,36 @@
 		error = undefined;
 		try {
 			await atproto.logout();
-			if (outbox && workspace && draft) {
-				workspace = await outbox.replaceWrites(workspace.id, planWrites(draft));
-			}
+			preparedPlan = undefined;
+			showConfirmation = false;
 		} catch (cause) {
 			error = message(cause);
 		}
 	}
 
 	async function confirmPublication() {
-		if (!outbox || !workspace || !$user.did || !$user.client) return;
+		if (!outbox || !workspace || !preparedPlan || !$user.client) return;
+		const plan = preparedPlan;
+		const client = $user.client;
+		if ($user.did !== plan.targetDid) {
+			error = 'Account changed; please confirm again.';
+			showConfirmation = false;
+			return;
+		}
 		publishing = true;
 		showConfirmation = false;
 		error = undefined;
 		progress = undefined;
 		try {
 			await saveNow();
-			const attempt = await outbox.createPublication(workspace.id, { targetDid: $user.did });
-			failedAttemptId = attempt.id;
-			let publisher: RepoPublisher = createAtcutePublisher({
-				did: $user.did,
-				client: $user.client
+			const attempt = await outbox.createPublication(workspace.id, {
+				targetDid: plan.targetDid,
+				writes: plan.writes,
+				expectedRevision: plan.revision
 			});
+			failedAttemptId = attempt.id;
+			failedAttempt = attempt;
+			let publisher: RepoPublisher = createAtcutePublisher({ did: plan.targetDid, client });
 			if (failAfterFirstOperation) {
 				publisher = failOnceAfterOneOperation(publisher);
 				failAfterFirstOperation = false;
@@ -294,10 +379,16 @@
 				onProgress: (value) => (progress = value)
 			});
 			failedAttemptId = undefined;
+			failedAttempt = undefined;
+			rebaseDid = undefined;
+			const newer = workspace.revision !== result.attempt.workspaceRevision;
 			workspace = await outbox.markEditing(workspace.id);
-			localStatus = 'Published — local workspace retained';
+			localStatus = newer
+				? 'Snapshot published; newer local changes remain unpublished'
+				: 'Published — local workspace retained';
 		} catch (cause) {
 			error = message(cause);
+			if (failedAttemptId) failedAttempt = await outbox.getPublication(failedAttemptId);
 		} finally {
 			publishing = false;
 		}
@@ -314,12 +405,64 @@
 				{ onProgress: (value) => (progress = value) }
 			);
 			failedAttemptId = undefined;
+			failedAttempt = undefined;
+			const newer = workspace && workspace.revision !== result.attempt.workspaceRevision;
 			if (workspace) workspace = await outbox.markEditing(workspace.id);
-			localStatus = 'Published after retry';
+			localStatus = newer
+				? 'Snapshot published; newer local changes remain unpublished'
+				: 'Published after retry';
+		} catch (cause) {
+			error = message(cause);
+			if (failedAttemptId) failedAttempt = await outbox.getPublication(failedAttemptId);
+		} finally {
+			publishing = false;
+		}
+	}
+
+	async function supersedePublication() {
+		if (!outbox || !failedAttemptId || !$user.did || !$user.client) return;
+		const id = failedAttemptId;
+		const publisher = createAtcutePublisher({ did: $user.did, client: $user.client });
+		if (
+			!confirm(
+				'Review and supersede this snapshot? Completed remote writes are not rolled back. The next plan will use current remote records and may overwrite remote edits when you confirm it.'
+			)
+		)
+			return;
+		publishing = true;
+		try {
+			try {
+				await outbox.reconcilePublication(id, publisher);
+			} catch (cause) {
+				if (!(cause instanceof OutboxError) || cause.code !== 'indeterminate') throw cause;
+			}
+			if ((await outbox.getPublication(id))?.status !== 'succeeded')
+				await outbox.abandonPublication(id, { acceptUncertainOutcome: true });
+			failedAttemptId = undefined;
+			failedAttempt = undefined;
+			rebaseDid = publisher.did;
+			await prepareConfirmation();
 		} catch (cause) {
 			error = message(cause);
 		} finally {
 			publishing = false;
+		}
+	}
+
+	async function reviewRemoteChanges() {
+		const targetDid = $user.did;
+		if (
+			!targetDid ||
+			!confirm(
+				'Use current remote records as the baseline? After your next confirmation, publication can overwrite changes made elsewhere at this notebook’s keys.'
+			)
+		)
+			return;
+		try {
+			rebaseDid = targetDid;
+			await prepareConfirmation();
+		} catch (cause) {
+			error = message(cause);
 		}
 	}
 
@@ -345,6 +488,17 @@
 		}
 	}
 
+	async function protectLocalStorage() {
+		if (!outbox) return;
+		try {
+			localStatus = (await outbox.requestPersistentStorage())
+				? 'Browser storage persistence granted'
+				: 'Persistence not granted; keep a separate backup of important work';
+		} catch (cause) {
+			error = message(cause);
+		}
+	}
+
 	async function startNewNotebook() {
 		if (!outbox) return;
 		if (!confirm('Start a new local notebook? The current workspace will remain in IndexedDB.'))
@@ -356,8 +510,11 @@
 		result = undefined;
 		readback = undefined;
 		failedAttemptId = undefined;
+		failedAttempt = undefined;
+		preparedPlan = undefined;
+		rebaseDid = undefined;
 		for (const id of Object.keys(previews)) setPreview(id, undefined);
-		await saveNow();
+		await saveNow(true);
 	}
 
 	async function loadPreviews() {
@@ -387,6 +544,8 @@
 		};
 		return {
 			did: publisher.did,
+			...(publisher.getRecord ? { getRecord: publisher.getRecord.bind(publisher) } : {}),
+			// Deliberately omit applyWrites so this control exercises sequential recovery.
 			async uploadBlob(input) {
 				before();
 				const value = await publisher.uploadBlob(input);
@@ -431,7 +590,7 @@
 			<span>Checking account…</span>
 		{:else if $user.isLoggedIn}
 			<span class="did">{$user.did}</span>
-			<button class="text-button" onclick={signOut}>Sign out</button>
+			<button class="text-button" onclick={signOut} disabled={publishing}>Sign out</button>
 		{:else}
 			<span>Local mode</span>
 		{/if}
@@ -440,7 +599,7 @@
 
 <main>
 	<section class="hero">
-		<p class="eyebrow">ATProto Outbox prototype</p>
+		<p class="eyebrow">local-atproto prototype</p>
 		<h1>Make the notebook first.<br />Choose an account later.</h1>
 		<p>
 			Everything is saved as ATProto-shaped records in IndexedDB. Nothing leaves this browser until
@@ -450,7 +609,13 @@
 
 	{#if error}
 		<div class="notice error" role="alert">
-			<div><strong>Something needs attention</strong><br />{error}</div>
+			<div>
+				<strong>Something needs attention</strong><br />{error}
+				{#if $user.isLoggedIn && !failedAttemptId && !publishing}<br /><button
+						class="text-button"
+						onclick={reviewRemoteChanges}>Review existing remote records and re-plan</button
+					>{/if}
+			</div>
 			<button aria-label="Dismiss error" onclick={() => (error = undefined)}>×</button>
 		</div>
 	{/if}
@@ -506,12 +671,15 @@
 
 			<button class="add-note" onclick={addNote}>＋ Add another note</button>
 
+			<button class="text-button" onclick={protectLocalStorage}
+				>Request persistent browser storage</button
+			>
 			<div class="publish-bar">
 				<div>
 					<strong>{draft.notes.length} {draft.notes.length === 1 ? 'note' : 'notes'}</strong>
 					<span>Workspace {workspace.id.slice(0, 8)}…</span>
 				</div>
-				<button class="primary" onclick={requestPublish} disabled={publishing}>
+				<button class="primary" onclick={requestPublish} disabled={publishing || !!failedAttemptId}>
 					{result ? 'Publish changes' : 'Publish to ATProto'}
 				</button>
 			</div>
@@ -532,14 +700,16 @@
 			</section>
 		{/if}
 
-		{#if showConfirmation && $user.did}
+		{#if showConfirmation && preparedPlan}
 			<section class="dialog paper confirmation">
 				<p class="eyebrow">Account confirmation</p>
 				<h2>Publish this notebook to this repo?</h2>
-				<code>{$user.did}</code>
+				{#if preparedPlan.handle}<p><strong>@{preparedPlan.handle}</strong></p>{/if}
+				<code>{preparedPlan.targetDid}</code>
 				<p>
-					This writes {draft.notes.length + 1} records and any local photos. It does not delete the browser
-					copy.
+					{preparedPlan.preview.puts} puts, {preparedPlan.preview.deletes} deletes, and {preparedPlan
+						.preview.blobs} photos. {preparedPlan.preview.creates} creates and {preparedPlan.preview
+						.updates} CID-guarded updates. New records are create-only. The browser copy is retained.
 				</p>
 				<div class="dialog-actions">
 					<button class="primary" onclick={confirmPublication}>Yes, publish</button>
@@ -562,7 +732,21 @@
 					<p>{progress.phase} · {progress.completed}/{progress.total}</p>
 				{/if}
 				{#if failedAttemptId && !publishing}
-					<button class="primary" onclick={retryPublication}>Retry from checkpoint</button>
+					<p>
+						Snapshot revision {failedAttempt?.workspaceRevision}; current local revision {workspace.revision}.
+						Newer edits are not part of this retry.
+					</p>
+					{#if failedAttempt?.status === 'indeterminate'}<p>
+							The remote outcome is uncertain. Resume will read the repository before sending
+							anything else.
+						</p>{/if}
+					{#if failedAttempt?.error?.retryable !== false || failedAttempt?.status === 'prepared' || failedAttempt?.status === 'publishing'}
+						<button class="primary" onclick={retryPublication}>Resume and reconcile snapshot</button
+						>
+					{/if}
+					<button class="secondary" onclick={supersedePublication}
+						>Review remote state and supersede</button
+					>
 				{/if}
 			</section>
 		{/if}
@@ -578,7 +762,9 @@
 				</ul>
 				<div class="dialog-actions">
 					<button class="secondary" onclick={readPublishedRecords}>Read back from PDS</button>
-					<button class="text-button" onclick={startNewNotebook}>Start another notebook</button>
+					<button class="text-button" onclick={startNewNotebook} disabled={publishing}
+						>Start another notebook</button
+					>
 				</div>
 				{#if readback}
 					<details>
@@ -608,6 +794,6 @@
 </main>
 
 <footer>
-	<p>Field Notes is a test application for <strong>ATProto Outbox</strong>.</p>
+	<p>Field Notes is a test application for <strong>local-atproto</strong>.</p>
 	<p>Unpublished data stays in this browser’s IndexedDB and may be lost if site data is cleared.</p>
 </footer>

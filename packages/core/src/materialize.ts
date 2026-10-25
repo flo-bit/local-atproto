@@ -49,7 +49,12 @@ function materialize(
 	if (typeof value === 'object' && value !== null) {
 		const output: Record<string, unknown> = {};
 		for (const [key, item] of Object.entries(value)) {
-			output[key] = materialize(item, targetDid, blobs, `${path}.${key}`);
+			Object.defineProperty(output, key, {
+				value: materialize(item, targetDid, blobs, `${path}.${key}`),
+				enumerable: true,
+				writable: true,
+				configurable: true
+			});
 		}
 		return output;
 	}

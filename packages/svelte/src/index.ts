@@ -8,7 +8,7 @@ import type {
 	StagedWrite,
 	Workspace,
 	WorkspaceQuery
-} from 'atproto-record-outbox';
+} from 'local-atproto';
 
 export type AsyncState<T> =
 	| { loading: true; data: T; error?: undefined }
@@ -49,7 +49,9 @@ export function writesStore(
 		outbox,
 		() => outbox.listWrites(workspaceId),
 		[],
-		(event) => event.type === 'writes-changed' && event.workspaceId === workspaceId
+		(event) =>
+			(event.type === 'writes-changed' || event.type === 'workspace-removed') &&
+			event.workspaceId === workspaceId
 	);
 }
 
@@ -81,13 +83,31 @@ export function publicationProgressStore(
 	outbox: AtprotoOutbox,
 	attemptId: string
 ): Readable<PublicationProgress | undefined> {
-	return readable<PublicationProgress | undefined>(undefined, (set) =>
-		outbox.subscribe((event) => {
+	return readable<PublicationProgress | undefined>(undefined, (set) => {
+		let active = true;
+		let request = 0;
+		const refresh = async () => {
+			const current = ++request;
+			try {
+				const progress = await outbox.getPublicationProgress(attemptId);
+				if (active && current === request) set(progress);
+			} catch {
+				/* Attempt may have been removed. */
+			}
+		};
+		const unsubscribe = outbox.subscribe((event) => {
 			if (event.type === 'publication-progress' && event.progress.attemptId === attemptId) {
+				request++;
 				set(event.progress);
 			}
-		})
-	);
+			if (event.type === 'publication-changed' && event.attemptId === attemptId) void refresh();
+		});
+		void refresh();
+		return () => {
+			active = false;
+			unsubscribe();
+		};
+	});
 }
 
 function queryStore<T>(
@@ -104,8 +124,10 @@ function queryStore<T>(
 			const current = ++request;
 			try {
 				const data = await load();
-				latest = data;
-				if (active && current === request) set({ loading: false, data });
+				if (active && current === request) {
+					latest = data;
+					set({ loading: false, data });
+				}
 			} catch (error) {
 				if (active && current === request) set({ loading: false, data: latest, error });
 			}

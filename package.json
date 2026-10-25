@@ -1,5 +1,5 @@
 {
-	"name": "atproto-outbox-workspace",
+	"name": "local-atproto-workspace",
 	"private": true,
 	"version": "0.0.0",
 	"type": "module",
@@ -8,7 +8,7 @@
 		"node": ">=22"
 	},
 	"scripts": {
-		"build:packages": "pnpm --filter atproto-record-outbox build && pnpm --filter @svelte-atproto/outbox build",
+		"build:packages": "pnpm --filter local-atproto build && pnpm --filter @svelte-atproto/local build",
 		"build": "pnpm build:packages && pnpm --filter field-notes build",
 		"check": "pnpm build:packages && pnpm -r check",
 		"test": "pnpm build:packages && pnpm -r test",

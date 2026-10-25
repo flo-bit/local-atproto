@@ -4,7 +4,9 @@ import { OutboxError, toOutboxError } from './errors.js';
 import { collectLocalBlobRefs } from './references.js';
 import type {
 	AtprotoPutResult,
+	CreatePublicationOptions,
 	CreateWorkspaceOptions,
+	WriteOptions,
 	GarbageCollectionResult,
 	PublicationAttempt,
 	PublicationQuery,
@@ -17,6 +19,12 @@ import type {
 } from './types.js';
 
 const DATABASE_VERSION = 1;
+const LEASE_DURATION = 30_000;
+export interface PublicationLease {
+	targetDid: Did;
+	owner: string;
+}
+type StoredLease = PublicationLease & { namespace: string; expiresAt: number };
 
 type StoredWorkspace = Workspace & { nextSequence: number };
 type StoredWrite = StagedWrite & {
@@ -33,13 +41,14 @@ type StoredAsset = {
 	name?: string;
 	createdAt: number;
 };
+type StoredAssetRow = Omit<StoredAsset, 'blob'> & { blob: ArrayBuffer };
 type StoredAttempt = PublicationAttempt & { namespace: string };
 type StoredAttemptWrite = StagedWrite & {
 	namespace: string;
 	attemptId: string;
 	sequence: number;
 };
-type CheckpointKind = 'blob' | 'put' | 'delete';
+type CheckpointKind = 'blob' | 'put' | 'delete' | 'intent' | 'create-only';
 type StoredCheckpoint = {
 	namespace: string;
 	attemptId: string;
@@ -50,6 +59,7 @@ type StoredCheckpoint = {
 };
 
 interface OutboxDatabase extends DBSchema {
+	leases: { key: [string, string]; value: StoredLease };
 	workspaces: {
 		key: [string, string];
 		value: StoredWorkspace;
@@ -65,7 +75,7 @@ interface OutboxDatabase extends DBSchema {
 	};
 	assets: {
 		key: [string, string];
-		value: StoredAsset;
+		value: StoredAssetRow;
 	};
 	attempts: {
 		key: [string, string];
@@ -115,13 +125,25 @@ export class OutboxStorage {
 		databaseName: string;
 		now: () => number;
 		generateId: () => string;
+		onLifecycle?: (type: 'storage-blocked' | 'storage-closed') => void;
 	}): Promise<OutboxStorage> {
 		if (typeof indexedDB === 'undefined') {
 			throw new OutboxError('storage-error', 'IndexedDB is unavailable in this environment');
 		}
 		try {
 			const db = await openDB<OutboxDatabase>(options.databaseName, DATABASE_VERSION, {
+				blocked() {
+					options.onLifecycle?.('storage-blocked');
+				},
+				blocking() {
+					db.close();
+					options.onLifecycle?.('storage-closed');
+				},
+				terminated() {
+					options.onLifecycle?.('storage-closed');
+				},
 				upgrade(database) {
+					database.createObjectStore('leases', { keyPath: ['namespace', 'targetDid'] });
 					const workspaces = database.createObjectStore('workspaces', {
 						keyPath: ['namespace', 'id']
 					});
@@ -224,18 +246,27 @@ export class OutboxStorage {
 		await tx.done;
 	}
 
-	async stageWrites(workspaceId: string, writes: StagedWrite[]): Promise<Workspace> {
-		return this.#writeWorkspace(workspaceId, writes, false);
+	async stageWrites(
+		workspaceId: string,
+		writes: StagedWrite[],
+		options: WriteOptions = {}
+	): Promise<Workspace> {
+		return this.#writeWorkspace(workspaceId, writes, false, options);
 	}
 
-	async replaceWrites(workspaceId: string, writes: StagedWrite[]): Promise<Workspace> {
-		return this.#writeWorkspace(workspaceId, writes, true);
+	async replaceWrites(
+		workspaceId: string,
+		writes: StagedWrite[],
+		options: WriteOptions = {}
+	): Promise<Workspace> {
+		return this.#writeWorkspace(workspaceId, writes, true, options);
 	}
 
 	async #writeWorkspace(
 		workspaceId: string,
 		writes: StagedWrite[],
-		replace: boolean
+		replace: boolean,
+		options: WriteOptions
 	): Promise<Workspace> {
 		const tx = this.#db.transaction(['workspaces', 'writes', 'assets'], 'readwrite');
 		const workspaceStore = tx.objectStore('workspaces');
@@ -243,6 +274,7 @@ export class OutboxStorage {
 		const assetStore = tx.objectStore('assets');
 		const workspace = await workspaceStore.get([this.namespace, workspaceId]);
 		if (!workspace) throw workspaceMissing(workspaceId);
+		assertRevision(workspace, options.expectedRevision);
 
 		for (const write of writes) {
 			if (write.action !== 'put') continue;
@@ -315,39 +347,69 @@ export class OutboxStorage {
 
 	async putAsset(input: {
 		key: `sha256:${string}`;
-		blob: Blob;
+		bytes: ArrayBuffer;
 		mimeType: string;
 		size: number;
 		name?: string;
 	}): Promise<StoredAsset> {
 		const key: [string, string] = [this.namespace, input.key];
-		const existing = await this.#db.get('assets', key);
-		if (existing) return existing;
-		const stored: StoredAsset = {
+		const tx = this.#db.transaction('assets', 'readwrite');
+		const existing = await tx.store.get(key);
+		if (existing) {
+			await tx.done;
+			return restoreAsset(existing);
+		}
+		const stored: StoredAssetRow = {
 			namespace: this.namespace,
 			key: input.key,
-			blob: input.blob,
+			// Byte storage avoids WebKit's Blob/File IndexedDB serialization failures.
+			// Reads also accept the original v1 Blob rows.
+			blob: input.bytes,
 			mimeType: input.mimeType,
 			size: input.size,
 			createdAt: this.#now()
 		};
 		if (input.name !== undefined) stored.name = input.name;
-		await this.#db.put('assets', stored);
-		return stored;
+		await tx.store.put(stored);
+		await tx.done;
+		return restoreAsset(stored);
 	}
 
 	async getAsset(key: string): Promise<StoredAsset | undefined> {
-		return this.#db.get('assets', [this.namespace, key]);
+		const row = await this.#db.get('assets', [this.namespace, key]);
+		return row ? restoreAsset(row) : undefined;
 	}
 
-	async createPublication(workspaceId: string, targetDid: Did): Promise<PublicationAttempt> {
+	async createPublication(
+		workspaceId: string,
+		options: CreatePublicationOptions
+	): Promise<PublicationAttempt> {
+		const targetDid = options.targetDid;
 		const id = this.#generateId();
 		const tx = this.#db.transaction(
-			['workspaces', 'writes', 'attempts', 'attemptWrites'],
+			['workspaces', 'writes', 'attempts', 'attemptWrites', 'assets'],
 			'readwrite'
 		);
 		const workspace = await tx.objectStore('workspaces').get([this.namespace, workspaceId]);
 		if (!workspace) throw workspaceMissing(workspaceId);
+		assertRevision(workspace, options.expectedRevision);
+		const previous = await tx
+			.objectStore('attempts')
+			.index('byWorkspace')
+			.getAll([this.namespace, workspaceId]);
+		if (
+			previous.some(
+				(attempt) =>
+					attempt.targetDid === targetDid &&
+					attempt.status !== 'succeeded' &&
+					attempt.status !== 'abandoned'
+			)
+		) {
+			throw new OutboxError(
+				'unresolved-publication',
+				'Resume or explicitly abandon the previous publication before creating a new snapshot'
+			);
+		}
 		const now = this.#now();
 		const attempt: StoredAttempt = {
 			id,
@@ -359,16 +421,36 @@ export class OutboxStorage {
 			createdAt: now,
 			updatedAt: now
 		};
-		const writes = await tx
-			.objectStore('writes')
-			.index('byWorkspace')
-			.getAll([this.namespace, workspaceId]);
+		const writes =
+			options.writes ??
+			(await tx.objectStore('writes').index('byWorkspace').getAll([this.namespace, workspaceId]))
+				.sort((a, b) => a.sequence - b.sequence)
+				.map((row) => {
+					const write = publicWrite(row);
+					if (write.action !== 'put' || write.swapRecord !== undefined)
+						throw new OutboxError(
+							'invalid-record',
+							'Default publication requires portable content; supply an explicit target-specific plan'
+						);
+					return { ...write, swapRecord: null };
+				});
+		for (const write of writes) {
+			if (write.action !== 'put') continue;
+			for (const ref of collectLocalBlobRefs(write.record)) {
+				const asset = await tx.objectStore('assets').get([this.namespace, ref.key]);
+				if (!asset || asset.size !== ref.size || asset.mimeType !== ref.mimeType)
+					throw new OutboxError('missing-asset', `Missing or mismatched asset ${ref.key}`, {
+						assetKey: ref.key
+					});
+			}
+		}
+		let sequence = 0;
 		for (const write of writes) {
 			const snapshot: StoredAttemptWrite = {
-				...structuredClone(publicWrite(write)),
+				...structuredClone(write),
 				namespace: this.namespace,
 				attemptId: id,
-				sequence: write.sequence
+				sequence: sequence++
 			};
 			await tx.objectStore('attemptWrites').add(snapshot);
 		}
@@ -395,9 +477,19 @@ export class OutboxStorage {
 			.map(publicAttempt);
 	}
 
-	async abandonPublication(id: string): Promise<PublicationAttempt> {
-		const tx = this.#db.transaction('attempts', 'readwrite');
-		const attempt = await tx.store.get([this.namespace, id]);
+	async abandonPublication(
+		id: string,
+		lease: PublicationLease,
+		acceptUncertainOutcome = false
+	): Promise<PublicationAttempt> {
+		const tx = this.#db.transaction(['attempts', 'checkpoints', 'leases'], 'readwrite');
+		assertLease(
+			lease,
+			await tx.objectStore('leases').get([this.namespace, lease.targetDid]),
+			this.#now()
+		);
+		const store = tx.objectStore('attempts');
+		const attempt = await store.get([this.namespace, id]);
 		if (!attempt) throw publicationMissing(id);
 		if (attempt.status === 'succeeded') {
 			throw new OutboxError(
@@ -405,10 +497,23 @@ export class OutboxStorage {
 				'Cannot abandon a publication that already succeeded'
 			);
 		}
+		if (attempt.status === 'abandoned') {
+			await tx.done;
+			return publicAttempt(attempt);
+		}
+		const checkpoints = await tx
+			.objectStore('checkpoints')
+			.index('byAttempt')
+			.getAll([this.namespace, id]);
+		if (!acceptUncertainOutcome && hasUnresolvedIntents(checkpoints))
+			throw new OutboxError(
+				'indeterminate',
+				'Reconcile uncertain remote operations before abandoning this attempt, or explicitly accept the uncertainty'
+			);
 		attempt.status = 'abandoned';
 		attempt.updatedAt = this.#now();
 		delete attempt.error;
-		await tx.store.put(attempt);
+		await store.put(attempt);
 		await tx.done;
 		return publicAttempt(attempt);
 	}
@@ -416,16 +521,34 @@ export class OutboxStorage {
 	async updatePublication(
 		id: string,
 		status: PublicationStatus,
-		error?: PublicationAttempt['error']
+		error: PublicationAttempt['error'] | undefined,
+		lease: PublicationLease
 	): Promise<PublicationAttempt> {
-		const tx = this.#db.transaction('attempts', 'readwrite');
-		const attempt = await tx.store.get([this.namespace, id]);
+		const tx = this.#db.transaction(['attempts', 'leases'], 'readwrite');
+		assertLease(
+			lease,
+			await tx.objectStore('leases').get([this.namespace, lease.targetDid]),
+			this.#now()
+		);
+		const store = tx.objectStore('attempts');
+		const attempt = await store.get([this.namespace, id]);
 		if (!attempt) throw publicationMissing(id);
+		if (
+			!['publishing', 'failed', 'conflict', 'indeterminate'].includes(status) ||
+			attempt.targetDid !== lease.targetDid ||
+			attempt.status === 'succeeded' ||
+			attempt.status === 'abandoned' ||
+			(status !== 'publishing' && attempt.status !== 'publishing')
+		)
+			throw new OutboxError(
+				'publisher-error',
+				`Invalid publication transition ${attempt.status} -> ${status}`
+			);
 		attempt.status = status;
 		attempt.updatedAt = this.#now();
 		if (error === undefined) delete attempt.error;
 		else attempt.error = error;
-		await tx.store.put(attempt);
+		await store.put(attempt);
 		await tx.done;
 		return publicAttempt(attempt);
 	}
@@ -440,35 +563,69 @@ export class OutboxStorage {
 		attemptId: string,
 		kind: CheckpointKind,
 		key: string,
-		value: StoredCheckpoint['value']
+		value: StoredCheckpoint['value'],
+		lease: PublicationLease
 	): Promise<void> {
-		await this.#db.put('checkpoints', {
-			namespace: this.namespace,
-			attemptId,
-			kind,
-			key,
-			value: structuredClone(value),
-			createdAt: this.#now()
-		});
+		await this.putCheckpoints(attemptId, [{ kind, key, value }], lease);
+	}
+
+	async putCheckpoints(
+		attemptId: string,
+		values: Pick<StoredCheckpoint, 'kind' | 'key' | 'value'>[],
+		lease: PublicationLease
+	): Promise<void> {
+		const snapshots = structuredClone(values);
+		const tx = this.#db.transaction(['checkpoints', 'leases', 'attempts'], 'readwrite');
+		assertLease(
+			lease,
+			await tx.objectStore('leases').get([this.namespace, lease.targetDid]),
+			this.#now()
+		);
+		const attempt = await tx.objectStore('attempts').get([this.namespace, attemptId]);
+		if (!attempt || attempt.targetDid !== lease.targetDid || attempt.status !== 'publishing')
+			throw new OutboxError('publisher-error', 'Checkpoints require an active publication');
+		for (const value of snapshots)
+			await tx
+				.objectStore('checkpoints')
+				.put({ ...value, namespace: this.namespace, attemptId, createdAt: this.#now() });
+		await tx.done;
+	}
+
+	async clearIntent(attemptId: string, key: string, lease: PublicationLease): Promise<void> {
+		const tx = this.#db.transaction(['checkpoints', 'leases'], 'readwrite');
+		assertLease(
+			lease,
+			await tx.objectStore('leases').get([this.namespace, lease.targetDid]),
+			this.#now()
+		);
+		await tx.objectStore('checkpoints').delete([this.namespace, attemptId, 'intent', key]);
+		await tx.done;
 	}
 
 	async listCheckpoints(attemptId: string): Promise<StoredCheckpoint[]> {
 		return this.#db.getAllFromIndex('checkpoints', 'byAttempt', [this.namespace, attemptId]);
 	}
 
-	async markWorkspacePublished(workspaceId: string): Promise<void> {
-		const tx = this.#db.transaction('workspaces', 'readwrite');
-		const workspace = await tx.store.get([this.namespace, workspaceId]);
-		if (workspace) {
-			workspace.lastPublishedAt = this.#now();
-			workspace.updatedAt = this.#now();
-			await tx.store.put(workspace);
-		}
-		await tx.done;
-	}
-
-	async removePublication(id: string): Promise<void> {
-		const tx = this.#db.transaction(['attempts', 'attemptWrites', 'checkpoints'], 'readwrite');
+	async removePublication(id: string, lease: PublicationLease): Promise<void> {
+		const tx = this.#db.transaction(
+			['attempts', 'attemptWrites', 'checkpoints', 'leases'],
+			'readwrite'
+		);
+		assertLease(
+			lease,
+			await tx.objectStore('leases').get([this.namespace, lease.targetDid]),
+			this.#now()
+		);
+		const checkpoints = await tx
+			.objectStore('checkpoints')
+			.index('byAttempt')
+			.getAll([this.namespace, id]);
+		const attempt = await tx.objectStore('attempts').get([this.namespace, id]);
+		if (attempt?.status !== 'abandoned' && hasUnresolvedIntents(checkpoints))
+			throw new OutboxError(
+				'indeterminate',
+				'Cannot remove uncertain publication history without explicit acknowledgement'
+			);
 		await tx.objectStore('attempts').delete([this.namespace, id]);
 		const attemptWriteStore = tx.objectStore('attemptWrites');
 		for (const value of await attemptWriteStore.index('byAttempt').getAll([this.namespace, id])) {
@@ -479,6 +636,86 @@ export class OutboxStorage {
 			await checkpointStore.delete(checkpointKey(value));
 		}
 		await tx.done;
+	}
+
+	async acquireLease(targetDid: Did): Promise<PublicationLease> {
+		const tx = this.#db.transaction('leases', 'readwrite');
+		const key: [string, string] = [this.namespace, targetDid];
+		const current = await tx.store.get(key);
+		if (current && current.expiresAt > this.#now())
+			throw new OutboxError('busy', 'Another tab is publishing to this repository', {
+				retryable: true
+			});
+		const lease = { targetDid, owner: crypto.randomUUID() };
+		await tx.store.put({
+			...lease,
+			namespace: this.namespace,
+			expiresAt: this.#now() + LEASE_DURATION
+		});
+		await tx.done;
+		return lease;
+	}
+
+	async renewLease(lease: PublicationLease): Promise<void> {
+		const tx = this.#db.transaction('leases', 'readwrite');
+		const key: [string, string] = [this.namespace, lease.targetDid];
+		const current = await tx.store.get(key);
+		assertLease(lease, current, this.#now());
+		await tx.store.put({ ...current!, expiresAt: this.#now() + LEASE_DURATION });
+		await tx.done;
+	}
+
+	async releaseLease(lease: PublicationLease): Promise<void> {
+		const tx = this.#db.transaction('leases', 'readwrite');
+		const key: [string, string] = [this.namespace, lease.targetDid];
+		if ((await tx.store.get(key))?.owner === lease.owner) await tx.store.delete(key);
+		await tx.done;
+	}
+
+	async finishPublication(id: string, lease: PublicationLease): Promise<PublicationAttempt> {
+		const tx = this.#db.transaction(
+			['attempts', 'workspaces', 'leases', 'attemptWrites', 'checkpoints'],
+			'readwrite'
+		);
+		assertLease(
+			lease,
+			await tx.objectStore('leases').get([this.namespace, lease.targetDid]),
+			this.#now()
+		);
+		const attempt = await tx.objectStore('attempts').get([this.namespace, id]);
+		if (!attempt || attempt.targetDid !== lease.targetDid || attempt.status !== 'publishing')
+			throw new OutboxError('publisher-error', 'Publication is not active');
+		const writes = await tx
+			.objectStore('attemptWrites')
+			.index('byAttempt')
+			.getAll([this.namespace, id]);
+		const checkpoints = await tx
+			.objectStore('checkpoints')
+			.index('byAttempt')
+			.getAll([this.namespace, id]);
+		const completed = new Set(
+			checkpoints
+				.filter((checkpoint) => checkpoint.kind === 'put' || checkpoint.kind === 'delete')
+				.map((checkpoint) => `${checkpoint.kind}:${checkpoint.key}`)
+		);
+		if (
+			writes.some(
+				(write) =>
+					!completed.has(`${write.action}:${JSON.stringify([write.collection, write.rkey])}`)
+			)
+		)
+			throw new OutboxError('indeterminate', 'Publication has uncheckpointed operations');
+		attempt.status = 'succeeded';
+		attempt.updatedAt = this.#now();
+		delete attempt.error;
+		await tx.objectStore('attempts').put(attempt);
+		const workspace = await tx.objectStore('workspaces').get([this.namespace, attempt.workspaceId]);
+		if (workspace) {
+			workspace.lastPublishedAt = this.#now();
+			await tx.objectStore('workspaces').put(workspace);
+		}
+		await tx.done;
+		return publicAttempt(attempt);
 	}
 
 	async collectGarbage(): Promise<GarbageCollectionResult> {
@@ -502,6 +739,13 @@ export class OutboxStorage {
 		await tx.done;
 		return { deletedAssets };
 	}
+}
+
+function restoreAsset(row: StoredAssetRow): StoredAsset {
+	return {
+		...row,
+		blob: new Blob([row.blob], { type: row.mimeType })
+	};
 }
 
 function publicWorkspace(stored: StoredWorkspace): Workspace {
@@ -560,6 +804,29 @@ function workspaceMissing(id: string): OutboxError {
 
 function publicationMissing(id: string): OutboxError {
 	return new OutboxError('storage-error', `Publication attempt ${id} does not exist`);
+}
+
+function assertRevision(workspace: Workspace, expected: number | undefined): void {
+	if (expected !== undefined && workspace.revision !== expected)
+		throw new OutboxError(
+			'stale-workspace',
+			'Another editor changed this workspace; reload before saving or publishing'
+		);
+}
+
+function assertLease(lease: PublicationLease, current: StoredLease | undefined, now: number): void {
+	if (!current || current.owner !== lease.owner || current.expiresAt <= now)
+		throw new OutboxError('busy', 'Publication lease expired or changed', { retryable: true });
+}
+
+function hasUnresolvedIntents(checkpoints: StoredCheckpoint[]): boolean {
+	return checkpoints.some(
+		(intent) =>
+			intent.kind === 'intent' &&
+			!checkpoints.some(
+				(done) => (done.kind === 'put' || done.kind === 'delete') && done.key === intent.key
+			)
+	);
 }
 
 export type { StoredAttemptWrite, StoredCheckpoint, StoredAsset };

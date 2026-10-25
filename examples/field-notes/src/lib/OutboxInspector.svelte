@@ -1,6 +1,6 @@
 <script lang="ts">
-	import type { AtprotoOutbox } from 'atproto-record-outbox';
-	import { workspaceStore, writesStore } from '@svelte-atproto/outbox';
+	import type { AtprotoOutbox } from 'local-atproto';
+	import { workspaceStore, writesStore } from '@svelte-atproto/local';
 
 	let {
 		outbox,

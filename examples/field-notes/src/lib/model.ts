@@ -10,8 +10,9 @@ import {
 	type LocalRecord,
 	type PublicationAttempt,
 	type PublicationResult,
+	type RepoPublisher,
 	type StagedWrite
-} from 'atproto-record-outbox';
+} from 'local-atproto';
 
 export const NOTEBOOK_COLLECTION = 'dev.flo-bit.fieldNotesNotebook' as const;
 export const NOTE_COLLECTION = 'dev.flo-bit.fieldNotesNote' as const;
@@ -105,7 +106,7 @@ export function planWrites(
 				NOTE_COLLECTION,
 				note.id,
 				record,
-				baselineCid(applicableBaseline, NOTE_COLLECTION, note.id)
+				baselineCid(applicableBaseline, NOTE_COLLECTION, note.id) ?? (targetDid ? null : undefined)
 			)
 		);
 	}
@@ -116,7 +117,8 @@ export function planWrites(
 			NOTEBOOK_COLLECTION,
 			draft.id,
 			root,
-			baselineCid(applicableBaseline, NOTEBOOK_COLLECTION, draft.id)
+			baselineCid(applicableBaseline, NOTEBOOK_COLLECTION, draft.id) ??
+				(targetDid ? null : undefined)
 		)
 	);
 
@@ -188,14 +190,50 @@ export function baselineFromResult(result: PublicationResult): PublishedBaseline
 export async function latestBaseline(
 	outbox: AtprotoOutbox,
 	workspaceId: string,
-	targetDid: Did
+	targetDid: Did,
+	publisher?: RepoPublisher,
+	acceptRemoteChanges = false
 ): Promise<PublishedBaseline | undefined> {
-	const [latest] = await outbox.listPublications({
-		workspaceId,
-		targetDid,
-		status: 'succeeded'
-	});
-	return latest ? baselineFromResult(await outbox.getPublicationResult(latest.id)) : undefined;
+	const attempts = await outbox.listPublications({ workspaceId, targetDid });
+	const records = new Map<string, Cid>();
+	const keys = new Map<
+		string,
+		{ collection: typeof NOTE_COLLECTION | typeof NOTEBOOK_COLLECTION; rkey: string }
+	>();
+	// Partial/abandoned publication still changed the repo; retain those effects.
+	for (const attempt of [...attempts].sort(
+		(a, b) => a.createdAt - b.createdAt || a.updatedAt - b.updatedAt
+	)) {
+		const result = await outbox.getPublicationResult(attempt.id);
+		for (const put of result.puts) records.set(keyOf(put.collection, put.rkey), put.cid);
+		for (const deletion of result.deletes)
+			records.delete(keyOf(deletion.collection, deletion.rkey));
+		for (const write of await outbox.listPublicationWrites(attempt.id)) {
+			const key = keyOf(write.collection, write.rkey);
+			const parsed = parseKey(key);
+			if (parsed) keys.set(key, parsed);
+		}
+	}
+	if (publisher?.getRecord) {
+		if (publisher.did !== targetDid)
+			throw new Error('Baseline publisher must match the confirmed account');
+		for (const write of await outbox.listWrites(workspaceId)) {
+			const key = keyOf(write.collection, write.rkey);
+			const parsed = parseKey(key);
+			if (parsed) keys.set(key, parsed);
+		}
+		for (const [key, value] of keys) {
+			const remote = await publisher.getRecord(value);
+			if (acceptRemoteChanges) {
+				if (remote) records.set(key, remote.cid);
+				else records.delete(key);
+			} else if (remote && !records.has(key))
+				throw new Error(
+					'An unexpected record already exists at a planned key. Review remote state before explicitly superseding.'
+				);
+		}
+	}
+	return records.size || attempts.length ? { targetDid, records } : undefined;
 }
 
 export function resumablePublication(
@@ -206,7 +244,8 @@ export function resumablePublication(
 			attempt.status === 'prepared' ||
 			attempt.status === 'publishing' ||
 			attempt.status === 'failed' ||
-			attempt.status === 'conflict'
+			attempt.status === 'conflict' ||
+			attempt.status === 'indeterminate'
 	);
 }
 
@@ -222,7 +261,7 @@ function put(
 	collection: typeof NOTEBOOK_COLLECTION | typeof NOTE_COLLECTION,
 	rkey: string,
 	record: LocalRecord<NotebookRecord> | LocalRecord<NoteRecord>,
-	swapRecord?: Cid
+	swapRecord?: Cid | null
 ): StagedWrite {
 	const write: StagedWrite = {
 		action: 'put',

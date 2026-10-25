@@ -1,17 +1,17 @@
 {
-	"name": "@svelte-atproto/outbox",
+	"name": "@svelte-atproto/local",
 	"version": "0.1.0",
 	"type": "module",
 	"license": "MIT",
 	"author": "flo-bit",
 	"repository": {
 		"type": "git",
-		"url": "git+https://github.com/flo-bit/atproto-outbox.git",
+		"url": "git+https://github.com/flo-bit/local-atproto.git",
 		"directory": "packages/svelte"
 	},
-	"homepage": "https://github.com/flo-bit/atproto-outbox/tree/main/packages/svelte#readme",
-	"bugs": "https://github.com/flo-bit/atproto-outbox/issues",
-	"description": "Svelte stores for atproto-record-outbox",
+	"homepage": "https://github.com/flo-bit/local-atproto/tree/main/packages/svelte#readme",
+	"bugs": "https://github.com/flo-bit/local-atproto/issues",
+	"description": "Svelte stores for local-atproto",
 	"keywords": [
 		"atproto",
 		"svelte",
@@ -35,7 +35,7 @@
 		"test:run": "vitest run"
 	},
 	"dependencies": {
-		"atproto-record-outbox": "workspace:^"
+		"local-atproto": "workspace:^"
 	},
 	"peerDependencies": {
 		"svelte": "^5.0.0"

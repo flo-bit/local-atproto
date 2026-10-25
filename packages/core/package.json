@@ -1,16 +1,16 @@
 {
-	"name": "atproto-record-outbox",
+	"name": "local-atproto",
 	"version": "0.1.0",
 	"type": "module",
 	"license": "MIT",
 	"author": "flo-bit",
 	"repository": {
 		"type": "git",
-		"url": "git+https://github.com/flo-bit/atproto-outbox.git",
+		"url": "git+https://github.com/flo-bit/local-atproto.git",
 		"directory": "packages/core"
 	},
-	"homepage": "https://github.com/flo-bit/atproto-outbox#readme",
-	"bugs": "https://github.com/flo-bit/atproto-outbox/issues",
+	"homepage": "https://github.com/flo-bit/local-atproto#readme",
+	"bugs": "https://github.com/flo-bit/local-atproto/issues",
 	"description": "IndexedDB-backed local staging and explicit publication for ATProto records",
 	"keywords": [
 		"atproto",

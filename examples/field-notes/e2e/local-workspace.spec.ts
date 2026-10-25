@@ -97,6 +97,36 @@ test('persists an edit when the page reloads immediately after input', async ({ 
 	await expect(page.locator('#notebook-title')).toHaveValue('Last-second observation');
 });
 
+test('a failed local save stays dirty and blocks the OAuth handoff until persistence succeeds', async ({
+	page
+}) => {
+	await page.goto('/');
+	await expect(page.locator('.local-status')).toHaveText('Saved in this browser');
+	await page.evaluate(async () => {
+		const path = '/src/lib/outbox.ts';
+		const { getOutbox } = await import(path);
+		const box = await getOutbox();
+		const original = box.replaceWrites.bind(box);
+		box.replaceWrites = async () => {
+			throw new DOMException('Simulated local disk full', 'QuotaExceededError');
+		};
+		(window as unknown as { restoreLocalSave: () => void }).restoreLocalSave = () => {
+			box.replaceWrites = original;
+		};
+	});
+	await page.locator('#notebook-title').fill('Unsaved observation');
+	await expect(page.locator('.local-status')).toHaveText('Local save failed');
+	await page.getByRole('button', { name: 'Publish to ATProto' }).click();
+	await expect(page.getByRole('heading', { name: /Sign in only when/ })).not.toBeVisible();
+	await page.evaluate(() =>
+		(window as unknown as { restoreLocalSave: () => void }).restoreLocalSave()
+	);
+	await page.getByRole('button', { name: 'Publish to ATProto' }).click();
+	await expect(page.getByRole('heading', { name: /Sign in only when/ })).toBeVisible();
+	await page.reload();
+	await expect(page.locator('#notebook-title')).toHaveValue('Unsaved observation');
+});
+
 test('creates, persists, and restores a linked photo notebook before login', async ({ page }) => {
 	const pageErrors: Error[] = [];
 	page.on('pageerror', (error) => pageErrors.push(error));

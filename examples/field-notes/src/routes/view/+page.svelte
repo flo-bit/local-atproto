@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { replaceState } from '$app/navigation';
 	import { Client, simpleFetchHandler } from '@atcute/client';
 	import type { Did } from '@atcute/lexicons';
 	import { listRecords, loadMiniDoc, type MiniDoc } from '@svelte-atproto/oauth/helper';
@@ -67,7 +68,7 @@
 			actor = resolved.handle === 'handle.invalid' ? resolved.did : resolved.handle;
 			const url = new URL(window.location.href);
 			url.searchParams.set('actor', actor);
-			window.history.replaceState(null, '', url);
+			replaceState(url, {});
 		} catch (cause) {
 			if (requestId === currentRequest) {
 				error = cause instanceof Error ? cause.message : String(cause);

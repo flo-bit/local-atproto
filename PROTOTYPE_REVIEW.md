@@ -1,10 +1,10 @@
-# ATProto Outbox — Prototype Review
+# local-atproto — Prototype Review
 
-> Review snapshot written before commits `eb7aca0` and the subsequent OAuth blob-scope fix. The six concrete high/medium-priority findings below are resolved; broader architectural and release recommendations remain roadmap input.
+> Historical review snapshot. The original six concrete findings were addressed after `eb7aca0`. The subsequent implementation also separates portable workspaces from target plans, enforces lifecycle/supersession, records dispatch intent, reconciles uncertain outcomes, uses fenced cross-instance leases, preflights final records, and supports optional atomic writes. See [PUBLICATION_SEMANTICS.md](./PUBLICATION_SEMANTICS.md) for the current contract and completed Eurosky live-PDS verification.
 
 ## Executive summary
 
-ATProto Outbox is a strong prototype with a coherent product thesis:
+local-atproto is a strong prototype with a coherent product thesis:
 
 > Create first, choose an account later.
 
@@ -459,7 +459,7 @@ Workspace export/import could become useful relatively early because it supports
 
 ## Final assessment
 
-ATProto Outbox validates a useful and differentiated primitive for ATProto applications. The strongest ideas are:
+local-atproto validates a useful and differentiated primitive for ATProto applications. The strongest ideas are:
 
 - explicit publication instead of auth-triggered writes;
 - actor-neutral local references;

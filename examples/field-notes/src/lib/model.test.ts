@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { AtprotoOutbox, PublicationAttempt, PublicationResult } from 'atproto-record-outbox';
+import type { AtprotoOutbox, PublicationAttempt, PublicationResult } from 'local-atproto';
 import {
 	NOTEBOOK_COLLECTION,
 	NOTE_COLLECTION,
@@ -94,7 +94,7 @@ describe('Field Notes record planner', () => {
 		};
 		const writes = planWrites(draft(), baseline, 'did:plc:bob');
 		expect(writes).toHaveLength(2);
-		expect(writes.every((write) => write.swapRecord === undefined)).toBe(true);
+		expect(writes.every((write) => write.swapRecord === null)).toBe(true);
 	});
 
 	it('derives a complete next baseline from publication results', () => {
@@ -149,9 +149,46 @@ describe('Field Notes record planner', () => {
 		await latestBaseline(outbox, 'workspace', 'did:plc:bob');
 		expect(listPublications).toHaveBeenCalledWith({
 			workspaceId: 'workspace',
-			targetDid: 'did:plc:bob',
-			status: 'succeeded'
+			targetDid: 'did:plc:bob'
 		});
+	});
+
+	it('keeps partial and abandoned remote effects in the next baseline', async () => {
+		const attempts = [
+			{ id: 'first', createdAt: 1, updatedAt: 2 },
+			{ id: 'partial', createdAt: 3, updatedAt: 4 }
+		];
+		const outbox = {
+			listPublications: vi.fn().mockResolvedValue(attempts),
+			listPublicationWrites: vi.fn().mockResolvedValue([]),
+			getPublicationResult: vi.fn(async (id: string) =>
+				id === 'first'
+					? { puts: [{ collection: NOTE_COLLECTION, rkey: 'old', cid: noteCid }], deletes: [] }
+					: {
+							puts: [{ collection: NOTE_COLLECTION, rkey: 'new', cid: notebookCid }],
+							deletes: [{ collection: NOTE_COLLECTION, rkey: 'old' }]
+						}
+			)
+		} as unknown as AtprotoOutbox;
+		const baseline = await latestBaseline(outbox, 'workspace', 'did:plc:alice');
+		expect(baseline?.records.has(JSON.stringify([NOTE_COLLECTION, 'old']))).toBe(false);
+		expect(baseline?.records.get(JSON.stringify([NOTE_COLLECTION, 'new']))).toBe(notebookCid);
+	});
+
+	it('requires an explicit decision before adopting unexpected existing records', async () => {
+		const outbox = {
+			listPublications: vi.fn().mockResolvedValue([]),
+			listWrites: vi.fn().mockResolvedValue(planWrites(draft()))
+		} as unknown as AtprotoOutbox;
+		const publisher = {
+			did: 'did:plc:alice',
+			getRecord: vi.fn(async () => ({ cid: notebookCid }))
+		} as unknown as import('local-atproto').RepoPublisher;
+		await expect(latestBaseline(outbox, 'workspace', 'did:plc:alice', publisher)).rejects.toThrow(
+			/already exists/
+		);
+		const baseline = await latestBaseline(outbox, 'workspace', 'did:plc:alice', publisher, true);
+		expect(baseline?.records.size).toBe(2);
 	});
 
 	it('updates timestamps explicitly rather than during publication', () => {

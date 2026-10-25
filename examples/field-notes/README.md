@@ -1,6 +1,6 @@
 # Field Notes
 
-A small but complete SvelteKit test application for ATProto Outbox.
+A small but complete SvelteKit test application for local-atproto.
 
 Users create a photo notebook before signing in. The app stores one notebook record, linked note records, and content-addressed images in IndexedDB. On Publish it survives browser OAuth, confirms the target DID, uploads an immutable snapshot, and restores interrupted publications after reload. A retained workspace can be edited and published again with CID preconditions and deletes scoped to that same target DID. A read-only account viewer resolves a handle or DID and renders its public Field Notes records and images directly from its PDS.
 
@@ -28,16 +28,21 @@ pnpm --filter field-notes build
 - anonymous IndexedDB editing and reload restoration;
 - `localDid`, bidirectional `localUri` links, and explicit local blobs;
 - `replaceWrites` and reconstruction from ATProto-shaped staged records;
-- `@svelte-atproto/outbox` workspace/write stores;
+- `@svelte-atproto/local` workspace/write stores;
 - `@svelte-atproto/oauth/browser` with explicit record and PNG/JPEG/WebP/GIF blob scopes, plus the atcute publisher adapter;
-- account confirmation, progress, durable checkpoints, forced failure, and retry;
-- a second publication with `swapRecord` updates and deletes;
+- frozen account/plan confirmation with create/update/delete/blob counts;
+- durable progress, conservative uncertain-outcome reconciliation, forced failure, reload and resume;
+- explicit supersession instead of letting an old snapshot overwrite newer publication;
+- a second publication with `swapRecord` updates and deletes in a separate plan, never in local content;
+- create-only collisions, explicit adoption of remote changes, local revision conflicts and lexicon limits;
 - direct readback through `com.atproto.repo.getRecord`;
 - public handle/DID resolution, paginated repository reads, linked-note assembly, and direct PDS image URLs on `/view`;
 - an inspector showing the actual workspace and compacted writes.
 
 The custom lexicons live in [`lexicons/`](./lexicons). Collections are `dev.flo-bit.fieldNotesNotebook` and `dev.flo-bit.fieldNotesNote`. Attachments are limited locally to the lexicons' PNG, JPEG, WebP, and GIF types and 10 MB maximum before entering the outbox.
 
-The “Interrupt next publish” switch intentionally fails after one successful operation. Press Retry to verify that the completed operation is loaded from its IndexedDB checkpoint instead of repeated.
+Publication uses the adapter's atomic capability when possible. The “Interrupt next publish” switch deliberately selects sequential publication and fails after one successful operation. Reload, then Resume to verify that the completed operation is not repeated. A recovery attempt may read the repository before retrying a dispatched operation whose outcome is uncertain.
+
+`pnpm test:run` runs unit tests and Chromium/Firefox/WebKit coverage. Install browsers with `pnpm exec playwright install chromium firefox webkit` from this example directory. Editor tests supply a mocked session and intercept every PDS request; no real account is used. See [publication semantics](../../PUBLICATION_SEMANTICS.md) for the opt-in dedicated-PDS contract test.
 
 This is an example/test application, not a production service or appview.

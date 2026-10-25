@@ -9,6 +9,7 @@ export function normalizeWrite(write: StagedWrite): StagedWrite {
 		throw invalid(`Invalid swapRecord CID for ${write.collection}/${write.rkey}`);
 	}
 	if (write.action === 'delete') {
+		if (write.swapRecord === null) throw invalid('A delete cannot use a null swapRecord');
 		const normalized: StagedDelete = {
 			action: 'delete',
 			collection: write.collection,
@@ -21,7 +22,10 @@ export function normalizeWrite(write: StagedWrite): StagedWrite {
 	if (write.action !== 'put') {
 		throw invalid('A staged write action must be "put" or "delete"');
 	}
-	if (!isPlainObject(write.record)) throw invalid('A staged record must be a plain object');
+	if (!isPlainObject(write.record) || isReservedLocalValue(write.record))
+		throw invalid('A staged record must be a plain object, not a placeholder');
+	if (write.record.$type !== undefined && write.record.$type !== write.collection)
+		throw invalid('Record $type must match its collection');
 
 	const normalized: StagedPut = {
 		action: 'put',
@@ -34,7 +38,14 @@ export function normalizeWrite(write: StagedWrite): StagedWrite {
 }
 
 export function normalizeWrites(writes: readonly StagedWrite[]): StagedWrite[] {
-	return writes.map(normalizeWrite);
+	const compacted = new Map<string, StagedWrite>();
+	for (const input of writes) {
+		const write = normalizeWrite(input);
+		const key = JSON.stringify([write.collection, write.rkey]);
+		compacted.delete(key);
+		compacted.set(key, write);
+	}
+	return [...compacted.values()];
 }
 
 function normalizeValue(value: unknown, path: string, stack: WeakSet<object>): unknown {
@@ -82,7 +93,12 @@ function normalizeValue(value: unknown, path: string, stack: WeakSet<object>): u
 		const output: Record<string, unknown> = {};
 		for (const [key, item] of Object.entries(value)) {
 			if (item === undefined) continue;
-			output[key] = normalizeValue(item, `${path}.${key}`, stack);
+			Object.defineProperty(output, key, {
+				value: normalizeValue(item, `${path}.${key}`, stack),
+				enumerable: true,
+				writable: true,
+				configurable: true
+			});
 		}
 		return output;
 	} finally {

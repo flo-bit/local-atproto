@@ -19,5 +19,6 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm format:check
       - run: pnpm check
+      - run: pnpm --filter field-notes exec playwright install --with-deps chromium firefox webkit
       - run: pnpm test:run
       - run: pnpm build

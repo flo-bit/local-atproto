@@ -4,9 +4,9 @@ This file records implementation decisions and progress so work can resume safel
 
 ## 2026-08-07 — project start
 
-- Created the `05-atproto-outbox` planning folder and initialized a local Git repository.
-- Product name: **ATProto Outbox**.
-- Planned packages: framework-neutral `atproto-record-outbox` and `@svelte-atproto/outbox`.
+- Created the `05-local-atproto` planning folder and initialized a local Git repository.
+- Product name: **local-atproto**.
+- Planned packages: framework-neutral `local-atproto` and `@svelte-atproto/local`.
 - Core model: mutable actor-neutral workspace of compacted ATProto puts/deletes; publishing creates an immutable snapshot bound to an explicitly confirmed target DID.
 - Publishing is always explicit, even when authenticated. Staging and publishing are separate operations.
 - Local values use typed sentinel objects for eventual DID, same-repo AT URI, and local blob references. Final records are materialized into copies; workspace values stay portable.
@@ -19,9 +19,9 @@ This file records implementation decisions and progress so work can resume safel
 ### Progress: core vertical slice
 
 - Aligned `PLAN.md` with the trimmed v1 and initialized the pnpm monorepo.
-- Implemented `atproto-record-outbox` with IndexedDB workspaces, compacted/replaceable writes, explicit SHA-256 blob ingestion, local DID/URI refs, immutable publication attempts, sequential checkpointed publication, retries, errors/conflicts, basic GC, events, and a structural publisher contract.
+- Implemented `local-atproto` with IndexedDB workspaces, compacted/replaceable writes, explicit SHA-256 blob ingestion, local DID/URI refs, immutable publication attempts, sequential checkpointed publication, retries, errors/conflicts, basic GC, events, and a structural publisher contract.
 - Added an atcute `Client` publisher adapter using typed `com.atproto.repo.uploadBlob`, `putRecord`, and `deleteRecord` calls.
-- Implemented `@svelte-atproto/outbox` readable stores for workspaces, writes, attempts, lists, and progress.
+- Implemented `@svelte-atproto/local` readable stores for workspaces, writes, attempts, lists, and progress.
 - Added 23 passing useful tests across core and Svelte, including reload persistence, namespace isolation, blob dedupe, normalization, immutable snapshots, wrong-account rejection, materialization, interrupted publication/retry, conflicts, validation, atcute mapping, and reactive stores.
 - Kept the agreed scope cuts: local strong refs, automatic nested Blob ingestion, cross-tab publication leases, and `applyWrites` remain deferred.
 
@@ -58,3 +58,37 @@ This file records implementation decisions and progress so work can resume safel
 - A subsequent live JPEG upload exposed missing OAuth blob permissions. Added explicit PNG/JPEG/WebP/GIF blob scopes, aligned file selection and the 10 MB limit with the lexicon, and added metadata coverage. Re-ran the complete browser OAuth flow with a real JPEG: blob upload and both record puts succeeded, then all diagnostic records were deleted.
 - Added `/view`, a no-login public account reader. It resolves a handle or DID, paginates both custom collections from the actor's PDS, preserves each notebook's linked-note order, renders direct PDS blob images, exposes shareable `?actor=` URLs, and reports missing linked records. Unit and mocked-browser coverage exercise record assembly and rendering.
 - Live-tested the reader by creating a temporary linked notebook, note, and JPEG on the dedicated Eurosky account, loading them by handle in Chrome, and deleting both diagnostic records afterward. The test collections were confirmed empty.
+
+## Review follow-up — publication consistency
+
+- Separated portable workspace puts from account-bound publication plans; local saving no longer depends on authentication or target baselines. Default plans are create-only; deletes/CID guards are explicitly planned per DID.
+- Enforced terminal states and one unresolved attempt per workspace/target. Added explicit supersession, stale-local-revision checks, and refusal to execute older legacy snapshots after newer plans exist.
+- Split publication execution into `execution.ts`. Persist dispatch intents before record requests, reconcile uncertain outcomes through direct repository reads, and refuse blind replay. Added reconcile-only and durable progress APIs.
+- Added renewable fenced IndexedDB repository leases shared by instances/tabs, complete asset/final-record preflight, exact result-identity validation, and optional atomic publication. The atcute adapter checks record preconditions under a repository commit guard.
+- Made completion and workspace publication bookkeeping one transaction. Added forward v1-to-v2 migration, conservative recovery of legacy dispatches, blocked/versionchange handling, structured local quota errors, and safe error-detail cloning.
+- Browser matrix testing exposed WebKit Blob/File IndexedDB serialization failures. Store asset bytes and reconstruct public Blobs, while reading legacy Blob rows.
+- Updated Field Notes with frozen account/plan previews, create/update/delete counts, scoped partial-effect baselines, collision/remote-adoption decisions, lexicon limits, persistence requests, and recovery/supersession UI.
+- Fixed Svelte removal/stale-query handling and durable late-subscriber progress. Replaced direct router history mutation with SvelteKit navigation state.
+- Added failure-boundary, lease, migration, CAS, atomic/fallback and store regressions; Chromium/Firefox/WebKit tests include two tabs, lost responses, and the complete mocked editor publication/update/delete/reload flow.
+- Added a dedicated-account-only opt-in real-PDS contract test and a pre-1.0 breaking-change changeset. No live account or credentials were used for this implementation; the dedicated live-PDS run remains a release gate.
+- Final diff review added durable create-only retry guards (including reconcile-only/crash boundaries), dirty-save retention that blocks OAuth after failed persistence, and stale-confirmation regression coverage.
+- Final verification passed: 83 unit tests, 27 Chromium/Firefox/WebKit browser tests, checks with 0 Svelte errors/warnings, production builds, formatting, whitespace checks, and local pnpm tarball inspection for both packages. The real-PDS test remained explicitly skipped.
+- Current guarantees and storage notes are in `PUBLICATION_SEMANTICS.md`; the old plan/review are explicitly historical.
+
+## Unpublished-project simplification and live PDS
+
+- Confirmed that these packages have never been published. Removed v1-to-v2 migration code/fixtures, legacy Blob-row readers, legacy-history execution checks, reconciliation-time upload fallback, and the unnecessary breaking-change changeset.
+- Initialize the complete schema directly at version 1; byte-backed assets, leases, checkpoints, terminal-state enforcement and explicit supersession remain. Replaced migration coverage with fresh-schema/reopen coverage. Old development data must be cleared explicitly, never automatically.
+- Ran the dedicated-account live contract on Eurosky. Verified PNG upload and byte-for-byte download, atomic publication, guarded update, stale-plan conflict, direct readback, and generated-record deletion/absence. Corrected a test assertion that expected `null` instead of the adapter's documented `undefined` for missing records.
+- Authentication credentials/JWTs were kept out of project files; access tokens were supplied only through the child test process environment. The PDS rejected temporary session revocation with HTTP 400 `InvalidRequest`; no tokens were persisted. Unreferenced image blobs remain subject to PDS garbage collection.
+- Final verification after simplification passed: 83 unit tests, 27 Chromium/Firefox/WebKit browser tests, the separately enabled live-PDS contract, type/Svelte checks (0 errors/warnings), production builds, formatting and whitespace checks.
+- No packages were published.
+
+## local-atproto naming
+
+- Renamed the project folder to `05-local-atproto`, preserving its numeric prefix and Git history/uncommitted work.
+- Renamed the core package to `local-atproto`, Svelte bindings to `@svelte-atproto/local`, and private workspace to `local-atproto-workspace`.
+- Updated imports, package metadata/repository links, workspace dependency links/lockfile, documentation and Field Notes branding.
+- Renamed the default IndexedDB database and BroadcastChannel prefix to `local-atproto`. Existing prototype storage is untouched and is not migrated.
+- Publication APIs (`createOutbox`, `AtprotoOutbox`, etc.) remain unchanged; no compatibility aliases were added.
+- Verification passed from the renamed folder: 83 unit tests, 27 Chromium/Firefox/WebKit tests, type/Svelte checks, production builds, formatting, frozen-lockfile installation and packed-package smoke tests for the core, `/atcute` adapter and Svelte bindings. No packages were published and no live-account test was rerun for this naming-only change.

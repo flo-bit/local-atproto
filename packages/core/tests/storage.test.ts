@@ -45,14 +45,8 @@ describe('workspaces and IndexedDB storage', () => {
 		});
 		const workspace = await outbox.createWorkspace();
 		await outbox.stageWrites(workspace.id, [put('a', 'a'), put('b', 'b')]);
-		await outbox.replaceWrites(workspace.id, [
-			put('c', 'c'),
-			{ action: 'delete', collection, rkey: 'a' }
-		]);
-		expect(await outbox.listWrites(workspace.id)).toEqual([
-			put('c', 'c'),
-			{ action: 'delete', collection, rkey: 'a' }
-		]);
+		await outbox.replaceWrites(workspace.id, [put('c', 'c')]);
+		expect(await outbox.listWrites(workspace.id)).toEqual([put('c', 'c')]);
 		outbox.close();
 	});
 
@@ -149,18 +143,19 @@ describe('workspaces and IndexedDB storage', () => {
 				link: localUri({ collection, rkey: 'other' })
 			}
 		});
-		await outbox.stageWrites(workspace.id, [
-			{
-				action: 'put',
-				collection,
-				rkey: 'create-only',
-				record: { text: 'new' },
-				swapRecord: null
-			}
-		]);
-		expect(await outbox.getWrite(workspace.id, { collection, rkey: 'create-only' })).toMatchObject({
-			swapRecord: null
+		const attempt = await outbox.createPublication(workspace.id, {
+			targetDid: DID,
+			writes: [
+				{
+					action: 'put',
+					collection,
+					rkey: 'create-only',
+					record: { text: 'new' },
+					swapRecord: null
+				}
+			]
 		});
+		expect(await outbox.listPublicationWrites(attempt.id)).toMatchObject([{ swapRecord: null }]);
 
 		await expect(
 			outbox.stageWrites(workspace.id, [

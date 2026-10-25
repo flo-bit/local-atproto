@@ -1,7 +1,7 @@
 {
 	"extends": "../../tsconfig.base.json",
 	"compilerOptions": {
-		"types": ["@atcute/atproto", "vitest/globals"]
+		"types": ["@atcute/atproto", "vitest/globals", "node"]
 	},
 	"include": ["src", "tests", "tsdown.config.ts"]
 }

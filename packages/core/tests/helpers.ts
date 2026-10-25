@@ -24,6 +24,15 @@ export class FakePublisher implements RepoPublisher {
 		retryable: true
 	});
 	#calls = 0;
+	readonly records = new Map<
+		string,
+		{ uri: string; cid: string; record: Record<string, unknown> }
+	>();
+
+	async getRecord(input: { collection: string; rkey: string }) {
+		const remote = this.records.get(JSON.stringify([input.collection, input.rkey]));
+		return remote ? structuredClone(remote) : undefined;
+	}
 
 	constructor(did: Did = DID) {
 		this.did = did;
@@ -42,18 +51,33 @@ export class FakePublisher implements RepoPublisher {
 
 	async putRecord(input: PutRecordInput): Promise<{ uri: string; cid: string }> {
 		this.#maybeFail();
+		const current = await this.getRecord(input);
+		if (
+			(input.swapRecord === null && current) ||
+			(typeof input.swapRecord === 'string' && current?.cid !== input.swapRecord)
+		)
+			throw new OutboxError('conflict', 'CID changed');
 		this.puts.push(structuredClone(input));
 		const alphabet = 'abcdefghijklmnopqrstuvwxyz234567';
 		const marker = alphabet[this.puts.length % alphabet.length] ?? 'a';
-		return {
+		const result = {
 			uri: `at://${this.did}/${input.collection}/${input.rkey}`,
 			cid: `bafkrei${marker.repeat(52)}`
 		};
+		this.records.set(JSON.stringify([input.collection, input.rkey]), {
+			...result,
+			record: structuredClone(input.record)
+		});
+		return result;
 	}
 
 	async deleteRecord(input: DeleteRecordInput): Promise<void> {
 		this.#maybeFail();
+		const current = await this.getRecord(input);
+		if (current && input.swapRecord !== undefined && current.cid !== input.swapRecord)
+			throw new OutboxError('conflict', 'CID changed');
 		this.deletes.push(structuredClone(input));
+		this.records.delete(JSON.stringify([input.collection, input.rkey]));
 	}
 
 	clearFailure(): void {

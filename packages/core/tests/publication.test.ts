@@ -41,10 +41,15 @@ describe('publication', () => {
 					image,
 					text: 'hello'
 				}
-			},
-			{ action: 'delete', collection: noteCollection, rkey: 'old-note' }
+			}
 		]);
-		const attempt = await outbox.createPublication(workspace.id, { targetDid: DID });
+		const attempt = await outbox.createPublication(workspace.id, {
+			targetDid: DID,
+			writes: [
+				...(await outbox.listWrites(workspace.id)),
+				{ action: 'delete', collection: noteCollection, rkey: 'old-note' }
+			]
+		});
 		const publisher = new FakePublisher();
 		const progress = vi.fn();
 
@@ -129,8 +134,7 @@ describe('publication', () => {
 		});
 		expect(wrongPublisher.calls).toBe(0);
 		expect(await outbox.getPublication(attempt.id)).toMatchObject({
-			status: 'failed',
-			error: { code: 'wrong-account' }
+			status: 'prepared'
 		});
 		outbox.close();
 	});
@@ -155,7 +159,9 @@ describe('publication', () => {
 		const attempt = await first.createPublication(workspace.id, { targetDid: DID });
 		const publisher = new FakePublisher();
 		publisher.failAt = 2; // Blob succeeds and the first put fails.
-		await expect(first.publish(attempt.id, publisher)).rejects.toMatchObject({ code: 'network' });
+		await expect(first.publish(attempt.id, publisher)).rejects.toMatchObject({
+			code: 'indeterminate'
+		});
 		expect(publisher.uploads).toHaveLength(1);
 		expect(publisher.puts).toHaveLength(0);
 		first.close();
@@ -205,7 +211,7 @@ describe('publication', () => {
 		const publisher = new FakePublisher();
 		publisher.putRecord = async () => ({ uri: 'not-an-at-uri', cid: 'not-a-cid' });
 		await expect(outbox.publish(attempt.id, publisher)).rejects.toMatchObject({
-			code: 'publisher-error'
+			code: 'indeterminate'
 		});
 		expect((await outbox.getPublicationResult(attempt.id)).puts).toEqual([]);
 		outbox.close();

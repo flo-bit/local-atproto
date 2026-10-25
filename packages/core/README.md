@@ -1,26 +1,19 @@
-# `atproto-record-outbox`
+# `local-atproto`
 
-Framework-neutral IndexedDB staging for ATProto records. Records can be prepared before authentication and later published to an explicitly confirmed repo through an application-provided publisher.
-
-## Install
+Browser-side IndexedDB staging for ATProto content, followed by explicit, account-confirmed publication. Imports are SSR-safe; call `createOutbox` in the browser.
 
 ```sh
-pnpm add atproto-record-outbox
+pnpm add local-atproto
 ```
 
-The package is browser-only at runtime. Imports are SSR-safe, but call `createOutbox` after reaching the browser.
-
-## Vanilla usage
+## Create first
 
 ```ts
-import { createOutbox, localDid, localUri } from 'atproto-record-outbox';
-import { createAtcutePublisher } from 'atproto-record-outbox/atcute';
+import { createOutbox, localDid, localUri } from 'local-atproto';
 
 const outbox = await createOutbox({ namespace: 'com.example.notes' });
-const workspace = await outbox.createWorkspace({ label: 'New notebook' });
-
-// Finalize/compress application assets first, then ingest them explicitly.
-const image = await outbox.addBlob(file);
+const workspace = await outbox.createWorkspace();
+const image = await outbox.addBlob(file); // finalize/compress assets first
 
 await outbox.replaceWrites(workspace.id, [
 	{
@@ -37,118 +30,96 @@ await outbox.replaceWrites(workspace.id, [
 		action: 'put',
 		collection: 'com.example.note',
 		rkey: 'one',
-		record: {
-			$type: 'com.example.note',
-			notebook: localUri({ collection: 'com.example.notebook', rkey: 'main' }),
-			image,
-			text: 'Created before sign-in'
-		}
+		record: { $type: 'com.example.note', text: 'Before sign-in', image }
 	}
 ]);
 ```
 
-`replaceWrites` atomically replaces the workspace's complete write set. Use `stageWrites` when changing only selected record keys. Repeated operations for `(collection, rkey)` are compacted to the latest operation.
+Workspaces contain **portable puts only**. They do not contain remote deletes or `swapRecord` preconditions. Removing a local record uses `removeWrite` or a complete `replaceWrites`; the application later derives remote deletes from the selected DID's baseline.
 
-### OAuth handoff
+`stageWrites` changes selected keys; `replaceWrites` atomically replaces the complete content set. Repeated keys compact to their last operation. Both accept `{ expectedRevision }` to detect competing local editors. A `stale-workspace` error preserves existing data—reload/merge explicitly instead of silently retrying a whole-workspace replacement.
 
-When an unauthenticated user presses Publish:
+## Choose the account, then freeze the plan
 
-```ts
-await outbox.markReady(workspace.id);
-// Start your OAuth flow. Keep workspace.id in the return URL or local state.
-```
+Before OAuth, finish saving and call `markReady`. Ready does **not** authorize publication. OAuth must grant the record collections and uploaded MIME types, e.g. `atproto repo:com.example.note repo:com.example.notebook blob:image/png`.
 
-After OAuth, ask the user to confirm the account. Do not publish automatically merely because a session exists. The OAuth request must grant both the record collections and every blob MIME type the app can upload—for example, `repo:com.example.note blob:image/jpeg blob:image/png`. Otherwise `uploadBlob` fails with `ScopeMissingError` even when record writes are authorized.
+After authentication, capture the DID and client, ask for explicit confirmation, then:
 
 ```ts
+import { createAtcutePublisher } from 'local-atproto/atcute';
+
+const targetDid = session.did;
+const publisher = createAtcutePublisher({ did: targetDid, client });
+const current = await outbox.getWorkspace(workspace.id);
+const preview = await outbox.previewPublication(workspace.id, { targetDid });
+// Display target account and preview; abort/re-confirm if account/content changes.
 const attempt = await outbox.createPublication(workspace.id, {
-	targetDid: session.did
+	targetDid,
+	expectedRevision: current!.revision
 });
+const result = await outbox.publish(attempt.id, publisher);
+```
 
-const publisher = createAtcutePublisher({
-	did: session.did,
-	client: authenticatedAtcuteClient
+Without an explicit plan, publication snapshots current content **in one transaction** and makes all puts create-only (`swapRecord: null`). Existing records cause a conflict, never an implicit overwrite.
+
+For updates/deletes, derive a plan from a baseline belonging to the confirmed DID:
+
+```ts
+const writes = [
+	{ action: 'put' as const, collection, rkey, record, swapRecord: priorCid },
+	{ action: 'delete' as const, collection, rkey: removedKey, swapRecord: removedCid }
+];
+const preview = await outbox.previewPublication(workspace.id, {
+	targetDid,
+	writes,
+	expectedRevision: current!.revision
 });
-
-const result = await outbox.publish(attempt.id, publisher, {
-	onProgress(progress) {
-		console.log(progress.phase, progress.completed, progress.total);
-	}
+const attempt = await outbox.createPublication(workspace.id, {
+	targetDid,
+	writes,
+	expectedRevision: current!.revision
 });
 ```
 
-`localDid()` becomes the confirmed DID, `localUri(...)` becomes an `at://<did>/<collection>/<rkey>` string, and local blob refs become the values returned by `com.atproto.repo.uploadBlob`. Materialization operates on copies; the workspace remains portable.
+The plan is normalized, compacted and frozen; it never replaces workspace content. Explicit puts without `swapRecord` are intentional unconditional overwrites—reserve them for a deliberate user decision. `localDid()` and `localUri()` resolve to the target DID, and blob placeholders resolve to that target's uploaded blobs. Materialization does not modify content or snapshots.
 
-### Retry
+Baselines remain application-owned. Include **completed partial/abandoned effects**, not only successful attempts. Field Notes demonstrates checkpoint folding, direct repository reads, collision handling, and explicit remote-state adoption without silently rebasing conflicts.
 
-Publication checkpoints every successful blob upload, put, and delete. A retry of the same immutable attempt skips completed operations:
+## Recovery and supersession
 
-```ts
-try {
-	await outbox.publish(attempt.id, publisher);
-} catch (error) {
-	// Later, after connectivity/auth is restored:
-	await outbox.retryPublication(attempt.id, publisher);
-}
-```
+Only one unresolved attempt per `(workspace, targetDid)` may exist. Creating another returns `unresolved-publication`. Choose:
 
-A publication attempt is permanently bound to `targetDid`. Passing a publisher for another DID fails before network access. Successful attempts cannot subsequently be marked abandoned; use explicit history removal only when the application intentionally wants to discard their checkpoints.
+- **Resume the old snapshot:** `retryPublication(id, publisher)`.
+- **Reconcile without new mutations:** `reconcilePublication(id, publisher)`.
+- **Explicitly supersede:** abandon the reconciled old attempt, build a new plan/baseline, then confirm it again.
 
-### Updates, deletes, and conflicts
+`listPublications`, `listPublicationWrites`, `getPublicationResult`, and `getPublicationProgress` restore recovery UI after reload. Progress is derived from durable checkpoints, not just ephemeral events.
 
-Stage deletes explicitly:
+The engine persists an intent **before** a record request and completion **after** its response. If the response/checkpoint is lost, status becomes `indeterminate`. With `publisher.getRecord`, retry can recognize content-equivalent puts or missing deletes and checkpoint them without dispatching again. It retries only when the original precondition still holds (an absent unconditional put is retried create-only). Differing remote state or a publisher without repository reads remains uncertain, rather than being blindly overwritten.
 
-```ts
-await outbox.stageWrites(workspace.id, [
-	{ action: 'delete', collection: 'com.example.note', rkey: 'old' }
-]);
-```
+Successful and abandoned attempts are terminal. Abandonment does not roll back remote effects. Uncertain attempts cannot normally be abandoned or removed. The deliberate escape hatch `abandonPublication(id, { acceptUncertainOutcome: true })` accepts that uncertainty; require user review and rebuild the baseline from current repository reads before a new plan. Never call it as an automatic retry policy.
 
-When editing data loaded from a PDS, pass its CID as `swapRecord` on a put/delete. Use `swapRecord: null` on a put to require that the record does not exist yet. The atcute adapter classifies failed compare-and-swap requests as `conflict`; merging is left to the application.
+## Atomic capability and custom publishers
 
-Writes are sequential and checkpointed in v1, not atomic. Puts run before deletes. A failed attempt can therefore be partially visible remotely, and `getPublicationResult(attempt.id)` reports completed operations.
+The atcute adapter supplies direct repository reads and atomic `applyWrites` (up to 200 operations). It reads a repository commit **before** checking individual record preconditions, then uses `swapCommit` to fence changes during those reads. `atomic: false` disables this capability on the adapter or for one publish call. Plans exceeding the capability limit use sequential puts, then deletes.
 
-## Custom publishers
+Custom publishers implement `did`, `uploadBlob`, `putRecord`, and `deleteRecord` (missing records count as success). Optional capabilities are:
 
-The core does not own OAuth. Browser clients and authenticated server proxies can both implement:
+- `getRecord(key)` → `{ uri, cid, record } | undefined`, from the repository, not an eventually consistent appview;
+- `applyWrites({ writes })` → put results, enforcing **all** preconditions atomically;
+- `maxAtomicWrites` → supported batch size.
 
-```ts
-interface RepoPublisher {
-	did: Did;
-	uploadBlob(input): Promise<AtprotoBlob>;
-	putRecord(input): Promise<{ uri: string; cid: string }>;
-	deleteRecord(input): Promise<void>; // missing record must count as success
-}
-```
+Throw `OutboxError` for structured failures. `auth-required`, `conflict`, and `invalid-record` from a mutation must mean it was **rejected without effects**. Network/abort/unknown failures after dispatch are potentially ambiguous. Adapter details must be safe to persist; never include credentials/headers. Uncloneable details are omitted. Returned URIs must exactly match the requested DID, collection, and rkey.
 
-Throw `OutboxError` with `network`, `auth-required`, `conflict`, or another documented code to preserve structured retry/error behavior. `createAtcutePublisher` provides this mapping for an authenticated `@atcute/client` `Client`.
+## Validation, storage and guarantees
 
-## Main API
+- Every asset is checked before network access; all final records are validated before the first record mutation. Supply `createOutbox({ validateRecord })` for lexicon and encoded-size rules. Validators receive copies and cannot transform the published record. Blob uploads can still occur before final validation.
+- Publication uses a renewable, fenced IndexedDB lease per `(database, namespace, DID)`, with a 30-second expiry and 5-second heartbeat. Concurrent execution/abandon/removal returns `busy`. A crashed executor can be recovered after expiry. Leases cannot cancel already-dispatched remote requests or coordinate different origins/databases/namespaces; use CAS for remote concurrency.
+- This is **not exactly-once delivery** or a general sync database. Reconciliation establishes current content-equivalence, not proof of historical execution. Sequential publication can be partially visible; atomic record publication excludes blob uploads.
+- Success and workspace publication bookkeeping commit together. Local content is never automatically deleted.
+- Assets are SHA-256-addressed bytes in IndexedDB, exposed as `Blob`s. Byte storage avoids WebKit Blob serialization failures. GC retains assets referenced by any workspace or retained attempt.
+- A fresh database initializes the complete version-1 schema; its default name is `local-atproto`. These packages are unpublished: there are no prototype migrations or old asset-format readers. Clear an old local development database explicitly before using this version; the library never automatically erases data. It closes on `versionchange` and refuses unsupported future versions. Subscribe to `storage-closed`; `onStorageEvent` also reports blocked opening before an instance exists.
+- Public local-save quota failures are structured `quota` errors. Browser eviction/cleared site data can still destroy unpublished work. Request persistence explicitly and keep independent backups.
+- Storage is origin-scoped, unencrypted, and accessible to JavaScript on that origin. Namespaces isolate API consumers, not malicious scripts. OAuth credentials are never owned by the outbox.
 
-- Workspaces: `createWorkspace`, `getWorkspace`, `listWorkspaces`, `markReady`, `markEditing`, `removeWorkspace`.
-- Writes: `stageWrites`, `replaceWrites`, `getWrite`, `listWrites`, `removeWrite`.
-- Assets: `addBlob`, `getBlob`, `hasBlob`, `collectGarbage`, `requestPersistentStorage`.
-- Publication: `createPublication`, `publish`, `retryPublication`, `getPublicationResult`, `abandonPublication`, `removePublication`.
-- Reactivity: `subscribe` emits workspace, write, attempt, asset, and progress events, including changes from another tab through `BroadcastChannel`. Subscriber failures are reported through `globalThis.reportError` when available and do not turn committed mutations into rejected calls.
-
-## Type-safe local records
-
-Generated lexicon types can be widened without replacing them with `unknown`:
-
-```ts
-const record = {
-	$type: 'com.example.note',
-	notebook: localUri({ collection: 'com.example.notebook', rkey: 'main' }),
-	image
-} satisfies LocalRecord<GeneratedNoteRecord>;
-```
-
-Final lexicon validation can be supplied through `createOutbox({ validateRecord })`; it runs after placeholders are materialized and before a network put.
-
-## Storage and limitations
-
-- Data is origin-scoped IndexedDB, unencrypted, and accessible to JavaScript on the same origin.
-- Clearing site data or browser eviction can remove unpublished work. Applications should communicate this and may call `requestPersistentStorage()` after user consent.
-- IndexedDB cannot carry data between custom domains/origins.
-- V1 has no merged remote reads, local strong refs, `applyWrites`, service worker, cross-tab publication lock, or CRDT implementation.
-- A successful publication does not delete its workspace or attempt; cleanup is always explicit.
+See [publication semantics](https://github.com/flo-bit/local-atproto/blob/main/PUBLICATION_SEMANTICS.md) for the lifecycle, storage contract and release verification. Strong local references, background publication, merged remote reads and CRDTs remain outside scope.

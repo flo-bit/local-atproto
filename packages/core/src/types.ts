@@ -98,7 +98,7 @@ export interface WorkspaceQuery {
 }
 
 export type PublicationStatus =
-	'prepared' | 'publishing' | 'failed' | 'conflict' | 'succeeded' | 'abandoned';
+	'prepared' | 'publishing' | 'failed' | 'conflict' | 'indeterminate' | 'succeeded' | 'abandoned';
 
 export type PublicationErrorCode =
 	| 'wrong-account'
@@ -110,7 +110,11 @@ export type PublicationErrorCode =
 	| 'quota'
 	| 'aborted'
 	| 'publisher-error'
-	| 'storage-error';
+	| 'storage-error'
+	| 'busy'
+	| 'stale-workspace'
+	| 'unresolved-publication'
+	| 'indeterminate';
 
 export interface SerializedPublicationError {
 	code: PublicationErrorCode;
@@ -162,7 +166,30 @@ export interface PublicationProgress {
 	assetKey?: string;
 }
 
+export interface CreatePublicationOptions {
+	targetDid: Did;
+	/** Target-specific operations; never replaces the portable workspace. */
+	writes?: readonly StagedWrite[];
+	expectedRevision?: number;
+}
+
+export interface WriteOptions {
+	expectedRevision?: number;
+}
+
+export interface PublicationPreview {
+	workspaceRevision: number;
+	puts: number;
+	deletes: number;
+	blobs: number;
+	unconditionalPuts: number;
+	creates: number;
+	updates: number;
+}
+
 export interface PublishOptions {
+	/** Use an atomic publisher capability when available (default true). */
+	atomic?: boolean;
 	signal?: AbortSignal;
 	onProgress?: (progress: PublicationProgress) => void;
 }
@@ -184,8 +211,24 @@ export interface DeleteRecordInput extends RepoRecordKey {
 	signal?: AbortSignal;
 }
 
+export interface RemoteRecord {
+	uri: string;
+	cid: Cid;
+	record: Record<string, unknown>;
+}
+
+export interface ApplyWritesInput {
+	writes: readonly StagedWrite[];
+	signal?: AbortSignal;
+}
+
 export interface RepoPublisher {
 	readonly did: Did;
+	/** Reads must go directly to the repository, not an eventually consistent appview. */
+	getRecord?(input: RepoRecordKey & { signal?: AbortSignal }): Promise<RemoteRecord | undefined>;
+	/** Must enforce every swapRecord precondition atomically. */
+	applyWrites?(input: ApplyWritesInput): Promise<AtprotoPutResult[]>;
+	maxAtomicWrites?: number;
 	uploadBlob(input: UploadBlobInput): Promise<AtprotoBlob>;
 	putRecord(input: PutRecordInput): Promise<{ uri: string; cid: Cid }>;
 	/** Deleting a missing record must resolve successfully. */
@@ -206,6 +249,8 @@ export interface CreateOutboxOptions {
 	/** Primarily useful for deterministic tests. */
 	generateId?: () => string;
 	broadcast?: boolean;
+	/** Also fires while opening the database, before an instance can be subscribed. */
+	onStorageEvent?: (type: 'storage-blocked' | 'storage-closed') => void;
 }
 
 export type OutboxEvent =
@@ -214,7 +259,9 @@ export type OutboxEvent =
 	| { type: 'writes-changed'; workspaceId: string }
 	| { type: 'publication-changed'; attemptId: string; workspaceId: string }
 	| { type: 'publication-progress'; progress: PublicationProgress }
-	| { type: 'asset-changed'; assetKey: string };
+	| { type: 'asset-changed'; assetKey: string }
+	| { type: 'storage-blocked' }
+	| { type: 'storage-closed' };
 
 export type OutboxListener = (event: OutboxEvent) => void;
 
