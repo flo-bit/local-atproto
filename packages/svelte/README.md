@@ -8,7 +8,26 @@ Thin Svelte readable stores for [`local-atproto`](https://www.npmjs.com/package/
 pnpm add local-atproto @svelte-atproto/local
 ```
 
-## Svelte usage
+## Personal-data stores
+
+```ts
+import {
+	personalCollectionStore,
+	personalRecordStore,
+	personalSyncStore
+} from '@svelte-atproto/local';
+
+const notes = data.collection(ComExampleNote.mainSchema);
+const allNotes = personalCollectionStore(notes);
+const currentNote = personalRecordStore(notes, id);
+const sync = personalSyncStore(data);
+```
+
+Collection/record stores expose `AsyncState` containing typed entries (`id`, local `revision`, `pending`, `valid`, and `value`). Invalid remote records are retained as invalid entries rather than removed. Check `entry.valid` before using the inferred value. Queries react to local writes and incoming snapshots and immediately clear previous-account data on account transitions. Use `expectedRevision` when saving a previously loaded editor buffer; incoming UI updates must not themselves trigger outgoing writes.
+
+The sync store exposes local-only/idle/syncing/error/closed status and the current target. See [the personal-data guide](https://github.com/flo-bit/local-atproto/blob/main/PERSONAL_DATA.md). Personal-data synchronization is owned by the core, not these bindings.
+
+## Explicit outbox usage
 
 Create the outbox in the browser:
 
@@ -78,6 +97,6 @@ Publication state and progress:
 - `publicationListStore(outbox, query?)` → `AsyncState<PublicationAttempt[]>`
 - `publicationProgressStore(outbox, attemptId)` → durable checkpoint-derived `PublicationProgress | undefined`, then live updates
 
-`AsyncState` always keeps a correctly shaped `data` value and retains the latest accepted data if a refresh fails. Obsolete responses cannot replace it; workspace removal invalidates writes. Imports are SSR-safe; IndexedDB is only touched by the core when `createOutbox` is called.
+`AsyncState` always keeps a correctly shaped `data` value and retains the latest accepted data if a refresh fails. Obsolete responses cannot replace it; workspace removal invalidates writes. Imports are SSR-safe; IndexedDB is only touched when the core's `createOutbox` or `openPersonalData` is called.
 
 See the [Field Notes example](https://github.com/flo-bit/local-atproto/tree/main/examples/field-notes) for OAuth handoff, editing, publication, retries, and continued updates.

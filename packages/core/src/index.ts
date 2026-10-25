@@ -1,3 +1,21 @@
+export { openPersonalData, PersonalData, PersonalCollection } from './personal.js';
+export { PersonalDataError } from './personal-types.js';
+export type {
+	CollectionInput,
+	CollectionValue,
+	EntryMetadata,
+	OpenPersonalDataOptions,
+	PersonalConnection,
+	PersonalDataEvent,
+	PersonalDataListener,
+	PersonalEntry,
+	PersonalErrorCode,
+	PersonalRecordSchema,
+	PersonalSyncState,
+	PersonalValue,
+	PersonalWriteOptions,
+	SpaceSnapshot
+} from './personal-types.js';
 export { createOutbox, AtprotoOutbox } from './outbox.js';
 export { OutboxError } from './errors.js';
 export { localDid, localUri, isLocalBlobRef, isLocalDidRef, isLocalUriRef } from './references.js';

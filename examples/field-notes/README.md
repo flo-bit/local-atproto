@@ -23,6 +23,10 @@ For a deployed static build, copy `.env.example` to `.env` and set `VITE_PUBLIC_
 pnpm --filter field-notes build
 ```
 
+## Personal-data browser checks
+
+The existing UI remains an **explicit-publication** example. A separate `src/lib/personal.ts` browser entry exposes the personal-data API and an atcute-generated `com.example.note` schema for real-browser persistence/blob and cross-tab CAS tests. Its source lexicon is in `lexicons/personal/`; regenerate with `pnpm --filter field-notes lexicons`. This does not enable private Spaces uploads in the existing UI or change its OAuth scopes. See [the personal-data guide](../../PERSONAL_DATA.md) for actual Spaces integration.
+
 ## What it exercises
 
 - anonymous IndexedDB editing and reload restoration;

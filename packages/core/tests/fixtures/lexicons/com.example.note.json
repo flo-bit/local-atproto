@@ -1,0 +1,20 @@
+{
+	"lexicon": 1,
+	"id": "com.example.note",
+	"defs": {
+		"main": {
+			"type": "record",
+			"key": "any",
+			"record": {
+				"type": "object",
+				"required": ["title", "text"],
+				"properties": {
+					"title": { "type": "string", "maxLength": 300 },
+					"text": { "type": "string" },
+					"document": { "type": "blob", "accept": ["application/json"], "maxSize": 10485760 },
+					"image": { "type": "blob", "accept": ["image/*"], "maxSize": 10485760 }
+				}
+			}
+		}
+	}
+}

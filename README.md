@@ -1,16 +1,19 @@
 # local-atproto
 
-Create locally. Publish when ready.
+Local-first ATProto data, before and after sign-in.
 
-local-atproto is an IndexedDB-backed staging and publication layer for ATProto records. Applications can create records and blobs before authentication, survive reloads and OAuth redirects, and explicitly publish an immutable snapshot to a confirmed DID afterward.
+Two separate browser APIs share the same goal of keeping local work safe:
+
+- **Personal data:** atcute-schema-typed local CRUD with automatic private Spaces sync across devices, using last-server-write-wins and complete-repo refreshes. Start with [PERSONAL_DATA.md](./PERSONAL_DATA.md).
+- **Explicit publication:** stage portable records/blobs before authentication, then publish an immutable snapshot to a confirmed DID. The existing outbox contract is unchanged.
 
 ## Packages
 
-- [`local-atproto`](./packages/core/README.md) — framework-neutral browser API and atcute publisher adapter.
+- [`local-atproto`](./packages/core/README.md) — framework-neutral personal-data/outbox APIs, atcute Spaces and publisher adapters.
 - [`@svelte-atproto/local`](./packages/svelte/README.md) — reactive Svelte stores over the core API.
 - [`Field Notes`](./examples/field-notes/README.md) — complete SvelteKit test application: anonymous photo-notebook editing, OAuth handoff, publication, updates/deletes, interruption/retry, and a public account notebook reader.
 
-## Principles
+## Explicit publication principles
 
 - Local save and PDS publication are separate, explicit actions.
 - A workspace contains portable ATProto puts; DID-specific deletes and CID guards belong to immutable publication plans.
@@ -28,6 +31,6 @@ pnpm build
 pnpm dev          # Field Notes on http://127.0.0.1:5173
 ```
 
-The repository is pre-1.0 and currently intended for local development. See [PUBLICATION_SEMANTICS.md](./PUBLICATION_SEMANTICS.md) for the current contract, fresh-storage and live-test instructions, [PLAN.md](./PLAN.md) for the original scope, and [DEVLOG.md](./DEVLOG.md) for implementation history. Atomic publication is optional; the atcute adapter supports it. No exactly-once delivery guarantee is made.
+The repository is pre-1.0 and currently intended for local development. The personal-data Spaces adapter targets an experimental upstream branch. Its private-data flow has been smoke-tested against the live Spaces alpha PDS using session authentication; browser OAuth with Spaces scopes still needs separate verification. See [PUBLICATION_SEMANTICS.md](./PUBLICATION_SEMANTICS.md) for the current contract, fresh-storage and live-test instructions, [PLAN.md](./PLAN.md) for the original scope, and [DEVLOG.md](./DEVLOG.md) for implementation history. Atomic publication is optional; the atcute adapter supports it. No exactly-once delivery guarantee is made.
 
 MIT licensed.

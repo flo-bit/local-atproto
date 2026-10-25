@@ -1,6 +1,9 @@
 # `local-atproto`
 
-Browser-side IndexedDB staging for ATProto content, followed by explicit, account-confirmed publication. Imports are SSR-safe; call `createOutbox` in the browser.
+Browser-side local-first ATProto records. Imports are SSR-safe; open databases only in the browser.
+
+- **Personal data + automatic private Spaces sync:** `openPersonalData`, generated atcute record schemas, `data.collection(schema)`, and `createAtcutePersonalConnection` from `local-atproto/spaces`. See [the personal-data guide](https://github.com/flo-bit/local-atproto/blob/main/PERSONAL_DATA.md) for CRUD, auth, blobs, last-server-write-wins semantics, limits and integration safety. This targets the experimental permissioned-data branch, not a released standard.
+- **Explicit publication outbox:** the existing `createOutbox` API below remains separate and unchanged.
 
 ```sh
 pnpm add local-atproto

@@ -92,3 +92,22 @@ This file records implementation decisions and progress so work can resume safel
 - Renamed the default IndexedDB database and BroadcastChannel prefix to `local-atproto`. Existing prototype storage is untouched and is not migrated.
 - Publication APIs (`createOutbox`, `AtprotoOutbox`, etc.) remain unchanged; no compatibility aliases were added.
 - Verification passed from the renamed folder: 83 unit tests, 27 Chromium/Firefox/WebKit tests, type/Svelte checks, production builds, formatting, frozen-lockfile installation and packed-package smoke tests for the core, `/atcute` adapter and Svelte bindings. No packages were published and no live-account test was rerun for this naming-only change.
+
+## Personal Spaces data — separate from explicit publication
+
+- Agreed on ordinary per-record last-server-write-wins rather than CRDTs or immutable revision histories. Offline edits/retries can replace newer remote content; this is an explicit tradeoff, not conflict prevention.
+- Added `openPersonalData`, atcute-generated-schema collection CRUD, local CAS tokens, atomic record/pending-state saves, and reactive core/Svelte queries. The outbox API and existing storage remain unchanged.
+- Added account/space-scoped data and blob caches, atomic opt-in anonymous adoption, and a durable local dataset selection so a cold offline reload can edit cached account data without OAuth credentials. Explicit disconnect returns to anonymous data; transient auth/network failures should not be wired as sign-out.
+- Added a `/spaces` atcute compatibility adapter targeting the inspected permissioned-data branch: deterministic owner-only simplespaces, no public fallback, mutable record writes/deletes, latest-commit checks and verified full STAR repo downloads. Incomplete or mismatched snapshots are rejected before local application. Own-account OAuth is supported, not shared-space credential/MAC flows.
+- Complete authoritative snapshots detect remote deletions without permanent tombstones or a sync envelope. Pending local edits overlay incoming snapshots; generation-aware acknowledgements and renewable IDB leases protect local races. Leases cannot fence already-dispatched remote writes.
+- Added typed local blob placeholders, normal blob staging uploads, authenticated private download/cache/prefetch, CID/size verification and conservative byte retention. Full repo sync does not include blob bytes. Applications must load/validate document-body blobs before editing, and keep attachment refs in record manifests rather than opaque JSON.
+- Read Atmo's storage handoff; retained UUID key support, unknown-record protection, explicit old-database migration responsibility and page-level integration guidance. `17-atmo-works` was not changed or migrated.
+- Added generated-schema fixtures, mocked-PDS/STAR tests, offline two-device/race/failure coverage and real-browser local persistence/cross-tab checks. See `PERSONAL_DATA.md` for API, scopes, resource limits, guarantees and the Atmo integration seam. No packages published; live experimental Spaces PDS/OAuth verification remains outstanding.
+- Verification passed: 129 unit tests, 33 Chromium/Firefox/WebKit browser tests, type/Svelte checks (0 errors/warnings), production builds, formatting, whitespace checks, frozen-lockfile installation and SSR-safe imports of core/Spaces/Svelte exports. The opt-in existing live-PDS test remained skipped at this stage; no live account had been used.
+
+### Live Spaces alpha smoke test
+
+- Used the user-provided dedicated test account on `https://spaces-alpha.host.bsky.network` with temporary session authentication. Credentials/tokens were not written to project files or printed; the temporary session was revoked afterward.
+- Added opt-in `tests/spaces.integration.test.ts`, gated by explicit dedicated-account acknowledgement and PDS/DID/access-token environment variables. It confirms the random test space is absent before creating anything, and only cleans up that generated space.
+- Live test passed: private JSON document and PNG staging/readback, public-path non-disclosure, full STAR/set-hash verification, anonymous adoption, cold offline cache restoration without credentials, ordered offline edits across two independent local databases, last-server-write-wins convergence, deletion propagation and empty snapshot handling.
+- Generated test space was deleted and confirmed absent. No existing spaces or records were modified. Browser OAuth with Spaces grants remains unverified; this run tested the session-authenticated transport path.
