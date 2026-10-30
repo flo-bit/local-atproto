@@ -53,7 +53,7 @@ it.skipIf(!enabled)(
 		const skey = `local-atproto-smoke-${crypto.randomUUID()}`;
 		const connection = createAtcutePersonalConnection({ did, client, spaceType, skey });
 		const key = `note-${crypto.randomUUID()}`;
-		const before = await rpc.get('com.atproto.simplespace.getSpace', {
+		const before = await rpc.get('com.atproto.space.getSpace', {
 			params: { space: connection.space },
 			as: 'json'
 		});
@@ -184,13 +184,13 @@ it.skipIf(!enabled)(
 		} finally {
 			await Promise.all([a?.close(), b?.close()]);
 			// Never delete any pre-existing space or enumerate/mutate unrelated account data.
-			const cleanup = await rpc.post('com.atproto.simplespace.deleteSpace', {
+			const cleanup = await rpc.post('com.atproto.space.deleteSpace', {
 				input: { space: connection.space },
 				as: null
 			});
 			if (!cleanup.ok && cleanup.data.error !== 'SpaceNotFound')
 				throw new Error('Could not clean up the generated private test space.');
-			const after = await rpc.get('com.atproto.simplespace.getSpace', {
+			const after = await rpc.get('com.atproto.space.getSpace', {
 				params: { space: connection.space },
 				as: 'json'
 			});

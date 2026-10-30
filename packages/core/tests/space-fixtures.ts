@@ -30,11 +30,20 @@ export function archive(
 	rows: Array<[string, Record<string, unknown>]> = [],
 	overrides: Record<string, unknown> = {}
 ) {
+	return rawArchive(
+		rows.map(([path, record]) => [path, encode(record)]),
+		overrides
+	);
+}
+/** Raw-byte variant for archives whose digest is valid but record encoding is not canonical. */
+export function rawArchive(
+	rows: Array<[string, Uint8Array]>,
+	overrides: Record<string, unknown> = {}
+) {
 	const state = new Uint8Array(2048);
 	const lanes = new DataView(state.buffer);
 	const pairs: Uint8Array[] = [];
-	for (const [path, record] of rows) {
-		const value = encode(record);
+	for (const [path, value] of rows) {
 		const cid = cidString(createSync(0x71, value));
 		const contribution = blake3(new TextEncoder().encode(`${path}/${cid}`), { dkLen: 2048 });
 		const add = new DataView(contribution.buffer, contribution.byteOffset, contribution.byteLength);

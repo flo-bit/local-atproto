@@ -14,7 +14,23 @@ This is the experimental personal-data API, **separate from the existing explici
 - The last write accepted by the server wins **per record**, not per field (a title edit can compete with a body edit). This is not device-clock ordering. Old offline edits and delayed retries can overwrite newer remote edits, and an edit can recreate a remotely deleted record. No lossless concurrent-editing or exactly-once guarantee is made.
 - There is no public-repo fallback. Unsupported servers, missing permissions, unsafe spaces, and failed requests retain local content and surface sync errors.
 
-The adapter follows the local `98-temp/atproto` permissioned-data branch, not a released Spaces standard. The private-data flow has passed a live smoke test against `https://spaces-alpha.host.bsky.network` using account-password/app-password session authentication. Browser OAuth and its scoped grants still require separate verification before production use.
+The adapter targets the October 29, 2026 Spaces alpha (`0.0.0-spaces-alpha-20261029171913`), using `98-temp/atproto` at `5d88b414a98de1ada22c94c78fa0667a7028163c` as the protocol reference, not a released Spaces standard. It uses atcute for XRPC/auth and the published `@atproto/space` reference package for repo decoding and completeness verification; it does not import source files from the reference checkout. The earlier private-data flow passed a live smoke test against `https://spaces-alpha.host.bsky.network` using account-password/app-password session authentication; the October 29 policy flow has not yet been live-tested. Browser OAuth and its scoped grants still require separate verification before production use.
+
+### Alpha dependency workaround
+
+The published alpha's dependency range currently selects `@atproto/lex-data@0.0.0`, whose registry manifest contains an unresolved `workspace:*` dependency. This repository pins the available matching alpha through its root `pnpm.overrides`. Consumers installing this library separately need the same override in their application root until the upstream packaging is corrected (library-level overrides are not inherited):
+
+```json
+{
+	"pnpm": {
+		"overrides": {
+			"@atproto/lex-data": "0.0.0-spaces-alpha-20261029171913"
+		}
+	}
+}
+```
+
+For npm, use the same package/version entry under a root `overrides` object instead.
 
 ## Lexicon-driven setup
 
@@ -99,26 +115,26 @@ Finish saving editor buffers before an account transition. Local APIs reject wit
 
 Keep the same `spaceType`/`skey` in `openPersonalData` and the adapter. The core refuses a connection for a different configured space or authority. Credentials/clients are never persisted. Account transitions abort and drain the previous pass before switching; late responses cannot be applied to a new account. Custom adapters must honor abort signals and be bound to immutable identities.
 
-An identity-only OAuth grant is not enough. The current branch needs a covering space grant with read, collection create/update/delete, and space creation management; blob uploads also need MIME grants. An illustrative scope set for the example is:
+An identity-only OAuth grant is not enough. The current branch needs a covering space grant with `read_self`, collection create/update/delete, and space creation management; blob uploads also need MIME grants. An illustrative scope set for the example is:
 
 ```ts
 [
 	'atproto',
-	'space:com.example.notes.personal?authority=self&skey=main&collection=com.example.note&action=read&action=create&action=update&action=delete&manage=create',
+	'space:com.example.notes.personal?authority=self&skey=main&collection=com.example.note&action=read_self&action=create&action=update&action=delete&manage=create',
 	'blob:application/json',
 	'blob:image/png'
 ];
 ```
 
-Declare exact tokens in client metadata and request them progressively through your OAuth integration. `read`, rather than just `read_self`, is needed for the owner member-list safety check. The existing `04-svelte-atproto` OAuth package can pass declared scope strings, but its capability helpers do not yet model space grants; do not infer permission from a client being signed in. Space declarations/published app lexicons and OAuth setup remain application deployment concerns.
+Declare exact tokens in client metadata and request them progressively through your OAuth integration. `getSpace` and the migrated-space member-list safety check both require owner OAuth with `read_self`; space credentials cannot call them. The existing `04-svelte-atproto` OAuth package can pass declared scope strings, but its capability helpers do not yet model space grants; do not infer permission from a client being signed in. Space declarations/published app lexicons and OAuth setup remain application deployment concerns.
 
-The atcute adapter checks member-list read/write policies and an empty member list before uploads. It refuses public, app-managed, or shared spaces, and never silently changes an existing policy. The owner always has access in the simplespace implementation. It remembers provisioning locally and does not automatically recreate a previously provisioned missing space. An empty member list is a point-in-time check, not a lock against the owner changing policies elsewhere.
+The atcute adapter creates new spaces with `{ $type: 'com.atproto.personalspace.policy' }`, which authorizes only the owner. Lifecycle calls use `com.atproto.space`. Earlier owner-only simplespaces are migrated by the PDS to `com.atproto.memberspace.policy`; these remain supported only when `publicRead` and `publicWrite` are false (or omitted, defaulting to false) and `com.atproto.memberspace.listMembers` confirms an empty member list. Public, app-managed, shared, and unknown policies are refused before uploads. The adapter never updates an existing policy, and no local database migration is needed. It remembers provisioning locally and does not automatically recreate a previously provisioned missing space. Policy/member checks are point-in-time checks, not a lock against the owner changing access elsewhere.
 
 ## Complete-repo synchronization
 
 Each pass acquires a renewable, fenced IndexedDB lease for `(database, namespace, account, space)`, ensures the private personal space, uploads a frozen set of pending records, checks `space.getLatestCommit`, and uses `space.getRepo` when the revision differs. Acknowledgements only clear the exact local revision sent. Edits made during uploads/downloads remain pending for another pass.
 
-The adapter decodes STAR-lite v1, checks profile/version/target identity, canonical framing and record encodings, sorted unique paths, record limits, and the LtHash set digest against the archive commit. A truncated or concurrently inconsistent download is rejected without applying any part of it. Own-account OAuth/HTTPS authenticates the PDS response; this adapter does **not** implement the credential/MAC flow for third-party readers or syncers.
+The adapter uses `readRepoStar` from `@atproto/space@0.0.0-spaces-alpha-20261029171913` for STAR-lite v1 parsing, record paths/order, CID calculation, record limits, and the final LtHash completeness check. The record iterator is fully consumed before any snapshot is returned and is disposed on success or failure. A small local wrapper preserves expected owner/space/revision checks and the 64 KiB metadata cap. Canonically re-encoding each record with the matching `@atproto/lex-cbor` and checking its CID preserves rejection of noncanonical record bytes. Decoded values are converted back to ordinary atcute lexicon JSON, including blob/CID and byte wrappers. A truncated or concurrently inconsistent download is rejected without applying any part of it. Own-account OAuth/HTTPS authenticates the PDS response; this adapter does **not** implement the credential/MAC flow for third-party readers or syncers.
 
 Only a completely received, integrity-checked snapshot is applied, atomically. Clean local records absent from it are deleted; pending local puts/deletes are retained as an overlay. No permanent remote tombstones or extra sync envelope is required. Unknown collections are retained locally but aren't exposed by other collection queries. A disappeared, previously observed remote repo is an error, not an empty snapshot to erase the cache.
 
@@ -175,7 +191,7 @@ To migrate Atmo's `atmo-editor-v1`, retain UUID keys, stage image bytes and docu
 
 ## Verification
 
-Unit tests use real IndexedDB transactions via fake-indexeddb, generated atcute schemas, two independent device databases, controlled network races, and actual atcute clients against a mocked PDS/STAR wire profile. They cover LWW, durable retries, cold offline account restoration, scope isolation, local CAS, leases, transaction/quota failure recovery, invalid-content retention, snapshot validation and private blob caching. Browser tests additionally exercise actual persistence and cross-tab notifications/CAS in Chromium, Firefox and WebKit. A separate opt-in test, `packages/core/tests/spaces.integration.test.ts`, has also passed against the live Spaces alpha PDS: anonymous adoption, private JSON/image blob readback, full STAR snapshots, cold offline account reloads, two-device LWW, deletion propagation, public-path non-disclosure, and generated-space cleanup. It uses separate in-memory IndexedDB databases, not two actual browser devices. The test never modifies pre-existing spaces and is skipped by default. Browser OAuth remains unverified.
+Unit tests use real IndexedDB transactions via fake-indexeddb, generated atcute schemas, two independent device databases, controlled network races, and actual atcute clients against a mocked PDS/STAR wire profile. They cover LWW, durable retries, cold offline account restoration, scope isolation, local CAS, leases, transaction/quota failure recovery, invalid-content retention, snapshot validation and private blob caching. Browser tests additionally exercise actual persistence and cross-tab notifications/CAS in Chromium, Firefox and WebKit. A separate opt-in test, `packages/core/tests/spaces.integration.test.ts`, previously passed against the live Spaces alpha PDS before the October 29 policy changes: anonymous adoption, private JSON/image blob readback, full STAR snapshots, cold offline account reloads, two-device LWW, deletion propagation, public-path non-disclosure, and generated-space cleanup. It uses separate in-memory IndexedDB databases, not two actual browser devices. The test now uses the October 29 lifecycle methods but has not been rerun live for this release. It never modifies pre-existing spaces and is skipped by default. Browser OAuth remains unverified.
 
 To rerun with a temporary access token for a dedicated test account (keep credentials out of files and command logs):
 

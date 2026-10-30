@@ -16,9 +16,12 @@ function pds() {
 		[];
 	const state = {
 		exists: true,
-		shared: false,
-		public: false,
+		policy: { $type: 'com.atproto.personalspace.policy' } as Record<string, unknown>,
+		members: [] as unknown[],
+		memberCursor: undefined as string | undefined,
 		unsupported: false,
+		createRace: false,
+		wrongSpace: false,
 		wrongRepo: false,
 		corrupt: false,
 		creates: 0
@@ -38,26 +41,22 @@ function pds() {
 					headers: { 'content-type': 'application/json' }
 				});
 			if (state.unsupported) return json({ error: 'XRPCNotSupported' }, 400);
-			if (method === 'com.atproto.simplespace.getSpace') {
+			if (method === 'com.atproto.space.getSpace') {
 				if (!state.exists) return json({ error: 'SpaceNotFound' }, 400);
 				return json({
-					uri: expected.space,
-					readPolicy: {
-						$type: `com.atproto.simplespace.defs#${state.public ? 'publicPolicy' : 'memberListPolicy'}`
-					},
-					writePolicy: { $type: 'com.atproto.simplespace.defs#memberListPolicy' },
-					appAccess: { $type: 'com.atproto.simplespace.defs#open' }
+					uri: state.wrongSpace ? `${expected.space}-other` : expected.space,
+					policy: state.policy
 				});
 			}
-			if (method === 'com.atproto.simplespace.createSpace') {
+			if (method === 'com.atproto.space.createSpace') {
 				state.exists = true;
 				state.creates++;
+				if (state.createRace) return json({ error: 'SpaceAlreadyExists' }, 400);
+				state.policy = input!.policy as Record<string, unknown>;
 				return json({ uri: expected.space });
 			}
-			if (method === 'com.atproto.simplespace.listMembers')
-				return json({
-					members: state.shared ? [{ did: 'did:plc:bob', read: true, write: true }] : []
-				});
+			if (method === 'com.atproto.memberspace.listMembers')
+				return json({ members: state.members, cursor: state.memberCursor });
 			if (method === 'com.atproto.space.getLatestCommit')
 				return json({
 					commit: {
@@ -119,12 +118,11 @@ describe('experimental atcute Spaces adapter', () => {
 			value: { text: 'from PDS' }
 		});
 		expect(mock.calls.map((c) => c.method)).toEqual([
-			'com.atproto.simplespace.getSpace',
-			'com.atproto.simplespace.listMembers',
+			'com.atproto.space.getSpace',
 			'com.atproto.space.getLatestCommit',
 			'com.atproto.space.getRepo'
 		]);
-		for (const c of mock.calls.filter((c) => c.method.startsWith('com.atproto.space.'))) {
+		for (const c of mock.calls.filter((c) => c.method !== 'com.atproto.space.getSpace')) {
 			expect(c.params.get('repo')).toBe(ALICE);
 			expect(c.params.get('space')).toBe(expected.space);
 		}
@@ -137,9 +135,7 @@ describe('experimental atcute Spaces adapter', () => {
 		expect(mock.calls.find((c) => c.method.endsWith('.createSpace'))?.input).toEqual({
 			spaceType: SPACE_TYPE,
 			skey: 'main',
-			readPolicy: { $type: 'com.atproto.simplespace.defs#memberListPolicy' },
-			writePolicy: { $type: 'com.atproto.simplespace.defs#memberListPolicy' },
-			appAccess: { $type: 'com.atproto.simplespace.defs#open' }
+			policy: { $type: 'com.atproto.personalspace.policy' }
 		});
 		mock.state.exists = false;
 		await expect(
@@ -147,18 +143,71 @@ describe('experimental atcute Spaces adapter', () => {
 		).rejects.toMatchObject({ code: 'space-missing' });
 		expect(mock.state.creates).toBe(1);
 	});
-	it('refuses public and shared spaces before any record or blob writes', async () => {
-		for (const policy of ['public', 'shared'] as const) {
+	it.each([
+		{ $type: 'com.atproto.memberspace.policy', publicRead: true },
+		{ $type: 'com.atproto.memberspace.policy', publicWrite: true },
+		{ $type: 'com.atproto.memberspace.policy', publicRead: 'false' },
+		{ $type: 'com.atproto.memberspace.policy', publicWrite: null },
+		{ $type: 'com.atproto.managedspace.policy', managingApp: 'did:web:app.example' },
+		{ $type: 'com.example.unknownPolicy' }
+	])('refuses unsafe policy %j before any record or blob writes', async (policy) => {
+		const mock = pds();
+		mock.state.policy = policy;
+		const d = await data();
+		await d.connect(mock.connection);
+		await d.collection(ComExampleNote.mainSchema).create({ title: '', text: 'private' });
+		await expect(d.sync()).rejects.toMatchObject({ code: 'unsafe-space' });
+		expect(
+			mock.calls.some((c) => c.method.endsWith('.putRecord') || c.method.endsWith('.uploadBlob'))
+		).toBe(false);
+	});
+	it.each([{}, { publicRead: false, publicWrite: false }])(
+		'accepts a migrated private memberspace with an empty member list: %j',
+		async (flags) => {
 			const mock = pds();
-			mock.state[policy] = true;
-			const d = await data();
-			await d.connect(mock.connection);
-			await d.collection(ComExampleNote.mainSchema).create({ title: '', text: 'private' });
-			await expect(d.sync()).rejects.toMatchObject({ code: 'unsafe-space' });
-			expect(
-				mock.calls.some((c) => c.method.endsWith('.putRecord') || c.method.endsWith('.uploadBlob'))
-			).toBe(false);
+			mock.state.policy = { $type: 'com.atproto.memberspace.policy', ...flags };
+			await mock.connection.ensureSpace({ create: false, signal: new AbortController().signal });
+			expect(mock.calls.map((c) => c.method)).toEqual([
+				'com.atproto.space.getSpace',
+				'com.atproto.memberspace.listMembers'
+			]);
+			expect(mock.calls[1]?.params.get('space')).toBe(expected.space);
+			expect(mock.calls[1]?.params.get('limit')).toBe('1');
 		}
+	);
+	it.each(['member', 'cursor'] as const)('refuses a shared memberspace (%s)', async (mode) => {
+		const mock = pds();
+		mock.state.policy = { $type: 'com.atproto.memberspace.policy' };
+		if (mode === 'member') mock.state.members = [{ did: 'did:plc:bob', read: true, write: false }];
+		else mock.state.memberCursor = 'more';
+		const d = await data();
+		await d.connect(mock.connection);
+		await d.collection(ComExampleNote.mainSchema).create({ title: '', text: 'private' });
+		await expect(d.sync()).rejects.toMatchObject({ code: 'unsafe-space' });
+		expect(
+			mock.calls.every((c) => c.method.endsWith('.getSpace') || c.method.endsWith('.listMembers'))
+		).toBe(true);
+	});
+	it('rechecks the winning policy after a concurrent create', async () => {
+		const mock = pds();
+		mock.state.exists = false;
+		mock.state.createRace = true;
+		mock.state.policy = { $type: 'com.atproto.memberspace.policy', publicRead: true };
+		await expect(
+			mock.connection.ensureSpace({ create: true, signal: new AbortController().signal })
+		).rejects.toMatchObject({ code: 'unsafe-space' });
+		expect(mock.calls.map((c) => c.method)).toEqual([
+			'com.atproto.space.getSpace',
+			'com.atproto.space.createSpace',
+			'com.atproto.space.getSpace'
+		]);
+	});
+	it('refuses a policy describing another space', async () => {
+		const mock = pds();
+		mock.state.wrongSpace = true;
+		await expect(
+			mock.connection.ensureSpace({ create: false, signal: new AbortController().signal })
+		).rejects.toMatchObject({ code: 'unsafe-space' });
 	});
 	it('keeps data pending on an unsupported PDS and never falls back to public writes', async () => {
 		const mock = pds();
@@ -169,7 +218,7 @@ describe('experimental atcute Spaces adapter', () => {
 		await d.connect(mock.connection, { adoptAnonymous: true });
 		await expect(d.sync()).rejects.toMatchObject({ code: 'unsupported' });
 		expect(await notes.get('private')).toMatchObject({ pending: true });
-		expect(mock.calls.every((c) => c.method.startsWith('com.atproto.simplespace.'))).toBe(true);
+		expect(mock.calls.map((c) => c.method)).toEqual(['com.atproto.space.getSpace']);
 	});
 	it('rejects wrong-account commits and corrupted archive digests without changing local data', async () => {
 		for (const mode of ['wrongRepo', 'corrupt'] as const) {

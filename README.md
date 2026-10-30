@@ -31,6 +31,6 @@ pnpm build
 pnpm dev          # Field Notes on http://127.0.0.1:5173
 ```
 
-The repository is pre-1.0 and currently intended for local development. The personal-data Spaces adapter targets an experimental upstream branch. Its private-data flow has been smoke-tested against the live Spaces alpha PDS using session authentication; browser OAuth with Spaces scopes still needs separate verification. See [PUBLICATION_SEMANTICS.md](./PUBLICATION_SEMANTICS.md) for the current contract, fresh-storage and live-test instructions, [PLAN.md](./PLAN.md) for the original scope, and [DEVLOG.md](./DEVLOG.md) for implementation history. Atomic publication is optional; the atcute adapter supports it. No exactly-once delivery guarantee is made.
+The repository is pre-1.0 and currently intended for local development. The personal-data Spaces adapter targets the October 29, 2026 alpha, creating owner-only personalspaces while accepting safe PDS-migrated memberspaces. The earlier flow passed a live session-authenticated smoke test; the updated policy flow and browser OAuth with Spaces scopes still need live verification. See [PUBLICATION_SEMANTICS.md](./PUBLICATION_SEMANTICS.md) for the current contract, fresh-storage and live-test instructions, [PLAN.md](./PLAN.md) for the original scope, and [DEVLOG.md](./DEVLOG.md) for implementation history. Atomic publication is optional; the atcute adapter supports it. No exactly-once delivery guarantee is made.
 
 MIT licensed.

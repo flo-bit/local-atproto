@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { encode, toBytes } from '@atcute/cbor';
 // Exercise the actual packaged API and generated schema through the example's browser entry.
 const modules = { core: '/src/lib/personal.ts', schema: '/src/lib/personal.ts' };
 
@@ -52,6 +53,74 @@ test('personal records and blob bytes survive a real browser reload', async ({ p
 	});
 	expect(result.body).toBe('{"version":1,"text":"offline"}');
 	expect(result.state).toEqual({ status: 'local-only' });
+});
+
+test('reference Spaces decoder verifies an owner repo in the browser without Node polyfills', async ({
+	page
+}) => {
+	const did = 'did:plc:alice';
+	const spaceType = 'com.example.personal';
+	const space = `at://${did}/space/${spaceType}/main`;
+	const revision = '3jzfcijpj2z2a';
+	const makeArchive = (digest: Uint8Array) => {
+		const meta = encode({
+			$type: 'atproto-space-repo',
+			ver: 1,
+			repo: did,
+			space,
+			rev: revision,
+			data: toBytes(digest)
+		});
+		const length: number[] = [];
+		let n = meta.length;
+		do {
+			const byte = n % 128;
+			n = Math.floor(n / 128);
+			length.push(byte + (n ? 128 : 0));
+		} while (n);
+		return [0x2a, 0x6c, 1, 0, ...length, ...meta];
+	};
+	// Independent fixed empty-repo digest from the upstream protocol test vector.
+	const valid = makeArchive(
+		Buffer.from('e5a00aa9991ac8a5ee3109844d84a55583bd20572ad3ffcd42792f3c36b183ad', 'hex')
+	);
+	const corrupt = makeArchive(new Uint8Array(32));
+	await page.goto('/');
+	const result = await page.evaluate(
+		async ({ modules, did, spaceType, valid, corrupt }) => {
+			const { createAtcutePersonalConnection } = await import(modules.core);
+			let bytes = valid;
+			const connection = createAtcutePersonalConnection({
+				did,
+				spaceType,
+				client: {
+					async get() {
+						return {
+							ok: true,
+							data: new ReadableStream({
+								start(c) {
+									c.enqueue(Uint8Array.from(bytes));
+									c.close();
+								}
+							})
+						};
+					}
+				}
+			});
+			const snapshot = await connection.getRepo(new AbortController().signal);
+			bytes = corrupt;
+			let failure: string | undefined;
+			try {
+				await connection.getRepo(new AbortController().signal);
+			} catch (error: any) {
+				failure = error.code;
+			}
+			return { snapshot, failure };
+		},
+		{ modules, did, spaceType, valid, corrupt }
+	);
+	expect(result.snapshot).toEqual({ revision, records: [] });
+	expect(result.failure).toBe('invalid-snapshot');
 });
 
 test('two real tabs receive notifications and reject stale editor saves', async ({

@@ -1,11 +1,11 @@
-import { decode, encode, fromBytes, isBytes } from '@atcute/cbor';
+import { decode, fromBytes, isBytes } from '@atcute/cbor';
 import { createSync, toString as cidString } from '@atcute/cid';
-import { isDid, isNsid, isRecordKey, isTid } from '@atcute/lexicons/syntax';
-import { blake3 } from '@noble/hashes/blake3.js';
-import { sha256 } from '@noble/hashes/sha2.js';
+import { isDid, isTid } from '@atcute/lexicons/syntax';
+import { encode } from '@atproto/lex-cbor';
+import { MAX_RECORD_SIZE, readRepoStar, readStar } from '@atproto/space';
 import { PersonalDataError, type SpaceSnapshot } from './personal-types.js';
 
-export const MAX_SPACE_RECORD_BYTES = 1024 * 1024;
+export const MAX_SPACE_RECORD_BYTES = MAX_RECORD_SIZE;
 /** Bounded full snapshots for v1. No partially decoded snapshot is ever exposed. */
 export const DEFAULT_MAX_REPO_BYTES = 64 * 1024 * 1024;
 export interface SpaceCommit {
@@ -85,96 +85,46 @@ export async function readBoundedStream(
 /** Owner OAuth authenticates the PDS response; this verifies completeness against its commit.
  * This is NOT credential/MAC verification for third-party syncers or shared-space readers.
  */
-export function decodeSpaceRepo(
+export async function decodeSpaceRepo(
 	bytes: Uint8Array,
 	expected: { did: string; space: string },
 	maxBytes = DEFAULT_MAX_REPO_BYTES
-): SpaceSnapshot {
+): Promise<SpaceSnapshot> {
 	try {
-		if (
-			bytes.length > maxBytes ||
-			bytes.length < 5 ||
-			!equal(bytes.subarray(0, 4), new Uint8Array([0x2a, 0x6c, 1, 0]))
-		)
-			return invalid('Invalid STAR archive magic or size.');
-		let offset = 4;
-		const frame = (limit: number): Uint8Array => {
-			let length = 0;
-			let end = false;
-			for (let i = 0; i < 6; i++) {
-				const byte = bytes[offset++];
-				if (byte === undefined) return invalid('Truncated STAR frame length.');
-				length += (byte & 0x7f) * 2 ** (7 * i);
-				if (byte < 128) {
-					if (i > 0 && byte === 0) return invalid('Noncanonical STAR frame length.');
-					end = true;
-					break;
-				}
-			}
-			if (!end || length > limit || offset + length > bytes.length)
-				return invalid('Oversized or truncated STAR frame.');
-			const result = bytes.subarray(offset, offset + length);
-			offset += length;
-			return result;
-		};
-		const metaBytes = frame(64 * 1024);
-		const meta: unknown = decode(metaBytes);
-		if (
-			!equal(encode(meta), metaBytes) ||
-			!meta ||
-			typeof meta !== 'object' ||
-			(meta as { $type?: unknown }).$type !== 'atproto-space-repo'
-		)
-			return invalid('Invalid or noncanonical STAR metadata.');
-		const commit = parseSpaceCommit(meta, expected);
-		const state = new Uint16Array(1024);
-		const records: SpaceSnapshot['records'] = [];
-		let previous: Uint8Array | undefined;
-		const decoder = new TextDecoder('utf-8', { fatal: true });
-		while (offset < bytes.length) {
-			const key = frame(2048);
-			if (previous && compare(previous, key) >= 0)
-				return invalid('Duplicate or out-of-order STAR record.');
-			previous = key;
-			const path = decoder.decode(key);
-			const [collection, rkey, extra] = path.split('/');
-			if (extra !== undefined || !isNsid(collection) || !isRecordKey(rkey))
-				return invalid('Invalid STAR record path.');
-			const valueBytes = frame(MAX_SPACE_RECORD_BYTES);
-			const value: unknown = decode(valueBytes);
-			if (
-				!value ||
-				typeof value !== 'object' ||
-				Array.isArray(value) ||
-				!equal(encode(value), valueBytes)
-			)
-				return invalid('Invalid or noncanonical record encoding.');
-			const cid = cidString(createSync(0x71, valueBytes));
-			const expanded = blake3(new TextEncoder().encode(`${path}/${cid}`), { dkLen: 2048 });
-			const lanes = new DataView(expanded.buffer, expanded.byteOffset, expanded.byteLength);
-			for (let i = 0; i < 1024; i++) state[i] = (state[i]! + lanes.getUint16(i * 2, true)) & 0xffff;
-			// Convert lazy CID/bytes wrappers into durable, ordinary lexicon JSON values.
-			records.push({
-				collection,
-				rkey,
-				record: JSON.parse(JSON.stringify(value)) as Record<string, unknown>
-			});
+		if (bytes.length > maxBytes) return invalid('Repo exceeds the download limit.');
+		// readRepoStar exposes only the commit, not unknown metadata fields. Inspect
+		// the header separately to retain our tighter metadata cap, then dispose it.
+		const header = await readStar([bytes]);
+		try {
+			if (encode(header.meta).length > 64 * 1024) return invalid('Oversized STAR metadata.');
+		} finally {
+			await header[Symbol.asyncDispose]();
 		}
-		const stateBytes = new Uint8Array(2048);
-		const view = new DataView(stateBytes.buffer);
-		for (let i = 0; i < 1024; i++) view.setUint16(i * 2, state[i]!, true);
-		if (!equal(sha256(stateBytes), commit.data))
-			return invalid('Repo records do not match the commit digest; retry the full download.');
-		return { revision: commit.rev, records };
+		const repo = await readRepoStar([bytes]);
+		try {
+			const commit = parseSpaceCommit(repo.commit, expected);
+			const records: SpaceSnapshot['records'] = [];
+			for await (const { collection, rkey, record, cid } of repo.records) {
+				// The reference helper hashes the original bytes but accepts some
+				// noncanonical CBOR. Its CID must also match the canonical encoding.
+				const canonical = encode(record);
+				if (cidString(createSync(0x71, canonical)) !== cid.toString())
+					return invalid('Invalid or noncanonical record encoding.');
+				// Bridge native reference-library CID/bytes values to durable atcute JSON.
+				records.push({
+					collection,
+					rkey,
+					record: JSON.parse(JSON.stringify(decode(canonical))) as Record<string, unknown>
+				});
+			}
+			// The iterator checks the final LtHash only at EOF. Never expose its
+			// individual records or return a snapshot until it has been fully drained.
+			return { revision: commit.rev, records };
+		} finally {
+			await repo[Symbol.asyncDispose]();
+		}
 	} catch (error) {
 		if (error instanceof PersonalDataError) throw error;
 		return invalid('Malformed space repo archive.');
 	}
-}
-function compare(a: Uint8Array, b: Uint8Array) {
-	for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] !== b[i]) return a[i]! - b[i]!;
-	return a.length - b.length;
-}
-function equal(a: Uint8Array, b: Uint8Array) {
-	return compare(a, b) === 0;
 }

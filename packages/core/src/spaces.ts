@@ -53,7 +53,7 @@ export function createAtcutePersonalConnection(
 		return as === null ? {} : object(res.data);
 	};
 	const describe = async (signal: AbortSignal) =>
-		get('com.atproto.simplespace.getSpace', { space }, signal);
+		get('com.atproto.space.getSpace', { space }, signal);
 	return Object.freeze({
 		did,
 		space,
@@ -64,17 +64,10 @@ export function createAtcutePersonalConnection(
 			} catch (error) {
 				if (!(error instanceof PersonalDataError) || error.code !== 'space-missing' || !create)
 					throw error;
-				const memberPolicy = { $type: 'com.atproto.simplespace.defs#memberListPolicy' };
 				try {
 					const created = await post(
-						'com.atproto.simplespace.createSpace',
-						{
-							spaceType,
-							skey,
-							readPolicy: memberPolicy,
-							writePolicy: memberPolicy,
-							appAccess: { $type: 'com.atproto.simplespace.defs#open' }
-						},
+						'com.atproto.space.createSpace',
+						{ spaceType, skey, policy: { $type: 'com.atproto.personalspace.policy' } },
 						signal
 					);
 					if (created.uri !== space)
@@ -85,16 +78,22 @@ export function createAtcutePersonalConnection(
 				}
 				config = await describe(signal);
 			}
+			const policy = object(config.policy);
+			if (config.uri !== space)
+				throw new PersonalDataError('unsafe-space', 'PDS described an unexpected space.');
+			if (policy.$type === 'com.atproto.personalspace.policy') return;
+			// The PDS migrates earlier owner-only simplespaces to memberspaces. Keep them
+			// usable without changing their policy, but never accept public or unknown access.
 			if (
-				config.uri !== space ||
-				object(config.readPolicy).$type !== 'com.atproto.simplespace.defs#memberListPolicy' ||
-				object(config.writePolicy).$type !== 'com.atproto.simplespace.defs#memberListPolicy'
+				policy.$type !== 'com.atproto.memberspace.policy' ||
+				(policy.publicRead !== undefined && policy.publicRead !== false) ||
+				(policy.publicWrite !== undefined && policy.publicWrite !== false)
 			)
 				throw new PersonalDataError(
 					'unsafe-space',
-					'Personal sync refuses spaces with public or app-managed access.'
+					'Personal sync refuses spaces with public, app-managed, or unknown access.'
 				);
-			const members = await get('com.atproto.simplespace.listMembers', { space, limit: 1 }, signal);
+			const members = await get('com.atproto.memberspace.listMembers', { space, limit: 1 }, signal);
 			if (!Array.isArray(members.members))
 				throw new PersonalDataError('invalid-snapshot', 'PDS omitted the member list.');
 			if (members.members.length || members.cursor)

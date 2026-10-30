@@ -51,11 +51,13 @@
 		"@atcute/client": "^5.1.1",
 		"@atcute/lexicons": "^2.0.3",
 		"@atcute/tid": "^1.1.4",
-		"@noble/hashes": "^2.4.0",
+		"@atproto/lex-cbor": "0.0.0-spaces-alpha-20261029171913",
+		"@atproto/space": "0.0.0-spaces-alpha-20261029171913",
 		"idb": "^8.0.3"
 	},
 	"devDependencies": {
 		"@atcute/lex-cli": "^3.3.0",
+		"@noble/hashes": "^2.4.0",
 		"fake-indexeddb": "^6.2.5",
 		"tsdown": "^0.22.14"
 	},
