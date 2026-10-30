@@ -1,6 +1,6 @@
 # Publication semantics
 
-This document supersedes the original design in `PLAN.md`. The packages are unpublished; prototype API and storage compatibility are intentionally not maintained.
+This document describes the current publication prototype and supersedes the [original publication plan](./docs/history/publication-plan.md). The [new implementation plan](./PLAN.md) removes publication entirely; that redesign is not implemented yet. The packages are unpublished; prototype API and storage compatibility are intentionally not maintained.
 
 ## Model
 

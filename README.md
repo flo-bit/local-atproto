@@ -1,5 +1,7 @@
 # local-atproto
 
+> **Redesign planned:** [PLAN.md](./PLAN.md) defines the authenticated-first, private-records-only replacement. It intentionally drops prototype API/storage compatibility. The implementation and API descriptions below still describe the current, broader prototype until that plan is implemented.
+
 Local-first ATProto data, before and after sign-in.
 
 Two separate browser APIs share the same goal of keeping local work safe:
@@ -31,6 +33,6 @@ pnpm build
 pnpm dev          # Field Notes on http://127.0.0.1:5173
 ```
 
-The repository is pre-1.0 and currently intended for local development. The personal-data Spaces adapter targets the October 29, 2026 alpha, creating owner-only personalspaces while accepting safe PDS-migrated memberspaces. The earlier flow passed a live session-authenticated smoke test; the updated policy flow and browser OAuth with Spaces scopes still need live verification. See [PUBLICATION_SEMANTICS.md](./PUBLICATION_SEMANTICS.md) for the current contract, fresh-storage and live-test instructions, [PLAN.md](./PLAN.md) for the original scope, and [DEVLOG.md](./DEVLOG.md) for implementation history. Atomic publication is optional; the atcute adapter supports it. No exactly-once delivery guarantee is made.
+The repository is pre-1.0 and currently intended for local development. The personal-data Spaces adapter targets the October 29, 2026 alpha, creating owner-only personalspaces while accepting safe PDS-migrated memberspaces. The earlier flow passed a live session-authenticated smoke test; the updated policy flow and browser OAuth with Spaces scopes still need live verification. See [PUBLICATION_SEMANTICS.md](./PUBLICATION_SEMANTICS.md) for the current contract, fresh-storage and live-test instructions, [PLAN.md](./PLAN.md) for the private-only redesign, and [DEVLOG.md](./DEVLOG.md) for implementation history. Atomic publication is optional; the atcute adapter supports it. No exactly-once delivery guarantee is made.
 
 MIT licensed.

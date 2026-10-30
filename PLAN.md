@@ -1,958 +1,440 @@
-# local-atproto — v1 plan
+# Private, local-first records — implementation plan
 
-Status: historical v1 plan, superseded by [PUBLICATION_SEMANTICS.md](./PUBLICATION_SEMANTICS.md). The review follow-up separates portable content from target plans and implements reconciliation, leases, preflight and optional atomic writes. Packages remain unpublished and do not maintain prototype compatibility; the dedicated live-PDS contract test passed on Eurosky. The original design below is retained as history, not the current API contract.
+**Status: agreed direction; implementation not started.** This is the target design, not a description of the current API. It replaces the [historical publication plan](./docs/history/publication-plan.md).
 
-## 1. Summary
+## 1. The one thing this package does
 
-local-atproto is a browser-side, IndexedDB-backed staging layer for ATProto repository writes. It lets an application create complete ATProto-shaped records before a user is authenticated, retain them across reloads and OAuth redirects, and publish them after the user explicitly selects an account.
+> Sign in once, then read and edit your own private ATProto records locally. Sync them across devices when authenticated and connected.
 
-The core primitive is not an application-specific draft. It is a portable workspace containing compacted `put` and `delete` operations addressed by `(collection, rkey)`. Record values may contain local-only placeholders for:
+The package is a browser-local database with automatic owner-only Spaces synchronization. It is not an OAuth implementation, public publication engine, generic synchronization framework, or collaborative database.
 
-- the eventual publisher DID;
-- an AT URI for another record in the eventual repo;
-- a blob whose bytes are still local.
+### Product decisions
 
-Publishing takes an immutable snapshot of a workspace, binds it to one target DID, resolves those placeholders, uploads blobs, and executes the repo writes with resumable checkpoints.
+- Authentication is required before creating a dataset for the first time. No anonymous records or later adoption.
+- Each database and open instance is permanently bound to one account DID and one app-specific personalspace.
+- Different accounts have different databases. An instance never changes owners.
+- The example has one active account at a time; it is not an account manager.
+- Previously opened account data remains editable offline without a working OAuth session.
+- Explicit logout hides/closes the active dataset but retains its database and pending changes.
+- Only `com.atproto.personalspace.policy` is supported. No memberspace compatibility, member lists, or policy migration.
+- Only private records are supported. Remove public publication rather than relocate it to a subexport in this version.
+- No backward API, storage, database-name, or existing-space compatibility is required. No aliases, migrations, or dual implementations.
 
-The repository name is **local-atproto**, in folder `05-local-atproto`. Package names are:
+### Primary use case
 
-- `local-atproto` — framework-neutral browser package;
-- `@svelte-atproto/local` — thin Svelte wrapper.
+A private notes/bookmarks/document app: sign in, create typed records and attachments, edit offline, reopen the app offline, and resume sync later on the same or another device.
 
-Package-name availability should be checked before the first release, but the product and API terminology below should remain usable regardless of the final npm names.
+### Explicitly out of scope
 
-## 2. Problem
+- Public repo writes, publish buttons, immutable publication snapshots, and public viewers.
+- Anonymous datasets, account adoption, account rebinding, and moving records between accounts.
+- Shared/public/managed spaces, invitations, member management, and third-party repo reads.
+- Space credentials, delegation tokens, client attestations, KEM/MAC handling, and authority hosting.
+- CRDTs, field-level merges, multi-record remote transactions, historical versions, and exactly-once delivery.
+- A generic storage backend, pluggable publisher/transport framework, account-migration tooling, or archive import/export UI.
+- Service workers, closed-tab background sync, an offline app-shell implementation, encryption at rest, and automatic cache garbage collection.
+- A public database-deletion API or account-cache management UI. They can be added for a demonstrated use case; normal logout does not require them.
 
-An ATProto application currently tends to require authentication or account creation before the user can do meaningful work. This is unnecessarily costly for editors and builders: a user should be able to create a page, post, event, profile, or other record set first and decide where to publish it afterward.
+## 2. Package and dependency boundaries
 
-Applications also repeatedly implement their own partial solutions using `localStorage`, IndexedDB, and ad hoc OAuth return handling. These implementations usually do not share behavior for blobs, retries, account selection, or multiple related records.
+Keep the current monorepo and two small packages. Do not create another project for the removed publication feature now; Git preserves it.
 
-local-atproto should make this flow ordinary:
+| Component                                         | Responsibility                                                                                    |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `local-atproto`                                   | Owner-bound IndexedDB records/blobs, pending writes, private Spaces sync, events/status           |
+| `@svelte-atproto/local`                           | Thin collection/record/sync stores and one small browser-OAuth lifecycle integration              |
+| `@svelte-atproto/oauth` from `04-svelte-atproto/` | Login, callbacks, session persistence, token refresh, logout, authenticated client                |
+| Published `@atproto/space`                        | STAR repo parsing, path/order validation, CID calculation, final LtHash completeness verification |
+| Published `@atproto/lex-cbor`                     | Reference-value encoding and canonical-record verification                                        |
+| atcute                                            | Authenticated XRPC transport, generated application schemas, syntax checks, CID/JSON bridging     |
 
-1. The application creates or edits ATProto-shaped records.
-2. The records and local assets are staged in IndexedDB.
-3. The user presses Publish.
-4. If unauthenticated, the application starts OAuth/signup without losing the workspace.
-5. After OAuth, the application asks whether to publish the workspace to the signed-in DID.
-6. The package uploads blobs and writes the records.
-7. Local data is only removed when the application chooses to remove it after confirmed success.
+The framework-neutral core must not import Svelte, the OAuth package, OAuth SDK storage, or SvelteKit environment modules. Credentials never enter its database or BroadcastChannel messages.
 
-The same staging path should also work for authenticated and temporarily offline users.
+Use the published reference release, not filesystem imports from `98-temp/atproto`:
 
-## 3. Goals
+- `@atproto/space@0.0.0-spaces-alpha-20261029171913`.
+- `@atproto/lex-cbor@0.0.0-spaces-alpha-20261029171913`.
+- Retain the matching `@atproto/lex-data` root override while the published `0.0.0` manifest contains an unresolved `workspace:*` dependency. Document that consumers need a root override too; a library's overrides are not inherited.
+- Verify the resolved graph rather than overriding every transitive dependency. Keep independent fixture hashing in devDependencies.
 
-V1 must:
+The current example resolves OAuth `0.3.0`; the inspected `04-svelte-atproto/svelte-atproto-oauth` checkout is `0.4.1`. Verify registry availability and update the example/integration to that implementation before relying on its lifecycle behavior. Do not silently leave the example on the old implementation or turn another repository into an accidental runtime file dependency.
 
-- stage ATProto record puts and deletes in IndexedDB;
-- work before a DID or OAuth session exists;
-- persist across reloads and OAuth redirects;
-- keep staged record values close to their final ATProto shape;
-- group related writes in a generic workspace;
-- compact repeated writes to the same `(collection, rkey)`;
-- support local blobs without requiring a PDS at creation time;
-- support repo-relative local DID and URI placeholders;
-- publish an immutable workspace snapshot to an explicitly selected DID;
-- never persist OAuth tokens or sessions;
-- checkpoint publication so network failures can be retried without intentionally duplicating completed work;
-- expose progress, conflict, and failure state;
-- prevent accidental publication to a different account than the one the user confirmed;
-- offer a framework-neutral event API and a thin Svelte binding;
-- remain compatible with a future P2P/CRDT collaboration layer without implementing one.
+## 3. A deliberately small core API
 
-## 4. Non-goals for v1
-
-V1 will not:
-
-- provide anonymous public ATProto writes;
-- create an ephemeral DID or local signed ATProto repository;
-- implement OAuth;
-- store or synchronize OAuth credentials;
-- be a CRDT or multiplayer synchronization protocol;
-- merge concurrent field-level edits;
-- emulate a complete PDS;
-- overlay local writes onto remote `getRecord` or paginated `listRecords` responses;
-- automatically publish merely because an account became available;
-- synchronize drafts across origins or devices;
-- use a service worker for background publication;
-- guarantee one atomic repo commit for a workspace;
-- define application-specific conflict resolution;
-- automatically attribute collaborators in published records;
-- resolve local-to-local strong references;
-- ingest arbitrary nested `Blob` values implicitly;
-- batch writes through `applyWrites`;
-- coordinate publication between multiple tabs.
-
-Applications can build these features around the outbox later.
-
-## 5. Design principles
-
-### 5.1 Always persist before publishing
-
-Authenticated and unauthenticated writes follow the same path:
-
-1. normalize and stage locally;
-2. take a publication snapshot;
-3. publish that snapshot.
-
-The package must not maintain a direct-write path that bypasses IndexedDB.
-
-### 5.2 Local save and remote publish are different actions
-
-Applications may autosave locally as frequently as useful. Publishing is explicit. The package must not turn editor keystrokes into PDS commits or firehose events.
-
-### 5.3 Records are portable until publication
-
-Staged values must not embed a DID merely because one collaborator or browser happens to be signed in. Repo-relative placeholders are materialized into a copy during publication; the stored workspace remains portable.
-
-### 5.4 A workspace is a write set, not an application schema
-
-The package understands collections, rkeys, records, deletes, assets, and references. It does not understand Blento pages, blog posts, events, cards, or sections.
-
-### 5.5 Publication state is not shared content
-
-A workspace's records and content-addressed assets could eventually be synchronized between peers. A publication attempt, target DID, OAuth session, uploaded blob mapping, and retry checkpoint are local to the uploader.
-
-### 5.6 Stable, distributed identifiers
-
-Workspace IDs, attempt IDs, record rkeys, and asset IDs must not depend on IndexedDB auto-increment values. Applications provide rkeys; the package generates UUIDs for its own entities.
-
-### 5.7 Materialization is deterministic
-
-Given the same workspace snapshot, target DID, resolved target CIDs, and uploaded blob references, record materialization should produce the same values. V1 will not include a dynamic “current time” placeholder. Timestamps that belong in records must be staged explicitly.
-
-## 6. Terminology
-
-### Workspace
-
-A mutable local set of compacted repo writes. It is the generic equivalent of a draft or working copy.
-
-### Record key
-
-The pair `(collection, rkey)`. Before publication it identifies a record without requiring a DID.
-
-### Local value
-
-An ATProto-compatible record value widened with reserved local placeholders.
-
-### Publication snapshot
-
-An immutable copy of a workspace's writes at one point in time. Later workspace edits do not alter it.
-
-### Publication attempt
-
-Local execution state for publishing one snapshot to one target DID.
-
-### Publisher
-
-An application-provided authenticated adapter capable of uploading blobs and calling repo methods for exactly one DID. It may wrap an atcute browser client, another ATProto client, or authenticated SvelteKit server endpoints.
-
-### Weak/local URI reference
-
-A reference requiring only the target DID, collection, and rkey. It materializes to an AT URI string.
-
-### Strong reference
-
-A reference requiring both an AT URI and the target record CID. It creates a publication dependency when its target is also local.
-
-## 7. Proposed repository structure
-
-```text
-05-local-atproto/
-├── PLAN.md
-├── README.md
-├── package.json
-├── pnpm-workspace.yaml
-├── packages/
-│   ├── core/                 # local-atproto
-│   │   ├── src/
-│   │   │   ├── index.ts
-│   │   │   ├── outbox.ts
-│   │   │   ├── storage.ts
-│   │   │   ├── normalize.ts
-│   │   │   ├── references.ts
-│   │   │   ├── materialize.ts
-│   │   │   ├── publish.ts
-│   │   │   ├── errors.ts
-│   │   │   └── types.ts
-│   │   └── tests/
-│   └── svelte/               # @svelte-atproto/local
-│       ├── src/
-│       └── tests/
-└── examples/
-    ├── vanilla/
-    └── sveltekit/
-```
-
-Use pnpm, TypeScript, Vitest, Changesets, and the same build tooling used by the existing `@svelte-atproto/oauth` packages where practical. The core package may use the small `idb` wrapper but must not depend on Svelte, SvelteKit, or an OAuth implementation.
-
-## 8. Public data types
-
-Names may change during implementation, but v1 should preserve these concepts.
+Keep the established personal-data terminology where useful, but do not preserve obsolete signatures or constructors.
 
 ```ts
-export type Collection = `${string}.${string}.${string}`;
-export type Did = `did:${string}:${string}`;
+import { openPersonalData } from 'local-atproto';
+import { ComExampleNote } from './lexicons';
 
-export interface RecordKey {
-	collection: Collection;
-	rkey: string;
-}
-
-export interface LocalDidRef {
-	$atprotoLocal: 'did';
-}
-
-export interface LocalUriRef extends RecordKey {
-	$atprotoLocal: 'uri';
-}
-
-export interface LocalBlobRef {
-	$atprotoLocal: 'blob';
-	key: `sha256:${string}`;
-	mimeType: string;
-	size: number;
-}
-
-export type LocalPlaceholder = LocalDidRef | LocalUriRef | LocalBlobRef;
-```
-
-The exact `$atprotoLocal` shapes are reserved and must never be sent to a PDS. Export helper constructors so applications do not manually construct them:
-
-```ts
-localDid(): LocalDidRef;
-localUri(key: RecordKey): LocalUriRef;
-```
-
-Blob refs are returned by asynchronous asset ingestion:
-
-```ts
-await outbox.addBlob(blob): Promise<LocalBlobRef>;
-```
-
-Staged writes:
-
-```ts
-export interface StagedPut {
-	action: 'put';
-	collection: Collection;
-	rkey: string;
-	record: Record<string, unknown>;
-	/** CID precondition when editing a record loaded from a PDS. */
-	swapRecord?: string;
-}
-
-export interface StagedDelete {
-	action: 'delete';
-	collection: Collection;
-	rkey: string;
-	/** CID precondition when deleting a record loaded from a PDS. */
-	swapRecord?: string;
-}
-
-export type StagedWrite = StagedPut | StagedDelete;
-```
-
-Workspace metadata is generic and intentionally small:
-
-```ts
-export interface Workspace {
-	id: string;
-	namespace: string;
-	schemaVersion: number;
-	label?: string;
-	phase: 'editing' | 'ready';
-	revision: number; // local storage revision, not a distributed clock
-	createdAt: number;
-	updatedAt: number;
-	lastPublishedAt?: number;
-}
-```
-
-`phase: 'ready'` means the user requested publication, typically immediately before an OAuth redirect. It does not authorize automatic publication.
-
-Publication attempts:
-
-```ts
-export interface PublicationAttempt {
-	id: string;
-	workspaceId: string;
-	workspaceRevision: number;
-	targetDid: Did;
-	status: 'prepared' | 'publishing' | 'failed' | 'conflict' | 'succeeded' | 'abandoned';
-	createdAt: number;
-	updatedAt: number;
-	error?: SerializedPublicationError;
-}
-```
-
-## 9. Core API
-
-The intended shape is explicit rather than magical:
-
-```ts
-const outbox = await createOutbox({
-	namespace: 'app.blento',
-	databaseName: 'local-atproto' // optional override
+// On the first visit, did comes from successful OAuth.
+// Offline on later visits, it comes from the integration's remembered account.
+const data = await openPersonalData({
+	did,
+	spaceType: 'com.example.notes.personal'
 });
-```
 
-### Workspace operations
+// Attach a working session. This can only name data.did.
+await data.connect({ did, client });
 
-```ts
-outbox.createWorkspace(options?): Promise<Workspace>;
-outbox.getWorkspace(id): Promise<Workspace | undefined>;
-outbox.listWorkspaces(options?): Promise<Workspace[]>;
-outbox.updateWorkspace(id, patch): Promise<Workspace>;
-outbox.markReady(id): Promise<Workspace>;
-outbox.markEditing(id): Promise<Workspace>;
-outbox.removeWorkspace(id): Promise<void>;
-```
-
-Removing a workspace must not remove snapshots still used by retained publication attempts. Asset garbage collection happens after references from both workspaces and attempts are considered.
-
-### Write operations
-
-```ts
-outbox.stageWrites(workspaceId, writes: StagedWrite[]): Promise<void>;
-outbox.replaceWrites(workspaceId, writes: StagedWrite[]): Promise<void>;
-outbox.getWrite(workspaceId, key: RecordKey): Promise<StagedWrite | undefined>;
-outbox.listWrites(workspaceId): Promise<StagedWrite[]>;
-outbox.removeWrite(workspaceId, key: RecordKey): Promise<void>;
-```
-
-`stageWrites` upserts by `(workspaceId, collection, rkey)`. The latest staged operation for a key replaces the previous operation.
-
-`replaceWrites` atomically replaces the complete desired write set. It is useful when an application can re-plan an entire document, as Blento can.
-
-V1 does not keep an operation history and does not attempt field-level merging.
-
-### Asset operations
-
-```ts
-outbox.addBlob(blob: Blob, metadata?): Promise<LocalBlobRef>;
-outbox.getBlob(key): Promise<Blob | undefined>;
-outbox.hasBlob(key): Promise<boolean>;
-outbox.collectGarbage(): Promise<{ deletedAssets: number }>;
-outbox.requestPersistentStorage(): Promise<boolean>;
-```
-
-`addBlob` hashes the final bytes with SHA-256, stores them once per namespace, and returns a content-addressed placeholder. Compression or other application-specific transformations happen before `addBlob`.
-
-Blob ingestion is explicit in v1 so applications control compression/transcoding and record preparation before staging.
-
-### Publication operations
-
-```ts
-outbox.createPublication(
-  workspaceId: string,
-  options: { targetDid: Did }
-): Promise<PublicationAttempt>;
-
-outbox.getPublication(id): Promise<PublicationAttempt | undefined>;
-outbox.listPublications(options?): Promise<PublicationAttempt[]>;
-
-outbox.publish(
-  attemptId: string,
-  publisher: RepoPublisher,
-  options?: {
-    signal?: AbortSignal;
-    onProgress?: (event: PublicationProgress) => void;
-  }
-): Promise<PublicationResult>;
-
-outbox.retryPublication(attemptId, publisher, options?): Promise<PublicationResult>;
-outbox.abandonPublication(attemptId): Promise<void>;
-outbox.removePublication(attemptId): Promise<void>;
-```
-
-Creating an attempt copies the workspace's current compacted writes into an immutable snapshot in one IndexedDB transaction. `publisher.did` must exactly equal `attempt.targetDid`; otherwise publication fails before network access.
-
-A successful publication does not automatically delete the workspace or attempt. The application decides whether to keep, archive, or remove them.
-
-### Events
-
-```ts
-outbox.subscribe(listener: (event: OutboxEvent) => void): () => void;
-```
-
-Events cover workspace changes, write changes, publication progress/status, and asset garbage collection. They are broadcast to other tabs on the same origin and namespace.
-
-## 10. Publisher interface
-
-The core package does not own authentication and does not require a specific ATProto client.
-
-```ts
-export interface RepoPublisher {
-	readonly did: Did;
-
-	uploadBlob(input: {
-		blob: Blob;
-		mimeType: string;
-		signal?: AbortSignal;
-	}): Promise<AtprotoBlobRef>;
-
-	putRecord(input: {
-		collection: Collection;
-		rkey: string;
-		record: Record<string, unknown>;
-		swapRecord?: string;
-		signal?: AbortSignal;
-	}): Promise<{ uri: string; cid: string }>;
-
-	/** Missing records must be treated as an idempotent success. */
-	deleteRecord(input: {
-		collection: Collection;
-		rkey: string;
-		swapRecord?: string;
-		signal?: AbortSignal;
-	}): Promise<void>;
+const notes = data.collection(ComExampleNote.mainSchema);
+const id = await notes.create({ title: 'Shopping', text: 'Coffee' });
+const entry = await notes.get(id);
+if (entry?.valid) {
+	await notes.put(
+		id,
+		{ ...entry.value, text: 'Coffee, milk' },
+		{
+			expectedRevision: entry.revision
+		}
+	);
 }
+
+await data.sync(); // optional explicit retry/refresh; errors are observable
+await data.disconnect(); // stop network sync; local data remains usable
+await data.close(); // stop/drain work, close storage, invalidate the instance
 ```
 
-Two documented adapters should be demonstrated:
+### Core surface
 
-1. an atcute browser OAuth `Client` adapter;
-2. a SvelteKit server-session adapter whose methods call authenticated remote functions/endpoints.
+- `openPersonalData({ did, spaceType })`: returns a local, owner-bound instance. Opening itself does not perform OAuth or require network access.
+- Read-only `did` and `space` identity on the instance.
+- `connect({ did, client })`, `disconnect()`, `sync()`, `close()`.
+- `collection(generatedSchema)` with `get`, `list`, `create`, `put`, and `delete`.
+- `blobs.add`, `blobs.get`, and `blobs.prefetch`.
+- `getSyncState()` and `subscribe()`.
+- Necessary public types and one data-error class; do not export constructors, storage internals, protocol helpers, or transport interfaces just for extensibility.
 
-The adapter is responsible for converting client-specific responses into this structural interface and classifying known auth, network, validation, not-found, and CID-conflict errors.
+Remove `namespace`, user-selectable `skey`, public database-name overrides, clock/ID hooks, generic connection factories, and configuration switches that exist only for tests or hypothetical consumers. The app's `spaceType` identifies its dataset; `skey` is fixed to `main`. Test-only storage injection/isolation belongs in internal test helpers, not the public API.
 
-V1 executes `putRecord`/`deleteRecord` calls and checkpoints them individually. `applyWrites` batching can be added later without changing the workspace model.
+`connect` validates the supplied DID against the immutable owner and captures the supplied authenticated client. The app/OAuth integration is trusted to supply the client belonging to that DID; do not build another token/session verifier. The PDS remains the authorization enforcement point. Do not use a mutable global client that can later retarget another account.
 
-## 11. IndexedDB schema
+### Collection semantics
 
-Database name defaults to `local-atproto`. All rows include `namespace` so independent consumers on the same origin cannot see each other's data through the package API.
+- A successful write means committed locally, not uploaded.
+- Normalize/deep-copy input and validate it using the generated atcute record schema. Fill `$type` from the collection.
+- Record keys must satisfy the schema; generate TIDs by default and allow explicit valid keys.
+- Keep local revision/CAS tokens. They are not server revisions or CIDs.
+- Remote records that do not match the app's current schema remain stored and are returned as invalid entries. Do not silently discard them.
+- Retain explicit opt-in before replacing/deleting an invalid entry.
+- Queries read IndexedDB only. No hidden appview/network lookup on ordinary record reads.
 
-Object stores:
+### Status and errors
 
-### `workspaces`
+Keep one synchronization state, not parallel booleans that disagree:
 
-Key: `[namespace, workspaceId]`
+- `local-only`: no attached connection; reads/writes still work.
+- `syncing`: a pass is running.
+- `idle`: no pass is running, with `pendingCount` and last successful sync time.
+- `error`: a sync attempt failed; local content remains available.
+- `closed`: the instance is no longer usable.
 
-Indexes:
+`pendingCount` counts unsynced record mutations, including deletes. Editor buffers are the application's responsibility. `idle` alone is not proof of being synced. The UI may say **Synced** only after successful synchronization with no pending changes.
 
-- `[namespace, updatedAt]`
-- `[namespace, phase, updatedAt]`
+Errors distinguish at least invalid content, stale local writes, missing local blobs, missing auth/permissions, unsupported PDS, unsafe/missing space, invalid snapshot, network failure, quota/storage failure, busy/lease loss, and closed instances. Do not retain publication-only errors or persist arbitrary server messages/credentials.
 
-### `writes`
+## 4. Database identity and storage
 
-Key: `[namespace, workspaceId, collection, rkey]`
+### Identity
 
-Contains the latest compacted write for each record key.
+Derive a deterministic database name from a fixed package/version prefix plus `(spaceType, did)`, using an unambiguous encoding. Use DIDs, never handles or PDS URLs. PDS migration must not change local database identity.
 
-Index:
-
-- `[namespace, workspaceId]`
-
-### `assets`
-
-Key: `[namespace, sha256Key]`
-
-Contains bytes, MIME type, size, optional filename, and creation timestamp.
-
-### `attempts`
-
-Key: `[namespace, attemptId]`
-
-Indexes:
-
-- `[namespace, workspaceId]`
-- `[namespace, targetDid, status]`
-
-### `attemptWrites`
-
-Key: `[namespace, attemptId, collection, rkey]`
-
-An immutable structured clone of the workspace writes at attempt creation.
-
-### `checkpoints`
-
-Key: `[namespace, attemptId, kind, key]`
-
-Checkpoint kinds include:
-
-- `blob` — local content hash to uploaded ATProto blob ref;
-- `put` — record key to resulting URI/CID;
-- `delete` — completed deletion.
-
-### Storage policy
-
-The unpublished prototype initializes a complete fresh schema; there are no compatibility migrations. Old local development databases must be cleared explicitly. Unsupported future database versions fail without deleting data. Application record schemas remain application-owned.
-
-## 12. Record normalization
-
-Before a record enters IndexedDB, the core normalizer:
-
-1. structured-clones the input;
-2. preserves exported local placeholder objects;
-3. strips `undefined` object properties;
-4. rejects cyclic structures, functions, symbols, `bigint`, non-finite numbers, raw `Blob`/`File` values, and unsupported class instances;
-5. rejects non-safe-integer numbers, matching ATProto record constraints;
-6. rejects `undefined` array entries;
-7. confirms that every explicit local blob ref resolves to an asset in this namespace.
-
-Lexicon-specific validation remains an application concern and should normally happen before staging and again on the final materialized value before network publication.
-
-The package should expose a `validateRecord` hook in its configuration so generated lexicon validators can be integrated without coupling the package to any particular lexicon system.
-
-## 13. Local references
-
-### DID placeholder
-
-```ts
-localDid();
-```
-
-Materializes to the selected target DID string. It is for fields that explicitly contain the repo owner's DID.
-
-### Weak URI placeholder
-
-```ts
-localUri({ collection, rkey });
-```
-
-Materializes to:
+The remote space is always:
 
 ```text
-at://<targetDid>/<collection>/<rkey>
+at://{did}/space/{spaceType}/main
 ```
 
-The target does not need to exist yet. Weak references therefore create no publication ordering dependency.
+Store and verify the owner/space metadata when opening the database. A mismatched database must fail closed; do not trust its name alone. A new storage prefix/schema starts clean and does not inspect, migrate, or delete prototype databases.
 
-V1 local refs always mean “a record in the same eventual target repo.” Cross-repo references and strong refs use normal final values supplied by the application. Local-to-local strong refs are deliberately deferred.
+### Minimal schema
 
-## 14. Blob behavior
+With ownership at database level, remove namespace/account/scope columns and scoped compound keys from every row.
 
-### Local identity
+| Store      | Contents                                                                                                                    |
+| ---------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `metadata` | Owner/space/schema identity, local revision sequence, remote revision, provisioning/seen-remote flags, renewable sync lease |
+| `records`  | Key `(collection, rkey)`, value, local revision, dirty flag, pending-delete marker                                          |
+| `blobs`    | Content-addressed bytes and MIME metadata                                                                                   |
 
-The local key is SHA-256 over the exact finalized bytes. This allows deduplication and gives a future P2P layer a stable way to request and verify an asset.
+Create only indexes that actual queries use, such as collection lookup and pending records. IndexedDB keys cannot be booleans: use an indexed numeric `dirty` flag (`0`/`1`) if indexing pending records.
 
-### Publication
+Retain an atomic transaction helper that aborts/drains failures and maps quota/storage errors. Record changes and their dirty state must commit together. Applying a full snapshot and its remote revision must also be atomic.
 
-Before record puts:
+No `preferences`, anonymous scope, selected account, workspace, publication attempt, intent, or publication-checkpoint stores in the data database. The small remembered-account marker belongs to the auth integration, outside the account database.
 
-1. scan the immutable snapshot for local blob refs;
-2. verify every referenced asset exists;
-3. upload each unresolved asset through the publisher;
-4. persist the returned ATProto blob ref immediately as a checkpoint;
-5. use checkpoints when materializing records;
-6. do not replace local refs in the workspace or snapshot.
+### Blob simplification
 
-A retry of the same attempt reuses successful blob checkpoints. Publishing the same workspace to another DID creates another attempt and another target-specific blob mapping.
+Compute the raw blob CID locally and use it as the asset-store key. Both local placeholders and acknowledged remote references resolve to that same content-addressed row. This avoids separate SHA-key/CID copies and upload-alias bookkeeping.
 
-V1 may upload independent blobs with a small configurable concurrency limit (default `3`). Record puts remain dependency ordered.
+- `blobs.add` stores bytes and returns a serializable local-blob placeholder, not an arbitrary nested `Blob`.
+- Only blob placeholders remain. Delete local DID/URI placeholders and their materialization support.
+- Materialize outgoing records into copies; never mutate local editor values during upload.
+- Verify upload/download CID, size, and MIME expectations before accepting/cache-writing results.
+- Keep a single-MIME-type policy for identical bytes within a dataset; reject conflicting metadata.
+- Blob bytes download lazily; `prefetch` supports deliberate offline availability.
+- Re-upload unreferenced staged blobs as needed on retry; do not assume an earlier staging upload stays valid forever.
+- No automatic GC in this version. Closing or logging out does not erase bytes.
 
-### Cleanup
+Keep fixed, documented limits: 1 MiB encoded records, the reference PDS's 1,000,000-byte JSON write request limit, 32 MiB blobs, 64 MiB full repo downloads, and the existing 64 KiB metadata cap. Avoid exposing tuning knobs until a real application needs them. Large document bodies belong in blobs.
 
-Assets are retained while referenced by any live workspace or publication snapshot. `collectGarbage` scans current writes and attempt snapshots rather than relying on fragile mutable reference counts.
+## 5. Synchronization contract
 
-The package never silently evicts a live asset. Browser eviction remains possible and must be surfaced as a missing-asset publication error.
+### Remote policy and endpoints
 
-## 15. Write compaction
+Use `com.atproto.space` lifecycle/read/write methods and ordinary `com.atproto.repo.uploadBlob` for blob staging. All reads are the authenticated owner's own space repo over OAuth/HTTPS; no space-credential path or public fallback.
 
-A workspace stores desired final repo operations, not a journal.
+`readRepoStar` verifies archive integrity/completeness, not the owner's signature or authority. Trust the owner-authenticated PDS response over OAuth/HTTPS; do not describe the reference reader as an authentication mechanism. Private means PDS-enforced access control, not end-to-end encryption.
 
-For the same `(collection, rkey)`:
+On initial provisioning, create only:
 
-- `put`, then `put` → retain the latest put;
-- `put`, then `delete` → retain the delete;
-- `delete`, then `put` → retain the put;
-- `delete`, then `delete` → retain the latest delete.
+```json
+{ "policy": { "$type": "com.atproto.personalspace.policy" } }
+```
 
-V1 does not infer whether a record existed remotely, so it does not collapse `put` followed by `delete` into no operation. Publisher adapters must make deletion of a missing record idempotent.
+Include the configured `spaceType` and fixed `skey: main` in the actual request. Verify returned identity and policy before uploads. If another device wins creation, re-read and verify its result. Refuse every other policy without modifying it.
 
-A write's `swapRecord` travels with the retained operation. Replacing a staged operation replaces its precondition as well.
+Remember successful provisioning. Do not silently recreate a previously provisioned space that disappears; preserve the local cache and surface an error.
 
-## 16. Publication algorithm
+### One sync pass
 
-`createPublication`:
+1. Acquire a fenced, renewable lease for this database. If busy, retain local work and retry on a later foreground trigger.
+2. Verify/create the owner-only personalspace as above.
+3. Freeze the pending record revisions for this pass.
+4. Upload referenced local blobs and issue the pending record puts/deletes.
+5. Acknowledge only the exact local revisions sent. Concurrent edits stay pending.
+6. Invalidate the cached remote revision after successful uploads, so a retry/unchanged commit cannot skip required refreshes.
+7. Read the owner's latest commit. Download the full repo when its revision differs or a local upload requires refresh.
+8. Use `readRepoStar` and fully consume its iterator before trusting completeness. Retain target/revision/digest-shape checks, canonical-record validation, and bounded downloads. Dispose readers on success and failure.
+9. Atomically replace clean local records from the complete snapshot, removing records absent remotely. Overlay/retain pending local changes.
+10. Update sync state only after durable application. Release the lease in `finally`.
 
-1. verifies that the workspace exists;
-2. validates the target DID syntax;
-3. atomically copies all current writes into `attemptWrites`;
-4. records the source workspace revision;
-5. creates a `prepared` attempt;
-6. leaves the workspace mutable.
+A missing never-written repo can be empty only after confirming the space still exists. A previously observed repo disappearing is an error, not permission to erase the cache. A cleared repo arrives as a complete verified empty snapshot, which may remove clean records.
 
-`publish`:
+### Scheduling and guarantees
 
-1. verifies `publisher.did === targetDid`;
-2. loads the immutable write snapshot and checkpoints;
-3. validates placeholder shapes and local assets;
-4. uploads unresolved blobs and checkpoints each result;
-5. materializes each put into a copy using the target DID and blob mappings;
-6. invokes optional final-record validation;
-7. executes record puts in deterministic staged order and checkpoints each returned URI/CID;
-8. executes deletes after puts, checkpointing each success;
-9. marks the attempt `succeeded`;
-10. updates `workspace.lastPublishedAt` only if the workspace still exists;
-11. emits a final event.
+- Coalesce local-write triggers; allow only one pass per instance.
+- Trigger foreground sync on connect, local changes, network reconnection, focus/visibility, a fixed periodic interval, and explicit `sync()`.
+- Keep a renewable 30-second lease with a 5-second heartbeat and transactional fencing. Timers reduce overlap; they do not replace durable checks.
+- Disconnect/close invalidates the current connection generation and aborts/drains its work. Late responses cannot acknowledge newer writes or reach another instance/account.
+- Do not hold an IndexedDB transaction open across a network request.
+- Last server write wins per record. There is no field merge, device-clock ordering, historical recovery, or exactly-once promise. A delayed offline put may overwrite/recreate newer/deleted remote content.
+- Failed/ambiguous mutable puts/deletes remain pending and may be retried under that LWW contract. Do not reintroduce the public outbox's intent/reconciliation state machine.
+- An already-dispatched server request can finish after cancellation; logout is not guaranteed remote cancellation.
 
-Deletes happen after puts so publication cannot remove existing data before the new snapshot has made as much progress as possible. This is not an atomicity guarantee.
+Use one lexicon-aware record-equality helper where needed, not ad hoc key-order-sensitive JSON comparisons or a custom canonical JSON serializer.
 
-If the workspace changes after attempt creation, the attempt continues publishing its frozen snapshot. The API exposes whether the workspace revision now differs so UI can say that newer local changes remain unpublished.
+## 6. Authentication and offline lifecycle
 
-## 17. Retry and error model
+### Ownership of auth
 
-Errors should be structured rather than reduced to strings:
+Use `createAtprotoBrowserAuth` from `04-svelte-atproto/svelte-atproto-oauth`. OAuth continues to own sessions, DPoP, refresh, callbacks, and revocation. The data library receives only an authenticated client and DID.
+
+Do not read the OAuth SDK's private storage keys or copy credentials into a separate cache. The OAuth package may persist its own credentials according to its documented browser security model; this plan does not change that.
+
+### Small Svelte integration
+
+Add one focused `createPersonalDataSession({ auth, spaceType })` helper to `@svelte-atproto/local`, alongside the query/sync stores. It accepts the existing browser-auth instance; it is not a general auth-provider framework and must not instantiate another OAuth client.
+
+Target shape:
 
 ```ts
-export type PublicationErrorCode =
-	| 'wrong-account'
-	| 'auth-required'
-	| 'network'
-	| 'conflict'
-	| 'invalid-record'
-	| 'missing-asset'
-	| 'quota'
-	| 'aborted'
-	| 'publisher-error'
-	| 'storage-error';
+import { createAtprotoBrowserAuth } from '@svelte-atproto/oauth/browser';
+import { createPersonalDataSession } from '@svelte-atproto/local';
+
+export const auth = createAtprotoBrowserAuth({/* app metadata and private scopes */});
+export const session = createPersonalDataSession({ auth, spaceType });
+
+// One initialization owner: this replaces a separate auth.init() in the layout.
+await session.init();
+// session is readable: signed-out / opening / ready-with-data / error.
+// Local/connected/sync state belongs to its data instance, not a second sync model.
+
+await flushEditorBuffers(); // application responsibility; abort logout if this fails
+await session.logout(); // hides/closes data, retains its DB, delegates auth logout
+await session.close(); // component/app teardown, not explicit logout
 ```
 
-Each serialized error includes a code, safe message, retryability, affected record/asset when applicable, and optional adapter-provided details.
+The exact TypeScript names can be refined during implementation, but keep this one integration boundary and one initialization owner. Use the OAuth package as a declared peer where its public types are referenced; keep runtime auth logic in `04`.
 
-Rules:
+### Remembered account
 
-- Wrong-account failures occur before network access.
-- Network and aborted attempts preserve all checkpoints and are retryable.
-- CID precondition failures become `conflict`, not generic failures.
-- Invalid records and missing assets are non-retryable until a new corrected snapshot is created.
-- A failed attempt is immutable with respect to its writes. Correcting content means editing the workspace and creating a new attempt.
-- Retrying never clears successful checkpoints.
-- No local content is deleted on failure.
+The integration stores only a small versioned, non-secret selection marker keyed by app/space identity: last authenticated DID, active/signed-out selection, and a generation identifier for invalidating stale async work. No list of account databases or account picker is needed.
 
-## 18. Conflict behavior
+Only a successful authenticated session may establish the initial remembered DID. An arbitrary typed handle, failed OAuth callback, or URL parameter must not create the initial dataset. Later offline reopening can use the remembered DID without valid credentials.
 
-V1 does not merge remote and local records.
+The current OAuth user store clears its DID/client on unsuccessful session restoration. Consequently **`isLoggedIn === false` is not an explicit logout signal**. In particular, do not implement `if (!isLoggedIn) closeAndForgetEverything()`.
 
-Applications that loaded a remote record should stage its CID as `swapRecord`. If the record changed before publication, the attempt becomes `conflict` and the application decides whether to reload, overwrite using a new attempt without the precondition, or merge at the application level.
+| Event                                        | Required behavior                                                                            |
+| -------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| First visit, no remembered account           | Show sign-in; no anonymous editable dataset                                                  |
+| Successful sign-in as A                      | Open A's database, remember A, attach A's client                                             |
+| Reload, A's OAuth session restores           | Reopen A and attach sync                                                                     |
+| Reload offline or session refresh fails      | Reopen remembered A locally; no sync without a usable client                                 |
+| Token expires / permissions are insufficient | Retain local edits and expose a reconnect/permission error; no automatic logout or redirect  |
+| Successful reauthentication as A             | Reuse A's database and resume pending work                                                   |
+| Successful authentication as B               | Hide/close A before exposing B; open B's independent database                                |
+| Explicit logout                              | Persist signed-out selection, stop/hide/close data, delegate OAuth logout; retain account DB |
+| Reload after explicit logout                 | Remain signed out; do not reopen a retained DB automatically                                 |
+| Component teardown                           | Close resources without changing remembered login selection                                  |
 
-Anonymous workspaces usually have no base CID. Publishing an anonymous workspace into an account that already contains records at the same keys can overwrite them if the application proceeds with unconditional puts. Applications such as Blento must check for an existing page and ask the user what to do before creating the publication attempt.
+Generation guards must cover slow auth initialization, database opening, client replacement, logout, and account changes. A late A result must not replace B or reopen an explicitly signed-out session.
 
-## 19. Authentication and account handoff
+### Logout and multiple tabs
 
-The core never watches auth state and never auto-publishes.
+All example-app sign-outs go through `session.logout()`, not raw `auth.logout()`. The helper owns the data-side distinction between explicit logout and auth failure. Do not add a broad auth event framework to `04` solely for this; if a missing lifecycle primitive is unavoidable, add a small, tested public API there instead of inspecting private storage.
 
-Recommended unauthenticated flow:
+The integration uses its own app-scoped selection marker and cross-tab notifications. An explicit sign-out in one tab must hide/close the corresponding active data in other tabs. A different selected account must cause old instances to close before new ones become visible. Coordinate auth lifecycle operations through the OAuth package's existing locking rather than inventing another token-refresh lock.
 
-1. Create an actor-neutral workspace.
-2. Stage writes and assets throughout editing.
-3. User presses Publish.
-4. Call `markReady(workspaceId)` and persist the ID in the OAuth return path/state as appropriate.
-5. Start OAuth or signup.
-6. After return, load ready workspaces.
-7. Ask: “Publish this workspace to @handle (`did:…`)?”.
-8. On confirmation, call `createPublication(workspaceId, { targetDid })`.
-9. Construct a publisher for that same DID and call `publish`.
+Read/subscribe to selection changes without a startup race. Persist selection state before broadcasting, and validate generations when async work completes. Do not transmit records, blobs, clients, or tokens through these messages.
 
-A publication attempt is permanently bound to its target DID. Signing in as another account cannot resume it; the user must abandon it or create a new attempt for the other DID.
+Normal logout does not require a pending-change discard confirmation because the database is retained. An optional status message may say that local changes will sync on the next sign-in. Failure to flush editor buffers is different: leave the editor available and show the save failure.
 
-This protects ordinary single-user flows while keeping the underlying workspace portable for future collaboration.
+Once local sign-out is recorded, a failed/offline server revocation must not reopen the data. Preserve the signed-out marker and report any auth cleanup issue. Local data retention and remote token revocation are separate operations.
 
-## 20. Cross-tab behavior
+### Permissions
 
-IndexedDB is the source of truth. Each mutation increments the workspace's local revision in the same transaction as its write changes.
+Configure OAuth metadata and the initial login request with the concrete private space/collection grants the app needs: owner reads (`read_self`), record create/update/delete, space creation management, and the permitted blob MIME types. Do not request public `repo:` write permissions.
 
-A `BroadcastChannel` scoped by database name and namespace notifies other package instances to re-read relevant data. Events are hints; callers must tolerate missed or duplicated notifications.
+Use declared scope strings; the inspected OAuth capability helpers do not model Spaces grants. Do not treat `isLoggedIn`, requested scope history, or an unknown `can()` result as proof of authorization. The PDS enforces the grants. Missing permissions retain local changes and offer explicit user-driven reauthorization; no surprise redirect/retry loop.
 
-V1 does not coordinate concurrent publication across tabs. An in-process guard prevents duplicate calls from one instance, while durable checkpoints make accidental duplicate puts/deletes recoverable. A cross-tab lease is a follow-up.
+Verify the exact space-scope shape against the target alpha and the live OAuth path. Include app/record Lexicon publication or resolution prerequisites in deployment instructions. Do not build a general Spaces permission parser for this package.
 
-## 21. Svelte wrapper
+## 7. Thin Svelte stores and example
 
-`@svelte-atproto/local` should remain thin and should not depend on `@svelte-atproto/oauth`.
+Keep just collection, record, and sync-state stores. Share one small internal async-query implementation, with stale-result suppression and cleanup. The session helper owns account-instance replacement; query stores do not manage multiple accounts.
 
-It provides Svelte-readable views over core subscriptions, for example:
+When the data instance changes or closes, immediately clear previous-instance values. Use a keyed child editor per data instance in the example. A late query must never restore the previous account's records.
 
-```ts
-const workspace = workspaceStore(outbox, workspaceId);
-const readyWorkspaces = workspaceListStore(outbox, { phase: 'ready' });
-const publication = publicationStore(outbox, attemptId);
-```
+Replace Field Notes' publication-oriented UI with one minimal private-notes example (rename its folder/workspace to `examples/private-notes` / `private-notes`):
 
-The wrapper should expose:
+- Sign-in screen on first use and after explicit logout.
+- One notes list/editor and an attachment input.
+- Local persistence immediately on changes, with editor save failures kept visible.
+- Short save/sync feedback and a user-triggered retry/reconnect action when needed.
+- Offline reads/edits after the first authenticated use.
+- Sign out, retaining that account's database.
 
-- workspace metadata and writes;
-- ready/unpublished workspace lists;
-- publication status and progress;
-- imperative calls that delegate to core APIs.
+No public viewer, publication confirmation, prepared plans, inspector panels, demo failure switches, raw PDS readback UI, decorative feature sections, or account-management screen. Keep fault injection in tests, not ordinary application UI. Explain that cached data is unencrypted and logout does not erase it. Browser eviction/site-data clearing can destroy unsynced work.
 
-It should not:
+Offline data access is distinct from loading the app itself offline: without an app shell cache, a cold network-offline navigation may not load the application. Do not claim installable/offline-shell support. Test retained data in an already loaded/reloaded test harness and document the deployment requirement honestly.
 
-- choose an account;
-- display opinionated modals;
-- begin OAuth;
-- publish automatically on an auth-store update;
-- contain Blento-specific behavior.
+## 8. Removal and cleanup map
 
-Imports must be SSR-safe. IndexedDB access begins only when initialized in a browser.
+| Current surface                                                                                             | Action                                                                                                       |
+| ----------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `core/src/outbox.ts`, `storage.ts`, `execution.ts`, `atcute.ts`, publication `errors.ts`                    | Remove after extracting only helpers genuinely needed by private CRUD                                        |
+| Publication `types.ts`, materialization and DID/URI placeholders                                            | Remove; retain only necessary blob/private-data types in a coherent location                                 |
+| `personal.ts`, `personal-storage.ts`                                                                        | Simplify to immutable database owner; remove anonymous/scopes/adoption/selection/account-transition branches |
+| `spaces.ts`                                                                                                 | Make transport internal, personalspace-only, no member checks or public adapter export                       |
+| `space-star.ts`                                                                                             | Retain the thin reference-library wrapper and strict completeness/canonical checks                           |
+| `core/src/index.ts` and package exports                                                                     | Export only the private API; remove `/atcute` and public `/spaces` adapter entry points                      |
+| Svelte publication/workspace stores                                                                         | Remove, do not preserve aliases                                                                              |
+| Field Notes public model, publisher, viewer, generated publication schemas, inspector, public routes/scopes | Remove; keep/regenerate only the private example schema                                                      |
+| Publication/outbox tests and live public-PDS contract test                                                  | Remove; retain/rework safety coverage that still applies to private data                                     |
+| Pending changesets describing removed features                                                              | Replace with a coherent pre-1.0 reset changeset, not a changelog promising removed functionality             |
+| Root/core/Svelte/example READMEs and metadata                                                               | Rewrite for the single private-data purpose; remove outbox/publication keywords                              |
+| `PUBLICATION_SEMANTICS.md`, `PROTOTYPE_REVIEW.md`, historical plan                                          | Keep only under `docs/history/`; not current runtime contracts                                               |
+| Build scripts and CI                                                                                        | One package build per CI run; retain convenient standalone developer commands                                |
 
-A later convenience integration with `@svelte-atproto/oauth` can live in examples or an optional adapter, not in the core Svelte package.
+Do not replace removed code with a generic repository/storage/plugin abstraction. Prefer a few focused private modules for transactions, limits, blob refs, and lexicon-value equality. Remove unused exports, indexes, dependencies, config flags, test fixtures, and documentation links after the new private path passes.
 
-## 22. No merged remote reads in v1
+## 9. Implementation phases
 
-The package exposes its own staged writes through `getWrite` and `listWrites`, but it does not claim to implement `com.atproto.repo.getRecord` or `listRecords`.
+Implement in reviewable steps, but do not ship a compatibility bridge between old and new models.
 
-A future overlay API could make local puts replace remote records and local deletes hide them. `getRecord` overlay behavior is straightforward; exact paginated `listRecords` behavior requires composite cursor semantics. Neither is required for anonymous creation and publication, so both remain outside v1.
+### Phase 1 — contracts and deletion boundary
 
-## 23. Collaboration compatibility
+- [ ] Finalize the small core/session/store types from this plan.
+- [ ] Add owner-database identity and protocol scope tests before replacing persistence.
+- [ ] Establish the new schema/name prefix and explicitly reject owner/metadata mismatch.
+- [ ] Remove publication exports and the unsupported public product surface; mark no migration path.
 
-V1 does not synchronize peers, but the following constraints are part of v1 because they keep future collaboration practical:
+### Phase 2 — owner-bound local storage
 
-- Workspace content is not bound to a DID.
-- Local record references use stable `(collection, rkey)` pairs.
-- Local assets are content-addressed.
-- Record rkeys are supplied/generated before synchronization.
-- Publishing materializes copies and never rewrites the shared local values.
-- Target DID, auth, uploaded blob refs, checkpoints, and attempt status are not part of portable workspace content.
-- Publication always uses an immutable snapshot.
-- Local numeric revisions are explicitly not distributed clocks.
-- The package does not assume that its last-write-wins record compaction can merge concurrent edits to the same record.
+- [ ] Replace scoped tables with metadata/records/blobs in each account database.
+- [ ] Keep local CAS, schema validation, invalid-record retention, atomic dirty writes, and transaction error handling.
+- [ ] Use raw-CID blob storage and remove upload aliases/duplicate byte copies.
+- [ ] Make disconnect local-only and close terminal; remove anonymous/adoption/account-rebinding code.
+- [ ] Provide accurate pending counts, including deletes and cross-tab mutations.
 
-A future multiplayer system may sync a CRDT and materialize records into a workspace, or directly sync separate record values where record-level conflict handling is sufficient.
+### Phase 3 — internal personalspace sync
 
-For a collaborative workspace, “publish everything” means publishing the uploader's locally converged snapshot at a particular state vector/revision. Peers may continue editing while that snapshot is being published.
+- [ ] Connect the authenticated atcute client directly to the internal transport.
+- [ ] Require personalspace policy only; verify create races and refuse other policies.
+- [ ] Keep the lease, frozen revisions, guarded acknowledgements, LWW retries, and complete snapshot application.
+- [ ] Keep the reference repo helper and canonical validation; no new custom protocol implementation.
+- [ ] Test missing/cleared repos, upload/download races, quota failures, aborts, and late responses.
 
-If collaborator attribution matters, the application's lexicons must represent contributors or signatures. ATProto itself treats the target repo owner as the publisher of all written records.
+### Phase 4 — OAuth integration and Svelte
 
-## 24. Privacy, security, and durability
+- [ ] Verify/update the OAuth dependency to the current `04` implementation and its browser SDK contract.
+- [ ] Implement the small session helper with one initialization owner and a non-secret remembered-account marker.
+- [ ] Handle offline restoration, same-DID reconnect, explicit logout, cross-tab logout/account changes, and stale generations.
+- [ ] Keep only the private query/sync stores and test immediate clearing of old-instance values.
+- [ ] Add concrete OAuth space/blob declarations; keep auth/token ownership in `04`.
 
-- IndexedDB data is origin-scoped and unavailable to unrelated origins.
-- Data created on a Blento custom domain is not visible to `blento.app` unless explicitly exported/transferred.
-- Any JavaScript running on the same origin can potentially access local data; this package is not an XSS boundary.
-- V1 does not encrypt records or assets at rest.
-- OAuth tokens, cookies, DPoP keys, and sessions must never enter outbox stores or portable exports.
-- The UI must explain that unpublished work exists only in this browser and can be lost when site data is cleared.
-- `navigator.storage.persist()` should be exposed but only called in response to an application/user decision.
-- Storage quota errors must retain existing data and return a structured `quota` error.
-- Publication must require explicit account confirmation.
-- Error serialization must avoid leaking tokens, request headers, or sensitive adapter internals.
+### Phase 5 — private example and documentation
 
-## 25. Browser support
+- [ ] Replace/rename Field Notes with the private-notes example and its private Lexicons.
+- [ ] Remove publication/viewer routes, demo diagnostics, public scopes, obsolete tests, and dependencies.
+- [ ] Document initial sign-in, offline use, reconnect, retained caches on logout, LWW risks, alpha prerequisites, and the dependency override.
+- [ ] Update package descriptions/exports, root scripts, CI, and the reset changeset.
+- [ ] Archive historical publication docs and fix links. Keep this plan distinct from implemented guarantees until completion.
 
-Target current evergreen browsers with IndexedDB, Web Crypto, structured clone, and `BroadcastChannel` support.
+### Phase 6 — release verification
 
-Required behavior:
+- [ ] Run the full automated suite and the acceptance matrix below.
+- [ ] Verify production browser bundling and SSR-safe imports; inspect that auth/server-only code is not pulled into the core.
+- [ ] Verify packed core/Svelte packages in a clean consumer with the documented alpha override, not only workspace links.
+- [ ] With explicit consent and a dedicated account, perform the scoped OAuth/private-space smoke test. If unavailable, mark live OAuth unverified rather than claiming completion.
+- [ ] Remove any remaining feature/configuration/export that does not serve this private-data contract.
 
-- Chromium-based browsers;
-- Firefox;
-- Safari versions supported by current SvelteKit applications.
+## 10. Acceptance tests
 
-Where `BroadcastChannel` is unavailable, local-tab behavior still works and applications can refresh when a tab regains focus.
+Use the existing unit/browser infrastructure, not a new test framework or a provisioned protocol server.
 
-Private browsing and aggressive Safari storage eviction must fail gracefully. The package cannot promise durable storage beyond browser guarantees.
+### Local data and ownership
 
-## 26. Blento v1 integration plan
+- No anonymous database/editing path before the first authenticated account selection.
+- A and B receive separate deterministic databases; reconnecting A restores A's pending records and blobs.
+- Opening mismatched persisted metadata or connecting the wrong DID fails without mutation.
+- Local writes/deletes and dirty state commit atomically; storage/quota failures do not report success.
+- Generated schema typing, explicit record keys, local CAS, deep copies, blob placeholders, and invalid remote-record protection work.
+- Equal records with different object-key insertion order do not spuriously advance local revisions.
 
-Blento should be the first real consumer after core tests and examples are working.
+### Sync and integrity
 
-### 26.1 Add an actor-neutral creation route
+- New spaces use exactly personalspace; public/member/managed/unknown policies are refused before writes. No fallback or policy mutation.
+- A successful retry does not acknowledge a newer edit or lose a pending delete.
+- Two independent device databases converge under documented record-level LWW behavior.
+- Multiple tabs coordinate leases; lease loss and late responses cannot apply stale results.
+- Empty/cleared repos remove clean records only after a verified full snapshot; pending overlays survive.
+- Missing previously seen repos/spaces retain local data and do not trigger automatic recreation.
+- Wrong owner/space/revision, unsupported commit versions, nonminimal lengths, noncanonical bytes, duplicate/out-of-order paths, truncation, digest mismatches, and size-limit violations are rejected without partial local application.
+- Blob CID/MIME/size validation, lazy offline cache hits, same-CID byte reuse, and retry staging are covered.
 
-Add a canonical-origin route such as `/new`. Do not force anonymous creation through `/[actor]/edit`, which currently assumes a resolved actor and loaded PDS data.
+### Auth lifecycle and browsers
 
-### 26.2 Make the editor actor-neutral
+- Successful browser OAuth attaches only the returned DID's client; record/blob requests carry the intended private grants.
+- With remembered A, failed/expired/offline restoration keeps A editable locally without pretending sync succeeded.
+- First-time auth failure creates no dataset. Callback identity mismatch cannot bind data to an unverified account.
+- Explicit logout retains pending records/blobs but clears active selection; a subsequent reload remains signed out.
+- Signing back in as A resumes the same data; signing in as B never displays/uploads A's records.
+- Logout/account changes during slow initialization, opening, queries, uploads, and downloads cannot revive old data.
+- A logout in another tab closes/hides active data there; no credentials or record content are broadcast.
+- Failed editor persistence blocks logout before data is hidden; ordinary logout does not discard pending work.
+- Core imports are SSR-safe. The private adapter runs in Chromium, Firefox, and WebKit without Node polyfills.
+- Document and test the difference between cached-data availability and an offline-loadable app shell.
 
-Refactor `EditableWebsite` so the working page can be constructed without `data.did`. Profile fields that require remote identity should use placeholders or neutral defaults until account selection.
+### Final commands and live check
 
-### 26.3 Refactor save planning from execution
+Run frozen-lockfile installation, formatting, type/Svelte checks, unit tests, all three browser projects, package/example builds, standalone browser bundling, and packed-package smoke tests. CI should build libraries once and reuse those artifacts.
 
-Split the current `savePage` responsibilities:
+The opt-in live check must use a fresh, randomly named test `spaceType` with fixed `skey: main` and matching declared OAuth grants, confirm it did not preexist, exercise real scoped OAuth, private records/blobs and public-path non-disclosure, and remove only its own test space afterward. Never migrate/delete unrelated spaces, print credentials, or treat the earlier session-token smoke test as OAuth verification.
 
-- `planPageWrites(...)` produces `StagedWrite[]` with stable rkeys and local placeholders;
-- image/video preparation produces finalized local blobs before staging;
-- an authenticated publisher adapter wraps Blento's existing server-side repo remote functions;
-- cache invalidation and post-publication navigation remain Blento application behavior.
+## 11. Definition of done
 
-The planner should be pure where practical and independently tested.
+The repository has one clear purpose, no public publication API, no anonymous/adoption model, no existing-policy compatibility, and no database owner switching. The public API is local CRUD/blobs, owner-bound connection/sync, status/events, and thin Svelte integration with the existing OAuth package.
 
-### 26.4 Autosave locally
-
-Create one workspace for the new page. Debounce editor changes and atomically replace its planned writes. Do not publish on each autosave.
-
-### 26.5 OAuth handoff
-
-On Publish while unauthenticated:
-
-1. finish the latest local save;
-2. mark the workspace ready;
-3. begin OAuth/signup with a return path containing the workspace ID;
-4. on return, show the target-account confirmation;
-5. check whether that DID already has a Blento page;
-6. offer replace, publish as a subpage, continue editing, or discard as appropriate;
-7. create and run a publication attempt only after that decision.
-
-### 26.6 Completion
-
-After every write succeeds:
-
-- run Blento cache/OG invalidation;
-- navigate to the published page;
-- remove the workspace only after navigation/publication success is confirmed, or retain it briefly as recovery according to product preference.
-
-### 26.7 Later adoption for authenticated editing
-
-Once anonymous page creation is stable, route ordinary authenticated Save through the same outbox. That adds crash/offline recovery and validates conflict behavior, but it is not required for the first Blento integration slice.
-
-### 26.8 Existing blog draft
-
-The bespoke blog `localStorage` + IndexedDB implementation is a candidate for later migration. It should not be migrated before the page-builder path proves the package API.
-
-## 27. Testing strategy
-
-### Core unit tests
-
-Use Vitest and `fake-indexeddb` for:
-
-- workspace CRUD and namespace isolation;
-- transactional `stageWrites` and `replaceWrites`;
-- write compaction rules;
-- normalization and invalid-value rejection;
-- blob hashing and deduplication;
-- local placeholder constructors and detection;
-- URI/DID materialization;
-- immutable publication snapshots;
-- wrong-account rejection before publisher calls;
-- checkpoint persistence after every successful blob/write;
-- retry behavior after failures at each publication step;
-- CID conflict classification;
-- workspace edits during publication;
-- asset garbage collection across workspaces and attempts;
-- IndexedDB schema upgrade behavior.
-
-### Publisher contract tests
-
-Create a deterministic fake publisher that records calls and can fail on configured call numbers. Run the same contract suite against documented atcute and SvelteKit-proxy adapters where possible.
-
-### Browser integration tests
-
-Use Playwright for:
-
-- persistence across reload;
-- IndexedDB blob round trips;
-- cross-tab notifications;
-- abort/reload/retry publication;
-- OAuth-shaped redirect simulation without requiring a real PDS.
-
-### Svelte tests
-
-Verify store initialization, SSR-safe imports, updates from local and cross-tab events, cleanup/unsubscribe behavior, and progress rendering primitives.
-
-### Real-PDS smoke example
-
-The SvelteKit example should be able to stage a small status record before login and publish it after OAuth to a development/test PDS. This remains a manually invoked smoke test and must not run against user repos in CI.
-
-## 28. Implementation milestones
-
-### Milestone 1 — repository and contracts
-
-- initialize pnpm monorepo;
-- add core and Svelte packages;
-- finalize public type names and error taxonomy;
-- set up build, checks, tests, Changesets, and CI;
-- create fake publisher contract harness.
-
-Exit criterion: packages build and empty APIs are type-tested.
-
-### Milestone 2 — IndexedDB workspaces and writes
-
-- implement database/schema v1;
-- workspace CRUD;
-- `stageWrites`, `replaceWrites`, local reads, and compaction;
-- namespace isolation;
-- event emitter and cross-tab notifications;
-- normalization excluding blobs/placeholders initially.
-
-Exit criterion: records survive reload and all compaction/storage tests pass.
-
-### Milestone 3 — local values and assets
-
-- placeholder helpers;
-- recursive normalizer;
-- SHA-256 blob ingestion and deduplication;
-- asset scanning and garbage collection;
-- materialization of DID and weak URI refs.
-
-Exit criterion: a complete unauthenticated record with a blob and local URI can be staged and materialized for a selected DID.
-
-### Milestone 4 — publication engine
-
-- immutable attempt snapshots;
-- publisher DID verification;
-- checkpoints;
-- blob upload pipeline;
-- deterministic put/delete execution;
-- retry, abort, conflict, and progress behavior.
-
-Exit criterion: forced failures at every network step resume without losing data or intentionally repeating checkpointed steps.
-
-### Milestone 5 — Svelte package and examples
-
-- Svelte stores;
-- vanilla example;
-- browser-OAuth/atcute example;
-- SvelteKit server-session publisher example;
-- documentation for auth handoff and account confirmation.
-
-Exit criterion: example users can create before login, reload, log in, confirm an account, and publish.
-
-### Milestone 6 — Field Notes integration prototype
-
-- anonymous photo-notebook editor;
-- local autosave and reload recovery;
-- browser OAuth return and account confirmation;
-- local DID/URI/blob materialization;
-- publication progress, forced-failure, and retry UI;
-- update/add/delete and second-publication flow;
-- direct PDS readback after publication.
-
-Exit criterion: a visitor can build a photo notebook before login and publish it after OAuth without losing work.
-
-### Milestone 7 — release hardening
-
-- browser matrix testing;
-- quota/missing-asset UX guidance;
-- API review based on the Field Notes integration;
-- package naming/availability check;
-- security/privacy review;
-- README and API reference;
-- `0.1.0` changeset and release.
-
-## 29. V1 completion criteria
-
-V1 is complete when:
-
-- the framework-neutral package is buildable, packable, and documented;
-- the Svelte wrapper is buildable, packable, and documented;
-- all supported browsers can persist and restore workspaces containing records and blobs;
-- OAuth credentials never enter outbox storage;
-- account confirmation and DID matching are enforced;
-- local DID/URI/blob refs publish correctly;
-- interrupted publication can resume from durable checkpoints;
-- conflicts are surfaced without overwriting via failed preconditions;
-- no workspace is automatically deleted after failure or success;
-- concise vanilla and Svelte usage docs cover the complete flow;
-- Field Notes demonstrates anonymous editing, reload recovery, OAuth handoff, publication, failure/retry, updates, and deletes;
-- the collaboration-compatibility constraints in section 23 remain true.
-
-## 30. Deliberately deferred follow-ups
-
-After v1, possible independent additions include:
-
-- `applyWrites` optimization and commit-level preconditions;
-- local-to-local strong refs and dependency ordering;
-- automatic recursive `Blob` ingestion;
-- cross-tab publication leases;
-- application workspace migration hooks;
-- merged local/remote `getRecord` views;
-- paginated local/remote `listRecords` overlay;
-- workspace export/import;
-- a defined portable workspace manifest;
-- P2P asset exchange by content hash;
-- CRDT adapters for Yjs or Automerge;
-- service-worker/background retry where auth architecture permits it;
-- encryption of selected local workspaces;
-- server-side or native storage adapters;
-- collaborator attribution/signatures;
-- publishing one workspace to multiple repos;
-- richer remote conflict tooling.
-
-None of these should require changing the v1 principles of repo-relative staged records, immutable publication snapshots, and publication-local target/auth/checkpoint state.
+A user can sign in, edit privately, lose the network, keep editing/reopen cached data, reconnect, and sign out without losing local work. Other users' databases remain separate and hidden. Guarantees, limitations, alpha dependency workarounds, and any unverified live path are documented accurately.
