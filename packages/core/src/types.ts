@@ -34,6 +34,7 @@ export type SpacesErrorCode =
 	| 'invalid-record'
 	| 'stale-record'
 	| 'exists'
+	| 'conflict'
 	| 'missing-blob'
 	| 'auth-required'
 	| 'permission-required'

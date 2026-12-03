@@ -17,6 +17,7 @@ import {
 	digestOf,
 	encodedSize,
 	parseSpaceUri,
+	recordCid,
 	spaceUri,
 	type Remote,
 	type RemoteWrite
@@ -71,6 +72,15 @@ const DATASET_ERRORS: ReadonlySet<SpacesErrorCode> = new Set([
 const DAY = 24 * 60 * 60 * 1000;
 /** `setTimeout` misbehaves beyond 2^31 ms, and no retry should wait longer than this anyway. */
 const MAX_DELAY = DAY;
+/** How long a reading of a space's policy is trusted for writes. */
+const POLICY_MAX_AGE = 60 * 60 * 1000;
+/** Milliseconds on a clock that does not move when the device's time is set. */
+const monotonic = () =>
+	typeof performance !== 'undefined' && typeof performance.now === 'function'
+		? performance.now()
+		: Date.now();
+/** How long `eraseSpaces` waits for other tabs to let go of the database. */
+const ERASE_TIMEOUT = 5000;
 type PassKind = 'push' | 'full';
 interface Prepared {
 	/** The record as it is sent: blob references carry the MIME type the server stored. */
@@ -99,7 +109,12 @@ const byKey = (a: { key: string; authority: string }, b: { key: string; authorit
  * were never synced. Nothing on the server is touched. Open instances of the dataset, in
  * this tab and others, are closed (they emit `storage-closed`).
  */
-export async function eraseSpaces(options: { did: Did; spaceType: Nsid }): Promise<void> {
+export async function eraseSpaces(options: {
+	did: Did;
+	spaceType: Nsid;
+	/** How long to wait for other tabs to close the data, in milliseconds. Default 5000. */
+	timeout?: number;
+}): Promise<void> {
 	if (!isDid(options.did) || !isNsid(options.spaceType))
 		throw new TypeError('An account DID and a spaceType NSID are required.');
 	if (typeof indexedDB === 'undefined')
@@ -107,11 +122,30 @@ export async function eraseSpaces(options: { did: Did; spaceType: Nsid }): Promi
 	const name = databaseName({ did: options.did, spaceType: options.spaceType });
 	await new Promise<void>((resolve, reject) => {
 		const request = indexedDB.deleteDatabase(name);
-		request.onsuccess = () => resolve();
-		request.onerror = () =>
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		request.onsuccess = () => {
+			clearTimeout(timer);
+			resolve();
+		};
+		request.onerror = () => {
+			clearTimeout(timer);
 			reject(new SpacesError('storage-error', 'The local data could not be deleted.'));
-		// Fires while another connection is still closing; success follows once it has.
-		request.onblocked = () => {};
+		};
+		// Fires while another connection is still open. Instances of this library close at once
+		// and success follows; a tab that never lets go (an old build) must not hang the caller.
+		// The deletion stays queued and completes when that tab closes.
+		request.onblocked = () => {
+			timer ??= setTimeout(
+				() =>
+					reject(
+						new SpacesError(
+							'busy',
+							'Another tab still has this data open. It is removed once the app’s other tabs are closed.'
+						)
+					),
+				options.timeout ?? ERASE_TIMEOUT
+			);
+		};
 	});
 }
 
@@ -154,6 +188,8 @@ export class Spaces {
 	#retryAt = 0;
 	/** Until then, records that need a new blob upload wait. */
 	#blobRetryAt = 0;
+	/** Space URI → `monotonic()` time its policy was last read (or it was created) in this connection. */
+	#policyReads = new Map<string, number>();
 	#channel: BroadcastChannel | undefined;
 	#listeners = new Set<SpacesListener>();
 	#noted = { spaces: new Set<string>(), conflicts: [] as ConflictCopy[] };
@@ -446,7 +482,9 @@ export class Spaces {
 				author: this.did,
 				collection: op.collection,
 				rkey: op.rkey,
-				value: op.type === 'put' ? checkSize(uri, this.did, op, op.value) : null,
+				// The operation is frozen: this is the value that was validated. A copy, so that
+				// what callers get back can be changed without touching the operation.
+				value: op.type === 'put' ? checkSize(uri, this.did, op, structuredClone(op.value)) : null,
 				options: op.options ?? {},
 				...(guards.has(op) ? { guard: guards.get(op)! } : {})
 			};
@@ -666,6 +704,8 @@ export class Spaces {
 		this.#connection = { remote, controller: new AbortController() };
 		this.#failures = 0;
 		this.#retryAt = 0;
+		// A new session reads every policy again before it writes.
+		this.#policyReads.clear();
 		// A session is not proof of a successful synchronization.
 		this.#setStatus('idle');
 		this.#timer('full', 25);
@@ -976,6 +1016,17 @@ export class Spaces {
 		const { uri } = row;
 		const listedDigest = listed?.get(uri)?.digest;
 		const empty = (): RepoSnapshot => ({ digest: EMPTY_DIGEST, records: [] });
+		/** Read the policy. A refusal is stored, so that no tab writes to the space after it. */
+		const readPolicy = async () => {
+			this.#policyReads.delete(uri);
+			try {
+				await remote.checkPolicy(uri, signal);
+			} catch (error) {
+				if (error instanceof SpacesError && error.code === 'unsafe-space')
+					await this.#storage.policyRefused(owner, uri);
+				throw error;
+			}
+		};
 
 		if (row.remove) {
 			if (listed && !listed.has(uri)) {
@@ -990,9 +1041,25 @@ export class Spaces {
 			if (now !== seen) {
 				// It changed on the server after this browser last saw it: do not delete unseen
 				// work. Fetch first, so a failure leaves the delete pending and not an empty space.
-				const snapshot = now === EMPTY_DIGEST ? empty() : await remote.getRepo(uri, signal);
-				const result = await this.#storage.cancelRemove(owner, uri, this.did, snapshot);
+				// It may have been deleted and made again by other software: read the policy too.
+				let refused: SpacesError | undefined;
+				const [snapshot] = await Promise.all([
+					now === EMPTY_DIGEST ? empty() : remote.getRepo(uri, signal),
+					readPolicy().catch((error: unknown) => {
+						if (!(error instanceof SpacesError) || error.code !== 'unsafe-space') throw error;
+						refused = error;
+					})
+				]);
+				const result = await this.#storage.cancelRemove(
+					owner,
+					uri,
+					this.did,
+					refused ? undefined : snapshot
+				);
 				if (result.changed) this.#note(uri, result.conflicts);
+				// Refused: it comes back like a space of another kind, shown with the reason.
+				if (refused) throw refused;
+				this.#policyReads.set(uri, monotonic());
 				return;
 			}
 			await remote.deleteSpace(uri, signal);
@@ -1010,15 +1077,20 @@ export class Spaces {
 			await this.#storage.spaceCreated(owner, uri, fresh, EMPTY_DIGEST);
 			known = fresh ? EMPTY_DIGEST : undefined;
 			checked = fresh ? Date.now() : undefined;
+			if (fresh) this.#policyReads.set(uri, monotonic());
 		}
+		// The policy was read after the last sign that the space changed on the server.
+		let verified = fresh;
+		const verify = async () => {
+			await readPolicy();
+			await this.#storage.policyChecked(owner, uri);
+			this.#policyReads.set(uri, monotonic());
+			verified = true;
+		};
 		const own = async () => (await this.#storage.pending(uri)).filter((r) => r.author === this.did);
 		let pending = await own();
-		// Nothing is read from or written to a space that is not known to be private. Checked
-		// when first seen, and again before a write when that was more than a day ago.
-		if (checked === undefined || (pending.length > 0 && Date.now() - checked > DAY)) {
-			await remote.checkPolicy(uri, signal);
-			await this.#storage.policyChecked(owner, uri);
-		}
+		// Nothing is read from or written to a space that is not known to be private.
+		if (checked === undefined) await verify();
 
 		// Uploads first: they can take long and do not depend on the space's state.
 		const prepared = new Map<number, Prepared>();
@@ -1036,9 +1108,11 @@ export class Spaces {
 		for (let attempt = 0; ; attempt++) {
 			if (signal.aborted) throw new SpacesError('disconnected', 'The connection changed.');
 			if (!(fresh && attempt === 0)) {
-				let digest = listedDigest;
+				let digest = listedDigest,
+					live = false;
 				if (digest === undefined || pending.length > 0 || attempt > 0) {
 					digest = await remote.latestDigest(uri, signal);
+					live = true;
 					if (digest === undefined) {
 						if (known !== undefined && known !== EMPTY_DIGEST)
 							throw new SpacesError('space-missing', 'The space is missing on the server.');
@@ -1046,7 +1120,14 @@ export class Spaces {
 					}
 				}
 				if (digest !== known) {
-					const snapshot = digest === EMPTY_DIGEST ? empty() : await remote.getRepo(uri, signal);
+					// It changed on the server. It may even have been deleted and made again by
+					// other software, with another policy: read the policy along with the content,
+					// unless that was done after the listing that showed the change.
+					if (live && known !== undefined) verified = false;
+					const [snapshot] = await Promise.all([
+						digest === EMPTY_DIGEST ? empty() : remote.getRepo(uri, signal),
+						verified ? undefined : verify()
+					]);
 					const result = await this.#storage.applySnapshot(owner, uri, this.did, snapshot);
 					if (result.changed || result.conflicts.length) this.#note(uri, result.conflicts);
 					known = snapshot.digest;
@@ -1056,6 +1137,12 @@ export class Spaces {
 			// the uploads has another revision and goes out with the next pass.
 			pending = (await own()).filter((r) => r.deleted || prepared.has(r.revision));
 			if (!pending.length) break;
+			// Before a write the reading must be recent: from this connection, at most an hour
+			// old on a clock that cannot run backwards (and on the wall clock). An empty space
+			// shows no sign of having been deleted and made again, so writing into one needs a
+			// fresh reading too, unless this pass just created it.
+			if (!verified && (known === EMPTY_DIGEST || !this.#policyRecent(uri, checked)))
+				await verify();
 			try {
 				await this.#push(uri, pending, prepared, owner, remote, signal);
 				break;
@@ -1066,6 +1153,15 @@ export class Spaces {
 			}
 		}
 		if (limited) throw limited;
+	}
+	/** The space's policy was read in this connection, recently by both clocks. */
+	#policyRecent(uri: string, checkedAt: number | undefined): boolean {
+		const read = this.#policyReads.get(uri);
+		if (read === undefined || checkedAt === undefined) return false;
+		const elapsed = monotonic() - read,
+			// Negative: the clock was set back since. That is not a reason to trust it longer.
+			age = Date.now() - checkedAt;
+		return elapsed >= 0 && elapsed <= POLICY_MAX_AGE && age >= 0 && age <= POLICY_MAX_AGE;
 	}
 	/** Upload the blobs a record refers to that the server does not have yet. */
 	async #prepare(
@@ -1165,7 +1261,7 @@ export class Spaces {
 		while (queue.length) {
 			if (signal.aborted) throw new SpacesError('disconnected', 'The connection changed.');
 			// As many as one request may carry: 200 writes, 1,000,000 bytes of JSON.
-			const chunk: RecordRow[] = [];
+			let chunk: RecordRow[] = [];
 			let bytes = 0;
 			while (queue.length && chunk.length < MAX_BATCH_WRITES) {
 				const size = JSON.stringify(write(queue[0]!)).length * 3 + 200;
@@ -1173,6 +1269,20 @@ export class Spaces {
 				bytes += size;
 				chunk.push(queue.shift()!);
 			}
+			// Each record notes what goes out for it before the request does. If the answer is
+			// lost, the next pull tells this browser's own write from another device's.
+			const announce = async () => {
+				const sends = await Promise.all(
+					chunk.map(async (record) => ({
+						record,
+						sent: record.deleted ? null : await recordCid(prepared.get(record.revision)!.value)
+					}))
+				);
+				chunk = await this.#storage.sending(owner, sends);
+			};
+			await announce();
+			// Deleted here meanwhile, never having reached the server: nothing to send.
+			if (!chunk.length) continue;
 			const send = async (): Promise<Array<string | undefined>> => {
 				if (chunk.length > 1) return remote.applyWrites(uri, chunk.map(write), signal);
 				const record = chunk[0]!;
@@ -1200,6 +1310,9 @@ export class Spaces {
 				for (const record of chunk)
 					if (!record.deleted)
 						prepared.set(record.revision, await this.#prepare(record, remote, signal, true));
+				// A MIME type the server detected changes the record, and so its CID.
+				await announce();
+				if (!chunk.length) continue;
 				cids = await send();
 			}
 			await settle(
@@ -1291,16 +1404,22 @@ export class SpaceCollection<S extends RecordSchema> {
 			throw new SpacesError('invalid-record', 'Record key does not match the lexicon.');
 	}
 	#guarded(operation: BatchOperation & { options?: WriteOptions }): BatchOperation {
-		built.add(operation);
-		if (!operation.options?.replaceInvalid)
-			guards.set(operation, (previous) => {
+		// What was validated is what is written: the operation and its value cannot be changed
+		// between here and `batch()`.
+		const frozen = deepFreeze({
+			...operation,
+			...(operation.options ? { options: { ...operation.options } } : {})
+		});
+		built.add(frozen);
+		if (!frozen.options?.replaceInvalid)
+			guards.set(frozen, (previous) => {
 				if (!isValid(this.schema, previous.value))
 					throw new SpacesError(
 						'invalid-record',
 						'Content this app does not understand is protected. Pass replaceInvalid to overwrite it.'
 					);
 			});
-		return operation;
+		return frozen;
 	}
 	#entry(row: RecordRow): Entry<CollectionValue<S>> {
 		const parsed = parseSpaceUri(row.space)!;
@@ -1327,9 +1446,23 @@ export class SpaceCollection<S extends RecordSchema> {
 
 /** Record operations a collection built, and so validated. `batch()` takes no others. */
 const built = new WeakSet<BatchOperation>();
-/** Known to the server, but not safe to show as complete: not downloaded or not checked yet. */
+/**
+ * Known to the server, but not safe to show as complete: not downloaded or not checked yet.
+ * A space whose last attempt failed (a refused policy, a bad archive) is an error, not loading.
+ */
 const isLoading = (row: SpaceRow) =>
-	row.remote && !row.create && (row.digest === undefined || row.policyCheckedAt === undefined);
+	row.remote &&
+	!row.create &&
+	!row.error &&
+	(row.digest === undefined || row.policyCheckedAt === undefined);
+/** Freeze a value and everything in it. */
+function deepFreeze<T>(value: T): T {
+	if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+		Object.freeze(value);
+		for (const child of Object.values(value)) deepFreeze(child);
+	}
+	return value;
+}
 /** Schema guards travel with the operation objects a collection builds, not in their JSON. */
 const guards = new WeakMap<BatchOperation, (previous: RecordRow) => void>();
 

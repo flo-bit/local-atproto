@@ -215,7 +215,12 @@ describe('sync', () => {
 		const events: SpacesEvent[] = [];
 		b.subscribe((event) => events.push(event));
 		await b.sync();
-		expect(pds.log).toEqual(['com.atproto.space.listSpaces', 'com.atproto.space.getRepo']);
+		// The changed space is fetched, with its policy read alongside.
+		expect(pds.log[0]).toBe('com.atproto.space.listSpaces');
+		expect(pds.log.slice(1).sort()).toEqual([
+			'com.atproto.space.getRepo',
+			'com.atproto.space.getSpace'
+		]);
 		expect(events.filter((e) => e.type === 'changed')).toEqual([
 			{ type: 'changed', spaces: [ref('p3')], origin: 'remote' }
 		]);
@@ -243,10 +248,19 @@ describe('sync', () => {
 		await until(() => a.getSyncState().pendingCount === 0 && a.getSyncState().status === 'idle');
 		pds.reset();
 		await notes.put('p2', 'self', note('typed'));
+		await until(() => a.getSyncState().pendingCount === 0 && a.getSyncState().status === 'idle');
+		// The first record in a space that is empty on the server: its policy is read first.
+		expect(pds.log).toEqual([
+			'com.atproto.space.getLatestCommit',
+			'com.atproto.space.getSpace',
+			'com.atproto.space.putRecord'
+		]);
+		pds.reset();
 		await notes.put('p2', 'self', note('typed more'));
+		await notes.put('p2', 'self', note('typed even more'));
 		await until(() => a.getSyncState().pendingCount === 0 && a.getSyncState().status === 'idle');
 		expect(pds.log).toEqual(['com.atproto.space.getLatestCommit', 'com.atproto.space.putRecord']);
-		expect(pds.get(uri('p2'), ALICE, NOTE, 'self')).toMatchObject({ text: 'typed more' });
+		expect(pds.get(uri('p2'), ALICE, NOTE, 'self')).toMatchObject({ text: 'typed even more' });
 	});
 	it('edits made during a pass stay pending and go out next', async () => {
 		const pds = new MockPds();
@@ -492,32 +506,149 @@ describe('failures', () => {
 		// Checked once per browser, not on every pass.
 		expect(pds.log).toEqual(['com.atproto.space.listSpaces']);
 	});
-	it('checks the policy again before a write when the last check is a day old', async () => {
+	describe('a policy changed on the server after it was read', () => {
+		const PUBLIC = { $type: 'com.atproto.memberspace.policy', publicRead: true };
+		/** A synced space `p` whose policy other software then makes public, with no record written. */
+		async function madePublic(options: { aheadBy?: number } = {}) {
+			const pds = new MockPds();
+			const start = Date.now();
+			if (options.aheadBy) vi.useFakeTimers({ toFake: ['Date'], now: start + options.aheadBy });
+			try {
+				const a = await connected('a', pds);
+				const notes = a.collection(schema);
+				await a.batch([{ type: 'create-space', key: 'p' }, notes.putOp('p', 'self', note('v1'))]);
+				await a.sync();
+				pds.spaces.get(uri('p'))!.policy = PUBLIC;
+				return { pds, a, notes };
+			} finally {
+				vi.useRealTimers();
+			}
+		}
+		const refused = async (pds: MockPds, a: Awaited<ReturnType<typeof madePublic>>['a']) => {
+			expect(await a.getSpace('p')).toMatchObject({
+				state: 'error',
+				error: { code: 'unsafe-space' }
+			});
+			expect(pds.requests['com.atproto.space.putRecord']).toBeUndefined();
+			expect(await a.collection(schema).get('p', 'self')).toMatchObject({ pending: true });
+		};
+		it('is read again before a write once the reading is an hour old, on a clock that cannot run back', async () => {
+			const { pds, a, notes } = await madePublic();
+			// Within the hour and the session a write does not read it again: the documented window.
+			await notes.put('p', 'self', note('v2'));
+			pds.reset();
+			await a.sync();
+			expect(pds.requests['com.atproto.space.getSpace']).toBeUndefined();
+			expect(pds.get(uri('p'), ALICE, NOTE, 'self')).toMatchObject({ text: 'v2' });
+			// An hour later on the monotonic clock; the wall clock did not move.
+			const now = performance.now();
+			vi.spyOn(performance, 'now').mockImplementation(() => now + 61 * 60 * 1000);
+			try {
+				await notes.put('p', 'self', note('v3'));
+				pds.reset();
+				await a.sync();
+			} finally {
+				vi.restoreAllMocks();
+			}
+			expect(pds.requests['com.atproto.space.getSpace']).toBe(1);
+			await refused(pds, a);
+			expect(pds.get(uri('p'), ALICE, NOTE, 'self')).toMatchObject({ text: 'v2' });
+		});
+		it('is read again when the reading was made on a clock that was ahead and is now set back', async () => {
+			// The reading is stamped three days in the future; the device's clock is then corrected.
+			const { pds, a, notes } = await madePublic({ aheadBy: 3 * 24 * 60 * 60 * 1000 });
+			await notes.put('p', 'self', note('v2'));
+			pds.reset();
+			await a.sync();
+			expect(pds.requests['com.atproto.space.getSpace']).toBe(1);
+			await refused(pds, a);
+			expect(pds.get(uri('p'), ALICE, NOTE, 'self')).toMatchObject({ text: 'v1' });
+		});
+		it('is read again by every new connection before its first write', async () => {
+			const { pds, a, notes } = await madePublic();
+			await a.connect({ did: ALICE, client: pds.client(ALICE) });
+			await notes.put('p', 'self', note('v2'));
+			pds.reset();
+			await a.sync();
+			expect(pds.requests['com.atproto.space.getSpace']).toBe(1);
+			await refused(pds, a);
+		});
+		it('once refused, no tab writes to it until a reading accepts it again', async () => {
+			const { pds, a, notes } = await madePublic();
+			await a.connect({ did: ALICE, client: pds.client(ALICE) });
+			await notes.put('p', 'self', note('v2'));
+			await a.sync();
+			// Another tab of the same browser, whose own reading would still be recent.
+			const other = await connected('a', pds);
+			pds.reset();
+			await other.sync();
+			expect(pds.requests['com.atproto.space.putRecord']).toBeUndefined();
+			expect(pds.requests['com.atproto.space.getSpace']).toBe(1);
+			pds.spaces.get(uri('p'))!.policy = { $type: 'com.atproto.memberspace.policy' };
+			await other.sync();
+			expect(await other.getSpace('p')).toMatchObject({ state: 'synced' });
+			expect(pds.get(uri('p'), ALICE, NOTE, 'self')).toMatchObject({ text: 'v2' });
+		});
+	});
+	it('a space deleted and made again in public under the same key gets no private writes', async () => {
 		const pds = new MockPds();
 		const a = await connected('a', pds);
 		const notes = a.collection(schema);
-		await a.batch([{ type: 'create-space', key: 'p' }, notes.putOp('p', 'self', note('v1'))]);
+		await a.batch([{ type: 'create-space', key: 'p' }, notes.putOp('p', 'self', note('private'))]);
 		await a.sync();
-		pds.spaces.get(uri('p'))!.policy = {
+		// Other software deletes it and creates it again, public, with a record of its own.
+		pds.deleteSpace(uri('p'));
+		pds.createSpace(ALICE, SPACE_TYPE, 'p', {
 			$type: 'com.atproto.memberspace.policy',
 			publicRead: true
-		};
-		await notes.put('p', 'self', note('v2'));
+		});
+		await pds.put(uri('p'), ALICE, NOTE, 'other', { $type: NOTE, title: 'x', text: 'public' });
+		await notes.put('p', 'new', note('SECRET-NEW'));
 		pds.reset();
 		await a.sync();
-		expect(pds.requests['com.atproto.space.getSpace']).toBeUndefined();
-		vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 25 * 60 * 60 * 1000 });
-		try {
-			await notes.put('p', 'self', note('v3'));
-			await a.sync();
-		} finally {
-			vi.useRealTimers();
-		}
+		expect(pds.requests['com.atproto.space.getSpace']).toBe(1);
+		const written = () =>
+			(pds.requests['com.atproto.space.putRecord'] ?? 0) +
+			(pds.requests['com.atproto.space.applyWrites'] ?? 0);
+		expect(written()).toBe(0);
+		expect(pds.records(uri('p'), ALICE).map((r) => r.path)).toEqual([`${NOTE}/other`]);
 		expect(await a.getSpace('p')).toMatchObject({
 			state: 'error',
 			error: { code: 'unsafe-space' }
 		});
-		expect(pds.get(uri('p'), ALICE, NOTE, 'self')).toMatchObject({ text: 'v2' });
+		expect(await notes.get('p', 'new')).toMatchObject({
+			pending: true,
+			value: { text: 'SECRET-NEW' }
+		});
+		// Each later attempt reads the policy before anything else, and stops there.
+		await notes.put('p', 'new', note('SECRET-NEWER'));
+		pds.reset();
+		await a.sync();
+		expect(pds.log).toEqual(['com.atproto.space.listSpaces', 'com.atproto.space.getSpace']);
+		// Made private again, it syncs, with the server's content.
+		pds.spaces.get(uri('p'))!.policy = { $type: 'com.atproto.memberspace.policy' };
+		await a.sync();
+		expect(await a.getSpace('p')).toMatchObject({ state: 'synced' });
+		expect(pds.get(uri('p'), ALICE, NOTE, 'new')).toMatchObject({ text: 'SECRET-NEWER' });
+		expect((await notes.list()).map((e) => e.rkey)).toEqual(['new', 'other']);
+	});
+	it('the same holds for an empty space, which shows no sign of having been made again', async () => {
+		const pds = new MockPds();
+		const a = await connected('a', pds);
+		await a.createSpace({ key: 'p' });
+		await a.sync();
+		pds.deleteSpace(uri('p'));
+		pds.createSpace(ALICE, SPACE_TYPE, 'p', {
+			$type: 'com.atproto.memberspace.policy',
+			publicRead: true
+		});
+		await a.collection(schema).put('p', 'self', note('SECRET'));
+		pds.reset();
+		await a.sync();
+		expect(pds.requests['com.atproto.space.getSpace']).toBe(1);
+		expect(pds.requests['com.atproto.space.putRecord']).toBeUndefined();
+		expect(pds.records(uri('p'), ALICE)).toEqual([]);
+		expect(await a.getSpace('p')).toMatchObject({ error: { code: 'unsafe-space' } });
 	});
 	it('only one instance syncs at a time', async () => {
 		const pds = new MockPds();
@@ -965,6 +1096,105 @@ describe('races between local changes and a running pass', () => {
 		await a.sync();
 		expect(pds.log).toEqual(['com.atproto.space.listSpaces']); // the computed digest was right
 	});
+	it('a batch that meets changes twice reports a conflict on the space and converges on the next pass', async () => {
+		const { pds, b, bn } = await twoDevices();
+		await b.batch(['new', 'other', 'third'].map((rkey) => bn.putOp('p', rkey, note(`B ${rkey}`))));
+		// A creates a record B is about to create, before each of B's two batches.
+		let n = 0;
+		pds.intercept = async (method) => {
+			if (method !== 'com.atproto.space.applyWrites' || n >= 2) return undefined;
+			await elsewhere(pds, 'p', ++n === 1 ? 'new' : 'other', `A ${n}`);
+			return undefined;
+		};
+		await b.sync();
+		// Not "invalid record": nothing is wrong with the record.
+		expect(await b.getSpace('p')).toMatchObject({
+			state: 'error',
+			error: { code: 'conflict' }
+		});
+		await b.sync();
+		expect(b.getSyncState()).toMatchObject({ pendingCount: 0, errorSpaces: 0 });
+		expect(pds.get(uri('p'), ALICE, NOTE, 'third')).toMatchObject({ text: 'B third' });
+		expect((await b.conflicts.list()).map((c) => [c.rkey, c.local?.text]).sort()).toEqual([
+			['new', 'B new'],
+			['other', 'B other']
+		]);
+	});
+	/** The server applies the request, and the answer never arrives (a proxy's 502, a dropped connection). */
+	const lose = (pds: MockPds, method: string, meanwhile: () => Promise<unknown>) => {
+		pds.intercept = async (called, input) => {
+			if (called !== method) return undefined;
+			pds.intercept = undefined;
+			const applied = await pds.fetch(ALICE, {
+				url: `/xrpc/${method}`,
+				body: JSON.stringify(input)
+			});
+			expect(applied.status).toBe(200);
+			await meanwhile();
+			return new Response(JSON.stringify({ error: 'BadGateway' }), { status: 502 });
+		};
+	};
+	it('a write whose answer was lost, edited again meanwhile, is not a conflict', async () => {
+		const pds = new MockPds();
+		const a = await connected('a', pds);
+		const notes = a.collection(schema);
+		const text = async (key: string) =>
+			(pds.get(uri(key), ALICE, NOTE, 'self') as { text: string } | undefined)?.text;
+		// 1. An edit of a synced record.
+		await a.batch([{ type: 'create-space', key: 'p' }, notes.putOp('p', 'self', note('v0'))]);
+		await a.sync();
+		await notes.put('p', 'self', note('v1'));
+		let typed = 0;
+		lose(pds, 'com.atproto.space.putRecord', async () => {
+			typed = (await notes.put('p', 'self', note('v2'))).revision;
+		});
+		await rejects(a.sync(), 'network');
+		expect(await text('p')).toBe('v1');
+		await a.sync();
+		expect(await text('p')).toBe('v2');
+		expect(await notes.get('p', 'self')).toMatchObject({
+			pending: false,
+			revision: typed,
+			value: { text: 'v2' }
+		});
+		// 2. The first version of a record, sent with its space.
+		await a.batch([{ type: 'create-space', key: 'q' }, notes.putOp('q', 'self', note('first'))]);
+		lose(pds, 'com.atproto.space.putRecord', () => notes.put('q', 'self', note('second')));
+		await rejects(a.sync(), 'network');
+		await a.sync();
+		expect(await text('q')).toBe('second');
+		// 3. A delete, and the record written again meanwhile.
+		await notes.delete('p', 'self');
+		lose(pds, 'com.atproto.space.deleteRecord', () => notes.put('p', 'self', note('again')));
+		await rejects(a.sync(), 'network');
+		expect(await text('p')).toBeUndefined();
+		await a.sync();
+		expect(await text('p')).toBe('again');
+
+		expect(await a.conflicts.list()).toEqual([]);
+		expect(a.getSyncState()).toMatchObject({ pendingCount: 0, errorSpaces: 0 });
+		pds.reset();
+		await a.sync();
+		expect(pds.log).toEqual(['com.atproto.space.listSpaces']);
+	});
+	it('a record deleted after its first upload lost its answer does not come back', async () => {
+		const pds = new MockPds();
+		const a = await connected('a', pds);
+		const notes = a.collection(schema);
+		await a.batch([{ type: 'create-space', key: 'p' }, notes.putOp('p', 'gone', note('brief'))]);
+		lose(pds, 'com.atproto.space.putRecord', () => notes.delete('p', 'gone'));
+		await rejects(a.sync(), 'network');
+		expect(await notes.get('p', 'gone')).toBeUndefined();
+		await a.sync();
+		expect(pds.records(uri('p'), ALICE)).toEqual([]);
+		expect(await notes.list()).toEqual([]);
+		expect(await a.conflicts.list()).toEqual([]);
+		expect(a.getSyncState().pendingCount).toBe(0);
+		// Deleted before anything was sent: nothing is sent, and nothing is left behind.
+		await notes.put('p', 'brief', note('never sent'));
+		await notes.delete('p', 'brief');
+		expect(a.getSyncState().pendingCount).toBe(0);
+	});
 	it('a batch that meets a change made in the last moment is redone against the new state', async () => {
 		const { pds, a, b, an, bn } = await twoDevices();
 		await b.batch([bn.putOp('p', 'new', note('B new')), bn.putOp('p', 'other', note('B other'))]);
@@ -1046,6 +1276,54 @@ describe('state, events and housekeeping', () => {
 		await a.sync();
 		expect(pds.requests['com.atproto.repo.uploadBlob']).toBe(uploads);
 		expect(pds.get(uri('b-text'), ALICE, NOTE, 'self')).toMatchObject({ text: 'still syncing' });
+	});
+	it('a refused space counts as an error, not as loading', async () => {
+		const pds = new MockPds();
+		for (const [key, policy] of [
+			['private', { $type: 'com.atproto.memberspace.policy' }],
+			['public', { $type: 'com.atproto.memberspace.policy', publicRead: true }]
+		] as const) {
+			const u = pds.createSpace(ALICE, SPACE_TYPE, key, policy);
+			await pds.put(u, ALICE, NOTE, 'self', { $type: NOTE, title: key, text: key });
+		}
+		const a = await connected('a', pds);
+		expect(a.getSyncState()).toMatchObject({ spaceCount: 2, loadingSpaces: 0, errorSpaces: 1 });
+		expect((await a.spaces()).map((s) => [s.key, s.state])).toEqual([
+			['private', 'synced'],
+			['public', 'error']
+		]);
+	});
+	it('an operation cannot be changed between putOp and batch', async () => {
+		const a = await open('a');
+		const notes = a.collection(schema);
+		await a.createSpace({ key: 'p' });
+		const op = notes.putOp('p', 'self', note('checked'));
+		const loose = op as unknown as { value: { text: unknown }; rkey: string };
+		expect(() => (loose.value.text = 12345)).toThrow(TypeError);
+		expect(() => (loose.rkey = 'not/a/key')).toThrow(TypeError);
+		await a.batch([op]);
+		expect(await notes.get('p', 'self')).toMatchObject({ valid: true, value: { text: 'checked' } });
+		// What a write returns is the caller's to change; storage is not affected.
+		const saved = await notes.put('p', 'self', note('two'));
+		(saved.value as { text: string }).text = 'changed afterwards';
+		expect(await notes.get('p', 'self')).toMatchObject({ value: { text: 'two' } });
+	});
+	it('eraseSpaces gives up waiting for a tab that never lets go, and the deletion still happens', async () => {
+		const a = await open('a');
+		await a.createSpace({ key: 'p' });
+		await a.close();
+		// An old build's tab: holds the database and ignores requests to close it.
+		const held = await new Promise<IDBDatabase>((resolve, reject) => {
+			const request = indexedDB.open(
+				`local-atproto:spaces:v1:${JSON.stringify([SPACE_TYPE, ALICE])}`
+			);
+			request.onsuccess = () => resolve(request.result);
+			request.onerror = () => reject(request.error);
+		});
+		await rejects(eraseSpaces({ did: ALICE, spaceType: SPACE_TYPE, timeout: 50 }), 'busy');
+		held.close();
+		const again = await open('a');
+		expect(await again.spaces()).toEqual([]);
 	});
 	it('subscribers hear that storage was closed under them', async () => {
 		const a = await open('a');

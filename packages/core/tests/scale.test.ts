@@ -47,7 +47,12 @@ describe.each([1, 50, 500])('%i spaces', (n) => {
 		await pds.put(uri(keys[0]!), ALICE, NOTE, 'self', { $type: NOTE, title: 'x', text: 'changed' });
 		pds.reset();
 		await b.sync();
-		expect(pds.requests).toEqual({ [LIST]: pages, 'com.atproto.space.getRepo': 1 });
+		// A changed space has its policy read along with its content.
+		expect(pds.requests).toEqual({
+			[LIST]: pages,
+			'com.atproto.space.getSpace': 1,
+			'com.atproto.space.getRepo': 1
+		});
 
 		await b.collection(schema).put(keys.at(-1)!, 'self', note('edited'));
 		pds.reset();

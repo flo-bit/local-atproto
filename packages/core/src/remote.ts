@@ -79,6 +79,10 @@ function commitDigest(value: unknown): string {
 export function encodedSize(record: Record<string, unknown>): number {
 	return encode(jsonToLex(record as never) as LexValue).length;
 }
+/** The CID the server computes for a record it is sent: the same codec, the same bytes. */
+export async function recordCid(record: Record<string, unknown>): Promise<string> {
+	return (await cidForCbor(encode(jsonToLex(record as never) as LexValue))).toString();
+}
 
 export async function readBoundedStream(
 	stream: ReadableStream<Uint8Array>,
@@ -488,7 +492,10 @@ export class BlobRateLimited extends SpacesError {
 /** A batch assumed a record exists (or does not) and the server disagrees: it changed there. */
 export class WriteConflict extends SpacesError {
 	constructor() {
-		super('invalid-record', 'The space changed on the server while a change was being sent.');
+		super(
+			'conflict',
+			'The space changed on the server while changes were being sent. They are sent again.'
+		);
 	}
 }
 const internal = (code: SpacesError['code'], message: string, retryAt?: number) =>

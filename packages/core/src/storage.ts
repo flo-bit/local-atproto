@@ -49,6 +49,12 @@ export interface RecordRow {
 	value: Record<string, unknown>;
 	/** CID of the server version this row is based on. */
 	cid?: string;
+	/**
+	 * What the last request for this record carried, while its answer has not arrived: the
+	 * CID of the value sent, or `null` for a delete. A pull that finds exactly that on the
+	 * server is this browser's own write, not another device's.
+	 */
+	sent?: string | null;
 }
 export interface BlobRow {
 	cid: string;
@@ -124,6 +130,10 @@ const recordKey = (row: Pick<RecordRow, 'space' | 'author' | 'collection' | 'rke
 	[row.space, row.author, row.collection, row.rkey] as [string, string, string, string];
 /** An index key, not an IDBKeyRange: no dependency on that global. */
 const spaceRange = (uri: string) => uri;
+/** A request for this record went out and its answer has not arrived. */
+const hasSent = (row: RecordRow) => row.sent !== undefined;
+/** The row without the bookkeeping of an answered request. */
+const answered = ({ sent: _sent, ...row }: RecordRow): RecordRow => row;
 
 export class Storage {
 	private constructor(
@@ -331,12 +341,13 @@ export class Storage {
 						rows.push(live);
 						continue;
 					}
-					if (op.value === null && !previous) {
+					if (op.value === null && (!previous || (previous.deleted && previous.dirty))) {
 						rows.push(undefined);
 						continue;
 					}
-					// A record that never reached the server needs no delete there.
-					if (op.value === null && previous && previous.cid === undefined) {
+					// A record that never reached the server needs no delete there. One that was sent
+					// may have arrived with its answer lost: that is found out before the next write.
+					if (op.value === null && previous && previous.cid === undefined && !hasSent(previous)) {
 						await records.delete(key);
 						touched.add(op.space);
 						rows.push(undefined);
@@ -351,7 +362,9 @@ export class Storage {
 						dirty: 1,
 						deleted: op.value === null,
 						value: op.value ?? {},
-						...(previous?.cid !== undefined ? { cid: previous.cid } : {})
+						...(previous?.cid !== undefined ? { cid: previous.cid } : {}),
+						// A newer edit does not change what is on its way.
+						...(previous && hasSent(previous) ? { sent: previous.sent } : {})
 					};
 					await records.put(row);
 					touched.add(op.space);
@@ -561,6 +574,39 @@ export class Storage {
 			if (row) await tx.objectStore('spaces').put({ ...row, policyCheckedAt: Date.now() });
 		});
 	}
+	/**
+	 * The space's policy was read and refused. It counts as never checked again, in every
+	 * tab: nothing is read from or written to it until a later reading accepts it.
+	 */
+	policyRefused(owner: string, uri: string) {
+		return this.#tx(['meta', 'spaces'], async (tx) => {
+			await this.#leased(tx, owner);
+			const row = await tx.objectStore('spaces').get(uri);
+			if (!row) return;
+			const { policyCheckedAt: _checked, ...rest } = row;
+			await tx.objectStore('spaces').put(rest);
+		});
+	}
+	/**
+	 * Note on each record what is about to be sent for it, before the request goes out: if the
+	 * answer is lost, a later pull recognises the write as this browser's own. Returns the
+	 * records still there to be sent (one deleted here meanwhile without ever reaching the
+	 * server is not sent).
+	 */
+	sending(owner: string, sends: ReadonlyArray<{ record: RecordRow; sent: string | null }>) {
+		return this.#tx(['meta', 'records'], async (tx) => {
+			await this.#leased(tx, owner);
+			const records = tx.objectStore('records');
+			const present: RecordRow[] = [];
+			for (const { record, sent } of sends) {
+				const current = await records.get(recordKey(record));
+				if (!current) continue;
+				await records.put({ ...current, sent });
+				present.push(record);
+			}
+			return present;
+		});
+	}
 	spaceRemoved(owner: string, uri: string) {
 		return this.#tx(['meta', 'spaces', 'records'], async (tx) => {
 			await this.#leased(tx, owner);
@@ -574,14 +620,16 @@ export class Storage {
 	/**
 	 * The space changed on the server after the local delete was queued: keep it. The delete
 	 * is dropped, the copy that says so is stored and the server's content is applied in one
-	 * transaction, so a failure cannot leave an empty space behind.
+	 * transaction, so a failure cannot leave an empty space behind. The policy was read with
+	 * the content; `undefined` means it was refused: the space comes back unchecked and empty,
+	 * like any space of another kind, and nothing of it is downloaded.
 	 */
-	cancelRemove(owner: string, uri: string, author: Did, snapshot: RepoSnapshot) {
+	cancelRemove(owner: string, uri: string, author: Did, snapshot: RepoSnapshot | undefined) {
 		return this.#tx(['meta', 'spaces', 'records', 'conflicts'], async (tx) => {
 			const meta = await this.#leased(tx, owner);
 			const row = await tx.objectStore('spaces').get(uri);
 			if (!row?.remove) return { changed: false, conflicts: [] as ConflictCopy[] };
-			const space: SpaceRow = { ...row, remove: false };
+			const { digest: _digest, policyCheckedAt: _checked, ...rest } = row;
 			const copy = this.#copy(
 				row,
 				{ author: row.authority, collection: '' as Nsid, rkey: '' },
@@ -590,6 +638,11 @@ export class Storage {
 				null
 			);
 			await tx.objectStore('conflicts').put(copy);
+			if (!snapshot) {
+				await tx.objectStore('spaces').put({ ...rest, remove: false });
+				return { changed: true, conflicts: [copy] };
+			}
+			const space: SpaceRow = { ...rest, remove: false, policyCheckedAt: Date.now() };
 			const result = await this.#snapshot(tx, meta, space, author, snapshot);
 			return { changed: true, conflicts: [copy, ...result.conflicts] };
 		});
@@ -625,6 +678,16 @@ export class Storage {
 			let same = false;
 			if (row.dirty) {
 				same = row.deleted ? !next : !!next && equalRecords(next.record, row.value);
+				// What the server has is exactly what this browser sent last, and the answer was
+				// lost (a dropped connection, a reload). Not another device: the newer local
+				// version stays pending on top of it, with no conflict copy.
+				const own = hasSent(row) && (row.sent === null ? !next : next?.cid === row.sent);
+				if (!same && own) {
+					const { cid: _cid, ...rest } = answered(row);
+					await records.put(next ? { ...rest, cid: next.cid } : rest);
+					changed = true;
+					continue;
+				}
 				if (!same) {
 					const copy = this.#copy(
 						space,
@@ -705,7 +768,7 @@ export class Storage {
 						// value does (here: when the server stored a blob under another MIME type).
 						const changed = value !== undefined && !equalRecords(value, current.value);
 						await records.put({
-							...current,
+							...answered(current),
 							value: value ?? current.value,
 							cid: cid!,
 							dirty: 0,
@@ -713,10 +776,11 @@ export class Storage {
 						});
 					}
 				} else if (cid === undefined) {
-					const { cid: _cid, ...rest } = current;
+					// A newer local version, now based on the server not having the record.
+					const { cid: _cid, ...rest } = answered(current);
 					if (current.deleted) await records.delete(key);
 					else await records.put(rest);
-				} else await records.put({ ...current, cid });
+				} else await records.put({ ...answered(current), cid });
 			}
 			// Also for a space deleted here meanwhile: its delete is checked against this digest.
 			if (space) await tx.objectStore('spaces').put({ ...space, digest });
