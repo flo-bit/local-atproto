@@ -20,7 +20,7 @@ Not on npm yet. Use the workspace, or packed tarballs (`pnpm pack` in `packages/
 }
 ```
 
-The override is only needed while installing from tarballs: the Svelte package depends on `local-atproto@^0.1.0`, which the registry does not have. No other overrides are needed; the `@atproto/lex-data` override of the alpha is gone.
+The override is only needed while installing from tarballs: the Svelte package depends on `local-atproto@^0.1.0`, which the registry does not have. pnpm 11 and later no longer read `pnpm.overrides` from `package.json`; put it in `pnpm-workspace.yaml` instead (`overrides:` with the same entry). No other overrides are needed; the `@atproto/lex-data` override of the alpha is gone.
 
 Peer requirements of `@svelte-atproto/local`: Svelte 5 and `@svelte-atproto/oauth` 0.6.
 
