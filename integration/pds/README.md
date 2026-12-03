@@ -19,7 +19,7 @@ This folder is deliberately not part of the workspace, so the library does not c
 - Conflict copies, deletes, re-creating a deleted key, and that nothing is readable through public endpoints or by another account: each refusal by status code and error name, next to the same request answered for the owner and a public record and blob the public endpoints do serve.
 - Several writes to one space as one `applyWrites` commit, with a correct locally computed digest.
 - Spaces of the type that are public or have another kind of policy are refused and nothing is written to them; a private one with published copies is accepted.
-- A space deleted and made again in public under the same key, and a policy made public with `updateSpace`, get no further writes.
+- A space deleted and made again in public under the same key (also while an image uploads), and a policy made public with `updateSpace`, get no further writes: the next write reads the policy first. A space deleted and made again empty with an edit waiting is synced or refused, not stuck.
 - Answers to `putRecord` and `deleteRecord` lost on the way back, with edits made meanwhile, end without conflict copies: the CIDs the library computes for what it sends equal the server's.
 - Request counts for 1, 50 and 500 spaces.
 - **Grants:** with the server's token verification replaced (the way the PDS's own tests do it), requests carry exactly the scopes `spaceScopes()` returns, and the server's permission checks accept everything sync does, refuse member changes without `manage=update`, refuse an ungranted blob type, and refuse writes with a read-only grant.

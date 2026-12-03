@@ -51,11 +51,11 @@ Every space the library creates has the policy `{ $type: 'com.atproto.memberspac
 
 **And read again whenever they may have changed.** Other software with the account's grant for the space type can delete a space and create it again under the same key with another policy, or change a policy in place (which changes no record, so nothing else shows it). So the policy is read again:
 
-- with every download of a space whose content changed on the server (in parallel with the download, so it adds a request but no waiting);
-- before a write, unless it was read in this connection less than an hour ago. The hour is measured on `performance.now()`, which a changed device clock does not move, and the wall-clock age must be between 0 and an hour as well;
-- before the first write into a space that is empty on the server, unless the same pass just created it (an empty space shows no sign of having been made again).
+- right before every write: the space's state (`getLatestCommit`) and its policy (`getSpace`) are asked together, in parallel, after any uploads and directly before the records go out (and again after an image had to be uploaded a second time);
+- with every download of a space whose content changed on the server, in parallel with the download;
+- when the account's repo in a space that had records is missing: the reading tells a space that is gone (`space-missing`) from one deleted and made again empty (synced, or refused if it is public now).
 
-A refusal is stored, so no other tab writes to the space either, and the space stays refused until a later reading accepts it (its retry, an edit in it, or `sync()`). What remains: a policy made public in place is noticed by the next write after the hour, or by the first write of the next connection (a reload, a new sign-in), whichever is first. Until then a write can still go into that space.
+A refusal is stored, also when it comes from another request than the reading, so no other tab writes to the space either; the space stays refused until a later reading accepts it (its retry, an edit in it, or `sync()`). What remains is one round trip: a policy changed between that reading and the write it precedes is not seen. The server has no conditional write that would close it.
 
 ```ts
 const space = await data.createSpace({ key: crypto.randomUUID() }); // key optional: a TID by default
@@ -163,13 +163,13 @@ await data.blobs.prune(); // drop cached bytes nothing refers to, older than a d
 1. `com.atproto.space.listSpaces` filtered to this account and space type, 100 per page. Each entry carries the commit digest of the account's repo in that space.
 2. The digest is compared with the one the dataset holds for the server state it last saw. Equal: no request for that space. Different: the space's repo is fetched (`getRepo`) and verified, and its policy read alongside (`getSpace`). A space seen for the first time has its policy checked first, before anything is fetched.
 3. Spaces created here are created on the server; spaces deleted here are deleted there; spaces the server no longer lists are removed here.
-4. For spaces with pending writes: blobs are uploaded; then the space's current state is asked again (`getLatestCommit`), and pulled if it moved; the policy is read if it is not recent (see [Spaces](#spaces)); then the writes go out, one record as `putRecord` / `deleteRecord`, several as one `com.atproto.space.applyWrites` commit (up to 200 per request). Before each request the CID of what it carries is noted on the record, computed locally with the server's codec; see [Conflicts](#conflicts) for why.
+4. For spaces with pending writes: blobs are uploaded; then the space's current state and its policy are asked again, together (`getLatestCommit` and `getSpace` in parallel), and the space is pulled if it moved; then the writes go out, one record as `putRecord` / `deleteRecord`, several as one `com.atproto.space.applyWrites` commit (up to 200 per request). Before each request the CID of what it carries is noted on the record, computed locally with the server's codec; see [Conflicts](#conflicts) for why.
 
 Spaces are worked on four at a time.
 
 After its own writes the dataset computes the digest the server now has (the commit digest is a hash over the record CIDs, so it can be computed locally) and stores it. Its own writes therefore do not cause a download on the next pass.
 
-**Push pass** (after a local write, debounced by `syncDelay`): only spaces with pending work are touched. Per such space: uploads, one `getLatestCommit` to see whether it changed on the server (a pull first if it did), the policy if it is not recent, then the writes. No listing.
+**Push pass** (after a local write, debounced by `syncDelay`): only spaces with pending work are touched. Per such space: uploads, then `getLatestCommit` and `getSpace` together to see whether it changed on the server and is still private (a pull first if it changed), then the writes. No listing.
 
 The order matters because the server has no compare-and-swap for space records: "did it change?" is asked after the slow part (uploads) and directly before the write or the space deletion, never taken from a listing that may be a minute old. See [Conflicts](#conflicts) for what remains.
 
@@ -179,11 +179,11 @@ Measured against the reference PDS (`integration/pds`) and identical against the
 
 | Spaces | Idle full pass | First upload                | Fresh device, first pass            | One space changed elsewhere   | One edit (push pass) |
 | ------ | -------------- | --------------------------- | ----------------------------------- | ----------------------------- | -------------------- |
-| 1      | 1              | 3 (1 list, 1 create, 1 put) | 3 (1 list, 1 policy check, 1 fetch) | 3 (1 list, 1 policy, 1 fetch) | 2, or 3              |
-| 50     | 1              | 101 (1 + 50 + 50)           | 101 (1 + 50 + 50)                   | 3                             | 2, or 3              |
-| 500    | 6              | 1001 (1 + 500 + 500)        | 1006 (6 + 500 + 500)                | 8 (6 + 1 + 1)                 | 2, or 3              |
+| 1      | 1              | 3 (1 list, 1 create, 1 put) | 3 (1 list, 1 policy check, 1 fetch) | 3 (1 list, 1 policy, 1 fetch) | 3                    |
+| 50     | 1              | 101 (1 + 50 + 50)           | 101 (1 + 50 + 50)                   | 3                             | 3                    |
+| 500    | 6              | 1001 (1 + 500 + 500)        | 1006 (6 + 500 + 500)                | 8 (6 + 1 + 1)                 | 3                    |
 
-An idle pass is `floor(n / 100) + 1` requests: the server returns a cursor with every full page, so an exact multiple of 100 costs one extra, empty page. Nothing is requested per space. An edit costs 2 requests (`getLatestCommit`, write), and 3 (plus `getSpace`) for the first write to a space in a connection, after an hour, or into a space that is empty on the server. A full pass that finds an edit waiting costs one request more than a push pass would (the listing). The policy check doubles a new device's first pass, and 1006 requests are a third of the reference server's limit of 3,000 per five minutes per address. A changed space's policy is read in parallel with its download, so it costs a request but no waiting. Against the in-process PDS on a loaded laptop, the 500-space upload took about 15 s, the fresh download about 4.5 s and the idle pass about 60 ms; these are not network timings.
+An idle pass is `floor(n / 100) + 1` requests: the server returns a cursor with every full page, so an exact multiple of 100 costs one extra, empty page. Nothing is requested per space. An edit costs 3 requests in 2 round trips: `getLatestCommit` and `getSpace` in parallel, then the write. (Debounced: a steady stream of typing is one push every few seconds, not one per keystroke.) The first upload of a new space with no images skips the two reads: the space was created a moment before by the same pass. With images it does not, because uploads take time. A full pass that finds an edit waiting costs one request more than a push pass would (the listing). The policy check doubles a new device's first pass, and 1006 requests are a third of the reference server's limit of 3,000 per five minutes per address. A changed space's policy is read in parallel with its download, so it costs a request but no waiting. Against the in-process PDS on a loaded laptop, the 500-space upload took about 15 s, the fresh download about 4.5 s and the idle pass about 60 ms; these are not network timings.
 
 While a new device loads, `getSyncState()` has `spaceCount` and `loadingSpaces`, and each space is `loading` until its records are there. A space that was refused or failed is counted in `errorSpaces` instead, so a progress line like "Loading 3 of 5" ends.
 
@@ -192,7 +192,7 @@ Server rate limits to keep in mind (reference PDS defaults): space writes share 
 ### Failures and backoff
 
 - **The pass cannot go on** (offline, sign-in expired, a permission is missing, rate limited, server without Spaces): the pass stops, `getSyncState()` carries the error, and automatic retries back off from 5 s, doubling to 10 minutes, or until the time a rate-limit response names (measured against the server's clock when it sends one, and never more than a day). A success or an explicit `sync()` resets it. Writes made meanwhile are saved and wait. A device clock set back does not stall the schedule.
-- **One space fails** (the server refuses a record, a blob is missing, an archive is corrupt, a key is taken by a space with another policy): the error is stored on that space, it backs off on its own (30 s doubling to an hour; an edit in that space or `sync()` retries at once), and the pass continues with the others.
+- **One space fails** (the server refuses a record, a blob is missing, an archive is corrupt, a key is taken by a space with another policy): the error is stored on that space, it backs off on its own (30 s doubling to an hour; an edit in that space or `sync()` retries at once). A space whose problem went away by itself (the server is back where this browser last saw it, the record that waited for an upload was deleted) leaves the error at the next full pass, and the pass continues with the others.
 - Nothing local is discarded because of a failure.
 
 ### Tabs
@@ -429,7 +429,7 @@ It has no OAuth, no scope checks and no lexicons. It is test tooling, not a deve
 
 What the suites cover:
 
-- `packages/core/tests` (Node, fake IndexedDB): local transactions and revisions, batches, account isolation, sync round trips between two devices, request counts for 1, 50 and 500 spaces, every row of the conflict table, failures per dataset and per space, backoff, the safety stop, corrupted archives, blobs, the member pass-through, and the scope strings against `@atproto/oauth-scopes`. Also the policy check against the real listing and when it is read again (a space deleted and made again in public, an empty space, an hour on the monotonic clock, a clock set back, a new connection, another tab), refused spaces not counted as loading, and the races between a local change and a running pass: a space deleted during a download or an upload, a record deleted during its first upload, answers lost on the way back with edits made meanwhile, a change arriving during a blob upload or after the listing, a batch redone twice, the upload limit, clock jumps, and a long pass without its heartbeat.
+- `packages/core/tests` (Node, fake IndexedDB): local transactions and revisions, batches, account isolation, sync round trips between two devices, request counts for 1, 50 and 500 spaces, every row of the conflict table, failures per dataset and per space, backoff, the safety stop, corrupted archives, blobs, the member pass-through, and the scope strings against `@atproto/oauth-scopes`. Also the policy check against the real listing and when it is read again (a space deleted and made again in public, also while its images upload; a policy made public in place, in a full and a push pass; an empty space; a refusal from another request; another tab), a space deleted and made again empty with an edit waiting, refused spaces not counted as loading, errors that resolved themselves, results of a pass that lost its lease, and the races between a local change and a running pass: a space deleted during a download or an upload, a record deleted during its first upload, answers lost on the way back with edits made meanwhile, sends refused or lost before reaching the server, a policy reading that outlasts a failed download, a change arriving during a blob upload or after the listing, a batch redone twice, the upload limit, clock jumps, and a long pass without its heartbeat.
 - `packages/svelte/tests`: the stores and the session lifecycle (first sign-in, offline reopening, expiry, sign-out across tabs, account switches).
 - `examples/private-notes/e2e` (Chromium, Firefox, WebKit): real IndexedDB, BroadcastChannel and Web Locks; the reference archive reader in each engine; the editor creating one member-list space per note; a conflict taken back in the UI; and a round trip of the real browser OAuth SDK against scripted HTTP.
 - `integration/pds`: the same library against the released reference PDS in-process, including the server's permission checks. See its [README](./integration/pds/README.md).
@@ -444,9 +444,11 @@ What the suites cover:
 - nothing readable through public repository endpoints, without credentials, or by a second account, each checked by status code and error name next to the same request answered for the owner (and, for the public endpoints, a public record and blob the test writes);
 - sign-out and sign-in again, a reload;
 - a second browser context as a second device, an edit on both sides with the conflict copy taken back, and a deleted note disappearing on both;
+- a token refresh forced at the authorization server (a refresh-token grant with DPoP), after which the dataset reconnects and an edit reaches the server;
+- `logout({ erase: true })`: the session is revoked and the dataset's IndexedDB database is gone; signing in again downloads the notes into a new one;
 - spaces of the type that are not private: one made public elsewhere, a note's space deleted and made again in public under the same key, and a note's policy made public in place. Edits to those notes are not written, the app says "3 not synced" and not "Loading".
 
-It does not cover: a production PDS and whatever sits in front of it, an authorization server separate from the PDS, token refresh after expiry, sign-in by handle, `logout({ erase: true })` (covered by the unit and Svelte tests only), Firefox or Safari against a real server, or lexicon resolution through real DNS.
+It does not cover: a production PDS and whatever sits in front of it, an authorization server separate from the PDS, a refresh triggered by an access token's actual expiry (the run forces one instead), sign-in by handle, Firefox or Safari against a real server, or lexicon resolution through real DNS.
 
 **B. A production PDS: not run.** It needs a real account and Florian's approval for each step, because steps 2, 3 and 5 publish things others can see.
 
@@ -454,7 +456,7 @@ It does not cover: a production PDS and whatever sits in front of it, an authori
 2. Publish the record lexicon and the space declaration as `com.atproto.lexicon.schema` records in the repository of the DID that is the namespace's authority.
 3. Add the DNS TXT record `_lexicon.<authority domain>` (for the notes app `_lexicon.notes.atmo.works`) with `did=<that DID>`. Without it the consent screen fails with `invalid_scope` before the password page.
 4. An OAuth client the authorization server accepts: the app's `oauth-client-metadata.json` at an HTTPS origin with the `spaceScopes()` scopes, or, if that server allows it, the loopback development client from `127.0.0.1`.
-5. Then the steps of A against it, sign-in done by hand or with the test account's password. The refusal steps write a public space with a record; on a real server that is public data and needs its own approval (or is left out). Also: Firefox and Safari, a token refresh (a session longer than the token's life), the `getRepo` STAR response and CORS through whatever sits in front of the PDS, and the rate-limit headers during a bulk import of a few hundred notes.
+5. Then the steps of A against it, sign-in done by hand or with the test account's password. The refusal steps write a public space with a record; on a real server that is public data and needs its own approval (or is left out). Also: Firefox and Safari, a session longer than an access token's life (a refresh on expiry), the `getRepo` STAR response and CORS through whatever sits in front of the PDS, and the rate-limit headers during a bulk import of a few hundred notes.
 6. Afterwards: delete the test spaces, keep or remove the lexicon records as decided, and record what was run against which server in `../SPACES.md`.
 
 **Publishing the packages**: choose the npm names' owners, add a git remote, run `pnpm changeset version`, and `pnpm -r publish`. The tarball override in [Installation](#installation) then goes away. Not done, and not to be done without approval.

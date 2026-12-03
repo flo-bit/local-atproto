@@ -35,16 +35,18 @@ Needs Docker Desktop and Google Chrome (macOS). Not part of the workspace.
    - the owner gets the repo as a STAR archive and the image byte-identical through `com.atproto.space.*`;
    - without credentials `getRepo` is `401 AuthMissing`; a second account gets `400 RepoNotFound` for the repo and the image, and an empty `listSpaces`;
    - the public endpoints (`com.atproto.repo.listRecords`, `describeRepo`, `com.atproto.sync.getBlob`) serve a public record and blob the test writes for this purpose, and nothing of the notes (`400 BlobNotFound` for the image).
-5. Signs out (notes disappear), signs in again (they are back), reloads.
-6. Opens a second browser context as a second device: all notes and the image arrive.
-7. Edits the same note on both, the second device offline: back online, the server's version is shown, the local one is offered, "Use mine" writes it back, and the first device receives it.
-8. Deletes a note: its space is gone on the server and on the other device.
-9. Plays other software with the account's grant (a password session): creates a public space of the type with a record, deletes a note's space and creates it again in public under the same key, and makes another note's policy public in place with `updateSpace`. After a reload (a new session) the app shows "2 not synced", not "Loading", and does not list the public note; edits to both affected notes stay on the device ("3 not synced", also after "Retry"), and the server still holds only what the other software wrote.
+5. Forces a token refresh at the authorization server (`getPermissions({ refresh: true })` skips the stored token: a refresh-token grant with DPoP), checks that the access token changed, edits a note and finds the edit on the server.
+6. Signs out (notes disappear), signs in again (they are back), reloads.
+7. Opens a second browser context as a second device: all notes and the image arrive.
+8. Edits the same note on both, the second device offline: back online, the server's version is shown, the local one is offered, "Use mine" writes it back, and the first device receives it.
+9. Deletes a note: its space is gone on the server and on the other device.
+10. Signs out with `logout({ erase: true })`: the dataset's IndexedDB database is gone (`indexedDB.databases()`); signing in again downloads the notes into a new one.
+11. Plays other software with the account's grant (a password session): creates a public space of the type with a record, deletes a note's space and creates it again in public under the same key, and makes another note's policy public in place with `updateSpace`. After a reload (a new session) the app shows "2 not synced", not "Loading", and does not list the public note; edits to both affected notes stay on the device ("3 not synced", also after "Retry"), and the server still holds only what the other software wrote.
 
 Screenshots of the consent page and the app are written to `test-results/screenshots` (or `--screenshots`).
 
 ## What it does not show
 
-A production PDS and its edge (rate limits, CORS at a CDN), an authorization server separate from the PDS, token refresh after expiry (the run is shorter than a token's life), handle sign-in (it signs in by DID; the browser's handle lookups go to a public resolver and are refused here), `logout({ erase: true })`, Firefox or Safari against a real PDS, and lexicon resolution through real DNS.
+A production PDS and its edge (rate limits, CORS at a CDN), an authorization server separate from the PDS, a refresh triggered by an access token's actual expiry (the run is shorter than a token's life and forces one instead), handle sign-in (it signs in by DID; the browser's handle lookups go to a public resolver and are refused here), Firefox or Safari against a real PDS, and lexicon resolution through real DNS.
 
-Last run: December 3, 2026, twice, on HTTPS ports 53872 and 59171, about 40 s each once the images were there.
+Last run: December 3, 2026, twice, on HTTPS ports 57931 and 58145, about 40 s each once the images were there.
