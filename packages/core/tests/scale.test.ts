@@ -58,9 +58,11 @@ describe.each([1, 50, 500])('%i spaces', (n) => {
 		pds.reset();
 		await b.sync();
 		// Before a write the space's state is asked again, not taken from the listing.
+		// ... with its policy read alongside.
 		expect(pds.requests).toEqual({
 			[LIST]: pages,
 			'com.atproto.space.getLatestCommit': 1,
+			'com.atproto.space.getSpace': 1,
 			'com.atproto.space.putRecord': 1
 		});
 	}, 60_000);

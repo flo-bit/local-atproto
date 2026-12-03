@@ -674,7 +674,11 @@ export class Storage {
 			const path = `${row.collection}/${row.rkey}`,
 				next = remote.get(path);
 			remote.delete(path);
-			if (row.dirty && next?.cid === row.cid) continue; // the server did not move
+			if (row.dirty && next?.cid === row.cid) {
+				// The server did not move: whatever was sent for this record did not arrive.
+				if (hasSent(row)) await records.put(answered(row));
+				continue;
+			}
 			let same = false;
 			if (row.dirty) {
 				same = row.deleted ? !next : !!next && equalRecords(next.record, row.value);
@@ -802,11 +806,18 @@ export class Storage {
 			}
 		});
 	}
-	spaceResult(uri: string, error: SpacesErrorInfo | undefined, retryAt?: number) {
-		return this.#tx(['spaces'], async (tx) => {
+	/**
+	 * The outcome of one space's attempt. Like every sync write it needs the lease: a pass that
+	 * lost it must not overwrite what the tab that took over found. A refusal (`unsafe-space`),
+	 * from whichever request, makes the space unchecked again, as `policyRefused` does.
+	 */
+	spaceResult(owner: string, uri: string, error: SpacesErrorInfo | undefined, retryAt?: number) {
+		return this.#tx(['meta', 'spaces'], async (tx) => {
+			await this.#leased(tx, owner);
 			const row = await tx.objectStore('spaces').get(uri);
 			if (!row) return;
 			const { error: _error, retryAt: _retryAt, ...rest } = row;
+			if (error?.code === 'unsafe-space') delete rest.policyCheckedAt;
 			await tx
 				.objectStore('spaces')
 				.put(
@@ -814,6 +825,17 @@ export class Storage {
 						? { ...rest, error, attempts: row.attempts + 1, ...(retryAt ? { retryAt } : {}) }
 						: { ...rest, attempts: 0, lastSyncedAt: Date.now() }
 				);
+		});
+	}
+	/** These records' requests were refused or never sent: nothing of them is on its way. */
+	unsent(owner: string, records: readonly RecordRow[]) {
+		return this.#tx(['meta', 'records'], async (tx) => {
+			await this.#leased(tx, owner);
+			const store = tx.objectStore('records');
+			for (const record of records) {
+				const current = await store.get(recordKey(record));
+				if (current && hasSent(current)) await store.put(answered(current));
+			}
 		});
 	}
 }

@@ -72,13 +72,6 @@ const DATASET_ERRORS: ReadonlySet<SpacesErrorCode> = new Set([
 const DAY = 24 * 60 * 60 * 1000;
 /** `setTimeout` misbehaves beyond 2^31 ms, and no retry should wait longer than this anyway. */
 const MAX_DELAY = DAY;
-/** How long a reading of a space's policy is trusted for writes. */
-const POLICY_MAX_AGE = 60 * 60 * 1000;
-/** Milliseconds on a clock that does not move when the device's time is set. */
-const monotonic = () =>
-	typeof performance !== 'undefined' && typeof performance.now === 'function'
-		? performance.now()
-		: Date.now();
 /** How long `eraseSpaces` waits for other tabs to let go of the database. */
 const ERASE_TIMEOUT = 5000;
 type PassKind = 'push' | 'full';
@@ -188,8 +181,6 @@ export class Spaces {
 	#retryAt = 0;
 	/** Until then, records that need a new blob upload wait. */
 	#blobRetryAt = 0;
-	/** Space URI → `monotonic()` time its policy was last read (or it was created) in this connection. */
-	#policyReads = new Map<string, number>();
 	#channel: BroadcastChannel | undefined;
 	#listeners = new Set<SpacesListener>();
 	#noted = { spaces: new Set<string>(), conflicts: [] as ConflictCopy[] };
@@ -704,8 +695,6 @@ export class Spaces {
 		this.#connection = { remote, controller: new AbortController() };
 		this.#failures = 0;
 		this.#retryAt = 0;
-		// A new session reads every policy again before it writes.
-		this.#policyReads.clear();
 		// A session is not proof of a successful synchronization.
 		this.#setStatus('idle');
 		this.#timer('full', 25);
@@ -919,7 +908,11 @@ export class Spaces {
 					counts.has(row.uri) ||
 					(row.remote &&
 						digest !== undefined &&
-						(digest !== row.digest || row.policyCheckedAt === undefined));
+						(digest !== row.digest ||
+							row.policyCheckedAt === undefined ||
+							// What failed may have resolved itself (the server went back, the
+							// record that needed an upload was deleted): a space in sync clears it.
+							!!row.error));
 				// A space that keeps failing waits its turn, unless the user asked.
 				return work && (explicit || !row.retryAt || row.retryAt <= now);
 			});
@@ -933,7 +926,7 @@ export class Spaces {
 						active();
 						await this.#syncSpace(row, listed, owner, remote, signal);
 						active();
-						await this.#storage.spaceResult(row.uri, undefined);
+						await this.#storage.spaceResult(owner, row.uri, undefined);
 					} catch (cause) {
 						const error = toError(cause);
 						// The upload limit concerns only records with new blobs: the pass goes on.
@@ -945,8 +938,11 @@ export class Spaces {
 						// Only a listing tells whether the space is really gone.
 						if (error.code === 'space-missing' && kind === 'push') this.#want = 'full';
 						const delay = Math.min(30_000 * 2 ** row.attempts, 60 * 60 * 1000);
+						// A refusal from any request, not only a policy reading, makes the space
+						// unchecked again (the storage clears `policyCheckedAt` with it).
 						await this.#storage
 							.spaceResult(
+								owner,
 								row.uri,
 								{ code: error.code, message: error.message },
 								uploads ? this.#blobRetryAt : Date.now() + delay
@@ -1018,7 +1014,6 @@ export class Spaces {
 		const empty = (): RepoSnapshot => ({ digest: EMPTY_DIGEST, records: [] });
 		/** Read the policy. A refusal is stored, so that no tab writes to the space after it. */
 		const readPolicy = async () => {
-			this.#policyReads.delete(uri);
 			try {
 				await remote.checkPolicy(uri, signal);
 			} catch (error) {
@@ -1043,13 +1038,13 @@ export class Spaces {
 				// work. Fetch first, so a failure leaves the delete pending and not an empty space.
 				// It may have been deleted and made again by other software: read the policy too.
 				let refused: SpacesError | undefined;
-				const [snapshot] = await Promise.all([
+				const [snapshot] = await together(
 					now === EMPTY_DIGEST ? empty() : remote.getRepo(uri, signal),
 					readPolicy().catch((error: unknown) => {
 						if (!(error instanceof SpacesError) || error.code !== 'unsafe-space') throw error;
 						refused = error;
 					})
-				]);
+				);
 				const result = await this.#storage.cancelRemove(
 					owner,
 					uri,
@@ -1059,7 +1054,6 @@ export class Spaces {
 				if (result.changed) this.#note(uri, result.conflicts);
 				// Refused: it comes back like a space of another kind, shown with the reason.
 				if (refused) throw refused;
-				this.#policyReads.set(uri, monotonic());
 				return;
 			}
 			await remote.deleteSpace(uri, signal);
@@ -1068,29 +1062,27 @@ export class Spaces {
 		}
 
 		let known = row.digest,
-			checked = row.policyCheckedAt,
 			fresh = false;
+		const checked = row.create ? undefined : row.policyCheckedAt;
 		if (row.create) {
 			// `false`: another device created the same key first. Its space is used like any
 			// other space this browser did not create: checked, then its content wins.
 			fresh = await remote.createSpace(row.key, signal);
 			await this.#storage.spaceCreated(owner, uri, fresh, EMPTY_DIGEST);
 			known = fresh ? EMPTY_DIGEST : undefined;
-			checked = fresh ? Date.now() : undefined;
-			if (fresh) this.#policyReads.set(uri, monotonic());
 		}
-		// The policy was read after the last sign that the space changed on the server.
+		// The policy was read after the last look at the space's state.
 		let verified = fresh;
 		const verify = async () => {
 			await readPolicy();
 			await this.#storage.policyChecked(owner, uri);
-			this.#policyReads.set(uri, monotonic());
 			verified = true;
 		};
 		const own = async () => (await this.#storage.pending(uri)).filter((r) => r.author === this.did);
 		let pending = await own();
-		// Nothing is read from or written to a space that is not known to be private.
-		if (checked === undefined) await verify();
+		// Nothing is read from a space that is not known to be private, and nothing is uploaded
+		// for one that was refused.
+		if (!fresh && checked === undefined) await verify();
 
 		// Uploads first: they can take long and do not depend on the space's state.
 		const prepared = new Map<number, Prepared>();
@@ -1104,30 +1096,43 @@ export class Spaces {
 				limited = error;
 			}
 		}
+		// Uploading takes time, in which the space can change on the server.
+		const uploaded = [...prepared.values()].some((p) => p.uploaded.size > 0);
+		/**
+		 * Right before a write: the space's state and its policy, read together. Whatever changed
+		 * (a write elsewhere, the space deleted and made again, its policy made public in place)
+		 * is seen before anything is sent, at the cost of one request and no extra waiting.
+		 */
+		const recheck = async () => {
+			verified = false;
+			const [digest] = await together(remote.latestDigest(uri, signal), verify());
+			return digest;
+		};
 
 		for (let attempt = 0; ; attempt++) {
 			if (signal.aborted) throw new SpacesError('disconnected', 'The connection changed.');
-			if (!(fresh && attempt === 0)) {
-				let digest = listedDigest,
-					live = false;
-				if (digest === undefined || pending.length > 0 || attempt > 0) {
-					digest = await remote.latestDigest(uri, signal);
-					live = true;
+			// A space this pass just created, with nothing uploaded since, is known as it is.
+			if (!(fresh && attempt === 0 && !uploaded)) {
+				const writing = pending.length > 0 || attempt > 0;
+				let digest = listedDigest;
+				if (digest === undefined || writing) {
+					digest = writing ? await recheck() : await remote.latestDigest(uri, signal);
 					if (digest === undefined) {
-						if (known !== undefined && known !== EMPTY_DIGEST)
-							throw new SpacesError('space-missing', 'The space is missing on the server.');
+						// No repo of the account in it. If it had records, the space is gone, or was
+						// deleted and made again empty: the policy reading tells which (a space that is
+						// gone is `space-missing`, a public one is refused).
+						if (known !== undefined && known !== EMPTY_DIGEST && !verified) await verify();
 						digest = EMPTY_DIGEST;
 					}
 				}
 				if (digest !== known) {
 					// It changed on the server. It may even have been deleted and made again by
 					// other software, with another policy: read the policy along with the content,
-					// unless that was done after the listing that showed the change.
-					if (live && known !== undefined) verified = false;
-					const [snapshot] = await Promise.all([
+					// unless that was done together with the look that showed the change.
+					const [snapshot] = await together(
 						digest === EMPTY_DIGEST ? empty() : remote.getRepo(uri, signal),
 						verified ? undefined : verify()
-					]);
+					);
 					const result = await this.#storage.applySnapshot(owner, uri, this.did, snapshot);
 					if (result.changed || result.conflicts.length) this.#note(uri, result.conflicts);
 					known = snapshot.digest;
@@ -1137,14 +1142,11 @@ export class Spaces {
 			// the uploads has another revision and goes out with the next pass.
 			pending = (await own()).filter((r) => r.deleted || prepared.has(r.revision));
 			if (!pending.length) break;
-			// Before a write the reading must be recent: from this connection, at most an hour
-			// old on a clock that cannot run backwards (and on the wall clock). An empty space
-			// shows no sign of having been deleted and made again, so writing into one needs a
-			// fresh reading too, unless this pass just created it.
-			if (!verified && (known === EMPTY_DIGEST || !this.#policyRecent(uri, checked)))
-				await verify();
+			// Nothing is written without a reading of the policy since the last look at the space
+			// (a delete made during a pull is the one way to get here without one).
+			if (!verified) await verify();
 			try {
-				await this.#push(uri, pending, prepared, owner, remote, signal);
+				await this.#push(uri, pending, prepared, owner, remote, signal, recheck);
 				break;
 			} catch (error) {
 				// The server had a record this browser thought was new (or the reverse): it
@@ -1153,15 +1155,6 @@ export class Spaces {
 			}
 		}
 		if (limited) throw limited;
-	}
-	/** The space's policy was read in this connection, recently by both clocks. */
-	#policyRecent(uri: string, checkedAt: number | undefined): boolean {
-		const read = this.#policyReads.get(uri);
-		if (read === undefined || checkedAt === undefined) return false;
-		const elapsed = monotonic() - read,
-			// Negative: the clock was set back since. That is not a reason to trust it longer.
-			age = Date.now() - checkedAt;
-		return elapsed >= 0 && elapsed <= POLICY_MAX_AGE && age >= 0 && age <= POLICY_MAX_AGE;
 	}
 	/** Upload the blobs a record refers to that the server does not have yet. */
 	async #prepare(
@@ -1218,7 +1211,9 @@ export class Spaces {
 		prepared: Map<number, Prepared>,
 		owner: string,
 		remote: Remote,
-		signal: AbortSignal
+		signal: AbortSignal,
+		/** The space's current digest and a fresh reading of its policy (throws if refused). */
+		recheck: () => Promise<string | undefined>
 	) {
 		// What the server holds, as far as this browser knows: the base for the digest the
 		// server will have after these writes (a hash over the record CIDs).
@@ -1302,18 +1297,28 @@ export class Spaces {
 			};
 			let cids: Array<string | undefined>;
 			try {
-				cids = await send();
+				try {
+					cids = await send();
+				} catch (error) {
+					if (!(error instanceof BlobMissing)) throw error;
+					// The server no longer holds a blob it once had (unreferenced blobs expire), or
+					// holds it under another MIME type. Upload what is cached here again, once.
+					for (const record of chunk)
+						if (!record.deleted)
+							prepared.set(record.revision, await this.#prepare(record, remote, signal, true));
+					// A MIME type the server detected changes the record, and so its CID.
+					await announce();
+					if (!chunk.length) continue;
+					// The uploads took time: look at the space and its policy again before sending.
+					if (((await recheck()) ?? EMPTY_DIGEST) !== digestOf(held.values()))
+						throw new WriteConflict();
+					cids = await send();
+				}
 			} catch (error) {
-				if (!(error instanceof BlobMissing)) throw error;
-				// The server no longer holds a blob it once had (unreferenced blobs expire), or
-				// holds it under another MIME type. Upload what is cached here again, once.
-				for (const record of chunk)
-					if (!record.deleted)
-						prepared.set(record.revision, await this.#prepare(record, remote, signal, true));
-				// A MIME type the server detected changes the record, and so its CID.
-				await announce();
-				if (!chunk.length) continue;
-				cids = await send();
+				// The server refused it, or it was never sent: what was noted as on its way is not
+				// on the server. A lost answer (no answer, a 5xx, an unreadable one) may be.
+				if (refusedByServer(error)) await this.#storage.unsent(owner, chunk).catch(() => {});
+				throw error;
 			}
 			await settle(
 				chunk.map((sent, index) => {
@@ -1489,6 +1494,33 @@ async function webLock(name: string): Promise<(() => Promise<void>) | false | un
 				() => resolve(undefined)
 			);
 	});
+}
+/**
+ * Wait for all of them, so that none outlives the caller (and writes after it returned), then
+ * fail with the first failure. A refused policy wins: it is the one that must be shown.
+ */
+async function together<T extends unknown[]>(
+	...work: { [K in keyof T]: Promise<T[K]> | T[K] }
+): Promise<T> {
+	const results = await Promise.allSettled(work);
+	const failures = results.flatMap((r) => (r.status === 'rejected' ? [r.reason as unknown] : []));
+	if (failures.length)
+		throw (
+			failures.find((e) => e instanceof SpacesError && e.code === 'unsafe-space') ?? failures[0]
+		);
+	return results.map((r) => (r as PromiseFulfilledResult<unknown>).value) as T;
+}
+/**
+ * The request got an answer that says nothing was written, or was never sent. Not: no answer
+ * (`network`, `disconnected`, which also covers a 5xx) or one that could not be read.
+ */
+function refusedByServer(error: unknown): boolean {
+	return (
+		error instanceof SpacesError &&
+		error.code !== 'network' &&
+		error.code !== 'disconnected' &&
+		error.code !== 'invalid-snapshot'
+	);
 }
 function toError(cause: unknown): SpacesError {
 	return cause instanceof SpacesError
