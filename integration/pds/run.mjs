@@ -202,7 +202,12 @@ try {
 		]);
 		reset();
 		await b.sync();
-		assert.deepEqual(log, ['com.atproto.space.listSpaces', 'com.atproto.space.getRepo']);
+		// The changed space's policy is read along with its content.
+		assert.equal(log[0], 'com.atproto.space.listSpaces');
+		assert.deepEqual(log.slice(1).sort(), [
+			'com.atproto.space.getRepo',
+			'com.atproto.space.getSpace'
+		]);
 		assert.equal((await bn.get('page-2', 'self')).value.text, 'Second, edited');
 	});
 
@@ -259,25 +264,103 @@ try {
 	});
 
 	await step('nothing is readable from public endpoints or by another account', async () => {
-		const publicRecords = await fetch(
-			`${pds.url}/xrpc/com.atproto.repo.listRecords?repo=${alice.did}&collection=${NOTE}`
-		).then((r) => r.json());
-		assert.deepEqual(publicRecords.records ?? [], []);
-		const publicBlob = await fetch(
-			`${pds.url}/xrpc/com.atproto.sync.getBlob?did=${alice.did}&cid=${image.ref.$link}`
-		);
-		assert.notEqual(publicBlob.status, 200);
-		const anonymous = await fetch(
-			`${pds.url}/xrpc/com.atproto.space.getRepo?space=${encodeURIComponent(uri('page-1'))}&repo=${alice.did}`
-		);
-		assert.notEqual(anonymous.status, 200);
-		const other = await bob.client.get('com.atproto.space.getRepo', {
-			params: { space: uri('page-1'), repo: alice.did },
-			as: 'bytes'
+		// Every refusal is checked by status and error name, next to the same request answered
+		// for whoever may read it: a wrong URL or parameter cannot make a check pass.
+		const get = async (method, params, token) => {
+			const url = new URL(`/xrpc/${method}`, pds.url);
+			for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
+			const res = await fetch(url, {
+				headers: token ? { authorization: `Bearer ${token}` } : {}
+			});
+			const bytes = new Uint8Array(await res.arrayBuffer());
+			let body = {};
+			try {
+				body = JSON.parse(new TextDecoder().decode(bytes));
+			} catch {
+				// Not JSON: an archive or a blob.
+			}
+			return { status: res.status, body, bytes };
+		};
+		// A public record with a blob of the same account: the public endpoints do answer.
+		const marker = await alice.client.post('com.atproto.repo.uploadBlob', {
+			input: new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' }),
+			headers: { 'content-type': 'image/png' },
+			as: 'json'
 		});
-		assert.equal(other.ok, false);
-		const listed = await xrpc(bob, 'com.atproto.space.listSpaces', { spaceDid: alice.did });
-		assert.deepEqual(listed.data.spaces, []);
+		assert.equal(marker.ok, true);
+		const putPublic = await alice.client.post('com.atproto.repo.putRecord', {
+			input: {
+				repo: alice.did,
+				collection: 'com.example.marker',
+				rkey: 'self',
+				record: { $type: 'com.example.marker', image: marker.data.blob }
+			},
+			as: 'json'
+		});
+		assert.equal(putPublic.ok, true);
+		const markerRecords = await get('com.atproto.repo.listRecords', {
+			repo: alice.did,
+			collection: 'com.example.marker'
+		});
+		assert.equal(markerRecords.status, 200);
+		assert.equal(markerRecords.body.records.length, 1);
+		const publicRecords = await get('com.atproto.repo.listRecords', {
+			repo: alice.did,
+			collection: NOTE
+		});
+		assert.equal(publicRecords.status, 200);
+		assert.deepEqual(publicRecords.body.records, []);
+		const markerBlob = await get('com.atproto.sync.getBlob', {
+			did: alice.did,
+			cid: marker.data.blob.ref.$link
+		});
+		assert.equal(markerBlob.status, 200);
+		const publicBlob = await get('com.atproto.sync.getBlob', {
+			did: alice.did,
+			cid: image.ref.$link
+		});
+		assert.equal(publicBlob.status, 400);
+		assert.equal(publicBlob.body.error, 'BlobNotFound');
+		// The private endpoints answer the owner.
+		const repo = { space: uri('page-1'), repo: alice.did };
+		const owned = await get('com.atproto.space.getRepo', repo, alice.accessJwt);
+		assert.equal(owned.status, 200);
+		assert.ok(owned.bytes.length > 0);
+		const ownBlob = await get(
+			'com.atproto.space.getBlob',
+			{ ...repo, cid: image.ref.$link },
+			alice.accessJwt
+		);
+		assert.equal(ownBlob.status, 200);
+		assert.deepEqual(ownBlob.bytes, new Uint8Array(await png.arrayBuffer()));
+		// ... and nobody else.
+		const anonymous = await get('com.atproto.space.getRepo', repo);
+		assert.equal(anonymous.status, 401);
+		assert.equal(anonymous.body.error, 'AuthMissing');
+		const other = await get('com.atproto.space.getRepo', repo, bob.accessJwt);
+		assert.equal(other.status, 400);
+		assert.equal(other.body.error, 'RepoNotFound');
+		const otherBlob = await get(
+			'com.atproto.space.getBlob',
+			{ ...repo, cid: image.ref.$link },
+			bob.accessJwt
+		);
+		assert.equal(otherBlob.status, 400);
+		assert.equal(otherBlob.body.error, 'RepoNotFound');
+		const listed = await get(
+			'com.atproto.space.listSpaces',
+			{ spaceDid: alice.did, spaceType: SPACE_TYPE },
+			bob.accessJwt
+		);
+		assert.equal(listed.status, 200);
+		assert.deepEqual(listed.body.spaces, []);
+		const own = await get(
+			'com.atproto.space.listSpaces',
+			{ spaceDid: alice.did, spaceType: SPACE_TYPE },
+			alice.accessJwt
+		);
+		assert.equal(own.status, 200);
+		assert.ok(own.body.spaces.length >= 3);
 	});
 
 	await step('members: list, add and remove on a space that already has content', async () => {
@@ -319,7 +402,13 @@ try {
 		reset();
 		await notes.put('page-4', 'self', note('first record'));
 		await settled();
-		assert.deepEqual(log, ['com.atproto.space.getLatestCommit', 'com.atproto.space.putRecord']);
+		// An empty space shows no sign of having been made again elsewhere: its policy is read
+		// before the first record goes in.
+		assert.deepEqual(log, [
+			'com.atproto.space.getLatestCommit',
+			'com.atproto.space.getSpace',
+			'com.atproto.space.putRecord'
+		]);
 		reset();
 		await notes.put('page-4', 'self', note('second version'));
 		await settled();
@@ -408,6 +497,153 @@ try {
 				assert.deepEqual(records.ok ? records.data.records : [], [], key);
 			}
 			assert.equal(one.getSyncState().pendingCount, 3);
+		}
+	);
+
+	const MEMBER = 'com.atproto.memberspace.policy';
+	const post = (user, method, input) =>
+		user.client.post(method, { input, as: method.endsWith('Space') ? null : 'json' });
+	const serverTexts = async (user, space) => {
+		const res = await user.client.get('com.atproto.space.listRecords', {
+			params: { space, repo: user.did },
+			as: 'json'
+		});
+		assert.equal(res.ok, true);
+		return res.data.records.map((r) => r.value.text).sort();
+	};
+	await step(
+		'a space deleted and made again in public under the same key gets no private writes',
+		async () => {
+			const user = await account('recreated');
+			const one = await open('recreated-a', user);
+			opened.push(one);
+			const notes = one.collection(schema);
+			await one.batch([
+				{ type: 'create-space', key: 'r' },
+				notes.putOp('r', 'self', note('private'))
+			]);
+			await one.sync();
+			const space = one.spaceUri('r');
+			// Other software holding the account's grant for this space type.
+			assert.equal((await post(user, 'com.atproto.space.deleteSpace', { space })).ok, true);
+			const made = await post(user, 'com.atproto.space.createSpace', {
+				spaceType: SPACE_TYPE,
+				skey: 'r',
+				policy: { $type: MEMBER, publicRead: true }
+			});
+			assert.equal(made.ok, true);
+			const put = await post(user, 'com.atproto.space.putRecord', {
+				space,
+				repo: user.did,
+				collection: NOTE,
+				rkey: 'other',
+				record: { $type: NOTE, title: 'x', text: 'public' }
+			});
+			assert.equal(put.ok, true);
+			await notes.put('r', 'new', note('SECRET-NEW'));
+			reset();
+			await one.sync();
+			assert.equal(counts['com.atproto.space.getSpace'], 1);
+			assert.equal(counts['com.atproto.space.putRecord'] ?? 0, 0);
+			assert.equal(counts['com.atproto.space.applyWrites'] ?? 0, 0);
+			assert.deepEqual(await serverTexts(user, space), ['public']);
+			assert.equal((await one.getSpace('r')).error?.code, 'unsafe-space');
+			assert.equal((await notes.get('r', 'new')).pending, true);
+		}
+	);
+
+	await step(
+		'a policy made public with updateSpace is read again by the next session before it writes',
+		async () => {
+			const user = await account('updated');
+			const one = await open('updated-a', user);
+			opened.push(one);
+			const notes = one.collection(schema);
+			await one.batch([{ type: 'create-space', key: 'u' }, notes.putOp('u', 'self', note('v1'))]);
+			await one.sync();
+			const space = one.spaceUri('u');
+			const updated = await post(user, 'com.atproto.space.updateSpace', {
+				space,
+				policy: { $type: MEMBER, publicRead: true }
+			});
+			assert.equal(updated.ok, true);
+			// No record changes: the listing shows nothing, only reading the policy can tell.
+			reset();
+			await one.sync();
+			assert.deepEqual(log, ['com.atproto.space.listSpaces']);
+			await one.connect(user);
+			await notes.put('u', 'self', note('SECRET'));
+			reset();
+			await one.sync();
+			assert.equal(counts['com.atproto.space.getSpace'], 1);
+			assert.equal(counts['com.atproto.space.putRecord'] ?? 0, 0);
+			assert.deepEqual(await serverTexts(user, space), ['v1']);
+			assert.equal((await one.getSpace('u')).error?.code, 'unsafe-space');
+		}
+	);
+
+	await step(
+		'a write whose answer was lost, edited again meanwhile, is not a conflict (local CIDs equal the server’s)',
+		async () => {
+			const user = await account('lossy');
+			let lose;
+			const lossy = {
+				did: user.did,
+				client: new Client({
+					handler: async (pathname, init) => {
+						const method = pathname.split('?')[0].replace('/xrpc/', '');
+						counts[method] = (counts[method] ?? 0) + 1;
+						log.push(method);
+						const headers = new Headers(init.headers);
+						headers.set('authorization', `Bearer ${user.accessJwt}`);
+						const res = await fetch(new URL(pathname, pds.url), { ...init, headers });
+						if (!lose || !pathname.startsWith(`/xrpc/${lose.method}`)) return res;
+						// The server applied it; the answer does not arrive.
+						assert.equal(res.status, 200);
+						await res.arrayBuffer();
+						const meanwhile = lose.meanwhile;
+						lose = undefined;
+						await meanwhile();
+						return new Response(JSON.stringify({ error: 'BadGateway' }), { status: 502 });
+					}
+				})
+			};
+			const one = await open('lossy-a', lossy);
+			opened.push(one);
+			const notes = one.collection(schema);
+			const space = one.spaceUri('l');
+			// An edit of a synced record, a first version, and a delete followed by a new version.
+			await one.batch([{ type: 'create-space', key: 'l' }, notes.putOp('l', 'self', note('v0'))]);
+			await one.sync();
+			await notes.put('l', 'self', note('v1'));
+			lose = {
+				method: 'com.atproto.space.putRecord',
+				meanwhile: () => notes.put('l', 'self', note('v2'))
+			};
+			await assert.rejects(one.sync(), (error) => error.code === 'network');
+			assert.deepEqual(await serverTexts(user, space), ['v1']);
+			await one.sync();
+			assert.deepEqual(await serverTexts(user, space), ['v2']);
+			await notes.put('l', 'first', note('first'));
+			lose = {
+				method: 'com.atproto.space.putRecord',
+				meanwhile: () => notes.put('l', 'first', note('first, edited'))
+			};
+			await assert.rejects(one.sync(), (error) => error.code === 'network');
+			await one.sync();
+			await notes.delete('l', 'self');
+			lose = {
+				method: 'com.atproto.space.deleteRecord',
+				meanwhile: () => notes.put('l', 'self', note('again'))
+			};
+			await assert.rejects(one.sync(), (error) => error.code === 'network');
+			await one.sync();
+			assert.deepEqual(await serverTexts(user, space), ['again', 'first, edited']);
+			assert.deepEqual(await one.conflicts.list(), []);
+			assert.equal(one.getSyncState().pendingCount, 0);
+			reset();
+			await one.sync();
+			assert.deepEqual(log, ['com.atproto.space.listSpaces']);
 		}
 	);
 
