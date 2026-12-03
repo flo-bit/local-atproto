@@ -6,6 +6,7 @@ export default defineConfig({
 	optimizeDeps: {
 		include: [
 			'local-atproto',
+			'local-atproto/testing',
 			'@svelte-atproto/local',
 			'@atcute/client',
 			'@atcute/lexicons/validations',

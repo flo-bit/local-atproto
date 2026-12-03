@@ -1,28 +1,45 @@
 import { readable, type Readable } from 'svelte/store';
 import type {
 	CollectionValue,
-	PersonalCollection,
-	PersonalData,
-	PersonalEntry,
-	PersonalRecordSchema,
-	PersonalSyncState
+	ConflictCopy,
+	Entry,
+	RecordSchema,
+	SpaceCollection,
+	SpaceInfo,
+	Spaces,
+	SyncState
 } from 'local-atproto';
-export { createPersonalDataSession } from './session.js';
-export type { PersonalDataSession, PersonalSessionState } from './session.js';
+export { createSpacesSession } from './session.js';
+export type { SpacesSession, SpacesSessionState } from './session.js';
 export type AsyncState<T> = { loading: boolean; data: T; error?: unknown };
 
-export function collectionStore<S extends PersonalRecordSchema>(
-	collection: PersonalCollection<S>
-): Readable<AsyncState<Array<PersonalEntry<CollectionValue<S>>>>> {
-	return queryStore(collection.data, () => collection.list(), [], collection.nsid);
+/** Records of a collection: across every space of the dataset, or in one. */
+export function collectionStore<S extends RecordSchema>(
+	collection: SpaceCollection<S>,
+	options: { space?: string } = {}
+): Readable<AsyncState<Array<Entry<CollectionValue<S>>>>> {
+	return queryStore(collection.data, () => collection.list(options), [], options.space);
 }
-export function recordStore<S extends PersonalRecordSchema>(
-	collection: PersonalCollection<S>,
-	id: string
-): Readable<AsyncState<PersonalEntry<CollectionValue<S>> | undefined>> {
-	return queryStore(collection.data, () => collection.get(id), undefined, collection.nsid);
+/** One record. */
+export function recordStore<S extends RecordSchema>(
+	collection: SpaceCollection<S>,
+	space: string,
+	rkey: string
+): Readable<AsyncState<Entry<CollectionValue<S>> | undefined>> {
+	return queryStore(collection.data, () => collection.get(space, rkey), undefined, space);
 }
-export function syncStore(data: PersonalData): Readable<PersonalSyncState> {
+/** Every space of the dataset with its pending and error state. */
+export function spacesStore(data: Spaces): Readable<AsyncState<SpaceInfo[]>> {
+	return queryStore(data, () => data.spaces(), []);
+}
+/** Conflict copies waiting to be resolved: all of them, or one space's. */
+export function conflictsStore(
+	data: Spaces,
+	options: { space?: string } = {}
+): Readable<AsyncState<ConflictCopy[]>> {
+	return queryStore(data, () => data.conflicts.list(options), [], options.space);
+}
+export function syncStore(data: Spaces): Readable<SyncState> {
 	return readable(data.getSyncState(), (set) => {
 		set(data.getSyncState());
 		return data.subscribe((event) => {
@@ -31,11 +48,13 @@ export function syncStore(data: PersonalData): Readable<PersonalSyncState> {
 	});
 }
 function queryStore<T>(
-	data: PersonalData,
+	data: Spaces,
 	load: () => Promise<T>,
 	initial: T,
-	collection: string
+	space?: string
 ): Readable<AsyncState<T>> {
+	// `space` may be a key or a URI; events carry keys.
+	const key = space?.startsWith('at:') ? space.split('/').pop() : space;
 	return readable<AsyncState<T>>({ loading: true, data: initial }, (set) => {
 		set({ loading: true, data: initial });
 		let active = true,
@@ -61,8 +80,8 @@ function queryStore<T>(
 				latest = initial;
 				set({ loading: false, data: initial });
 			} else if (
-				event.type === 'records-changed' &&
-				(!event.collection || event.collection === collection)
+				event.type === 'changed' &&
+				(key === undefined || !event.spaces.length || event.spaces.includes(key))
 			)
 				void refresh();
 		});

@@ -1,0 +1,13 @@
+{
+	"lexicon": 1,
+	"id": "com.example.notes.page",
+	"defs": {
+		"main": {
+			"type": "space",
+			"key": "any",
+			"title": "Note",
+			"description": "One note. Each note is its own space, so it can be shared on its own later.",
+			"collections": ["com.example.note"]
+		}
+	}
+}

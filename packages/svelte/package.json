@@ -11,7 +11,7 @@
 	},
 	"homepage": "https://github.com/flo-bit/local-atproto/tree/main/packages/svelte#readme",
 	"bugs": "https://github.com/flo-bit/local-atproto/issues",
-	"description": "Svelte stores and browser OAuth lifecycle for private local ATProto records",
+	"description": "Svelte stores and browser OAuth lifecycle for local-first private ATProto spaces",
 	"keywords": [
 		"atproto",
 		"svelte",
@@ -38,10 +38,12 @@
 		"local-atproto": "workspace:^"
 	},
 	"peerDependencies": {
-		"svelte": "^5.0.0",
-		"@svelte-atproto/oauth": "^0.4.1"
+		"@svelte-atproto/oauth": "^0.6.0",
+		"svelte": "^5.0.0"
 	},
 	"devDependencies": {
+		"@atcute/lexicons": "^2.1.1",
+		"@svelte-atproto/oauth": "^0.6.0",
 		"fake-indexeddb": "^6.2.5",
 		"svelte": "^5.56.8",
 		"tsdown": "^0.22.14"

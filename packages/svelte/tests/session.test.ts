@@ -3,10 +3,24 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { writable, get } from 'svelte/store';
 import * as core from 'local-atproto';
 import type { UserState } from '@svelte-atproto/oauth/browser';
-import { createPersonalDataSession, type PersonalDataSession } from '../src/index.js';
-import { ComExampleNote } from '../../core/tests/fixtures/generated/index.js';
-import { ALICE, BOB, SPACE_TYPE, PersonalServer, gate } from '../../core/tests/personal-helpers.js';
-import { useDevice } from '../../core/tests/helpers.js';
+import { createSpacesSession, type SpacesSession } from '../src/index.js';
+import { MockPds } from 'local-atproto/testing';
+import { ALICE, BOB, NOTE, SPACE_TYPE, note, schema, uri, useDevice } from './helpers.js';
+
+function gate() {
+	let resolve!: () => void;
+	const promise = new Promise<void>((r) => {
+		resolve = r;
+	});
+	return { promise, resolve };
+}
+/** One page in its own space, as an app would create it. */
+const write = (data: core.Spaces, key: string, text: string) =>
+	data.batch([
+		{ type: 'create-space', key },
+		data.collection(schema).putOp(key, 'self', note(text))
+	]);
+const read = (data: core.Spaces, key: string) => data.collection(schema).get(key, 'self');
 
 class MemoryStorage {
 	values = new Map<string, string>();
@@ -20,7 +34,7 @@ class MemoryStorage {
 		this.values.delete(key);
 	}
 }
-const sessions: PersonalDataSession[] = [];
+const sessions: SpacesSession[] = [];
 const clientId = 'https://notes.example/oauth-client-metadata.json';
 const markerKey = `local-atproto:selection:v1:${JSON.stringify([clientId, SPACE_TYPE])}`;
 const metadata = {
@@ -35,7 +49,7 @@ const metadata = {
 };
 function user(
 	did: typeof ALICE | null = null,
-	client = new PersonalServer().connect(did ?? ALICE).client
+	client = new MockPds().client(did ?? ALICE)
 ): UserState {
 	return {
 		did,
@@ -59,11 +73,11 @@ function auth(initial = user()) {
 	};
 }
 function session(a: ReturnType<typeof auth>) {
-	const s = createPersonalDataSession({ auth: a, spaceType: SPACE_TYPE });
+	const s = createSpacesSession({ auth: a, spaceType: SPACE_TYPE, syncDelay: 5 });
 	sessions.push(s);
 	return s;
 }
-function ready(s: PersonalDataSession) {
+function ready(s: SpacesSession) {
 	const state = get(s);
 	if (state.status !== 'ready') throw new Error(`Expected ready, got ${state.status}`);
 	return state.data;
@@ -106,41 +120,44 @@ describe('browser OAuth / private-data lifecycle', () => {
 		const a = auth(user(ALICE)),
 			s = session(a);
 		await s.init();
-		await ready(s).collection(ComExampleNote.mainSchema).put('one', { title: '', text: 'offline' });
+		await write(ready(s), 'one', 'offline');
 		await s.close();
 		const offlineAuth = auth();
 		offlineAuth.init.mockRejectedValue(new Error('network'));
 		const offline = session(offlineAuth);
 		await offline.init();
-		expect(ready(offline).getSyncState()).toMatchObject({ status: 'local-only', pendingCount: 1 });
-		expect(await ready(offline).collection(ComExampleNote.mainSchema).get('one')).toMatchObject({
+		expect(ready(offline).getSyncState()).toMatchObject({ status: 'local-only', pendingCount: 2 });
+		expect(await read(ready(offline), 'one')).toMatchObject({
 			value: { text: 'offline' }
 		});
 	});
 	it('session expiry keeps local content and reauthentication resumes the same database', async () => {
-		const server = new PersonalServer(),
-			a = auth(user(ALICE, server.connect().client)),
+		const server = new MockPds(),
+			a = auth(user(ALICE, server.client(ALICE))),
 			s = session(a);
 		await s.init();
 		const data = ready(s);
-		await data.collection(ComExampleNote.mainSchema).put('one', { title: '', text: 'pending' });
+		server.online = false;
+		await write(data, 'one', 'pending');
 		a.user.set(user());
 		await vi.waitFor(() => expect(data.getSyncState().status).toBe('local-only'));
 		expect(ready(s)).toBe(data);
-		a.user.set(user(ALICE, server.connect().client));
+		expect(data.getSyncState().pendingCount).toBe(2);
+		server.online = true;
+		a.user.set(user(ALICE, server.client(ALICE)));
 		await vi.waitFor(() => expect(data.getSyncState().status).not.toBe('local-only'));
 		await data.sync();
 		expect(data.getSyncState().pendingCount).toBe(0);
-		expect(server.records.size).toBe(1);
+		expect(server.get(uri('one'), ALICE, NOTE, 'self')).toMatchObject({ text: 'pending' });
 	});
 	it('logout retains pending data but prevents reload from reopening even a stale OAuth session', async () => {
-		const server = new PersonalServer();
-		server.available = false;
-		const a = auth(user(ALICE, server.connect().client)),
+		const server = new MockPds();
+		server.online = false;
+		const a = auth(user(ALICE, server.client(ALICE))),
 			s = session(a);
 		await s.init();
 		const data = ready(s);
-		await data.collection(ComExampleNote.mainSchema).put('one', { title: '', text: 'retained' });
+		await write(data, 'one', 'retained');
 		await s.logout();
 		expect(get(s)).toEqual({ status: 'signed-out' });
 		expect(data.getSyncState().status).toBe('closed');
@@ -151,7 +168,7 @@ describe('browser OAuth / private-data lifecycle', () => {
 		(window.location as { hash: string }).hash = '#code=mock-verified-callback';
 		const returned = session(auth(user(ALICE)));
 		await returned.init();
-		expect(await ready(returned).collection(ComExampleNote.mainSchema).get('one')).toMatchObject({
+		expect(await read(ready(returned), 'one')).toMatchObject({
 			pending: true,
 			value: { text: 'retained' }
 		});
@@ -169,15 +186,16 @@ describe('browser OAuth / private-data lifecycle', () => {
 			s = session(a);
 		await s.init();
 		const alice = ready(s);
-		await alice.collection(ComExampleNote.mainSchema).put('secret', { title: '', text: 'alice' });
+		await write(alice, 'secret', 'alice');
 		a.user.set(user(BOB));
 		expect(get(s).status).not.toBe('ready');
 		expect(alice.getSyncState().status).toBe('closed');
 		await vi.waitFor(() => expect(ready(s).did).toBe(BOB));
-		expect(await ready(s).collection(ComExampleNote.mainSchema).list()).toEqual([]);
+		expect(await ready(s).collection(schema).list()).toEqual([]);
+		expect(await ready(s).spaces()).toEqual([]);
 		a.user.set(user(ALICE));
 		await vi.waitFor(() => expect(ready(s).did).toBe(ALICE));
-		expect(await ready(s).collection(ComExampleNote.mainSchema).get('secret')).toMatchObject({
+		expect(await read(ready(s), 'secret')).toMatchObject({
 			value: { text: 'alice' }
 		});
 	});
@@ -231,9 +249,9 @@ describe('browser OAuth / private-data lifecycle', () => {
 			s = session(a),
 			entered = gate(),
 			release = gate();
-		const original = core.openPersonalData;
-		let opened: core.PersonalData | undefined;
-		vi.spyOn(core, 'openPersonalData').mockImplementation(async (options) => {
+		const original = core.openSpaces;
+		let opened: core.Spaces | undefined;
+		vi.spyOn(core, 'openSpaces').mockImplementation(async (options) => {
 			opened = await original(options);
 			entered.resolve();
 			await release.promise;

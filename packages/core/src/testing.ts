@@ -3,12 +3,13 @@
  * tests. Archives are written by the reference `writeRepoStar`, digests by `RepoCommit`.
  * It counts requests per method. It is not a PDS: no OAuth, no scope checks, no lexicons.
  */
-import { encode, toBytes } from '@atcute/cbor';
 import { create as createCid, toString as cidString } from '@atcute/cid';
 import { Client } from '@atcute/client';
 import type { Did, Nsid } from '@atcute/lexicons';
 import * as TID from '@atcute/tid';
-import { parseCid } from '@atproto/lex-data';
+import { encode } from '@atproto/lex-cbor';
+import { cidForCbor, parseCid, type LexValue } from '@atproto/lex-data';
+import { encodeLexBytes, jsonToLex } from '@atproto/lex-json';
 import { RepoCommit, writeRepoStar } from '@atproto/space';
 
 interface StoredRecord {
@@ -126,8 +127,8 @@ export class MockPds {
 		const space = this.spaces.get(uri);
 		if (!space) throw new Error(`No such space: ${uri}`);
 		const repo = this.#repo(space, did);
-		const bytes = encode(value);
-		const cid = cidString(await createCid(0x71, bytes));
+		const bytes = encode(jsonToLex(value as never) as LexValue);
+		const cid = (await cidForCbor(bytes)).toString();
 		repo.records.set(`${collection}/${rkey}`, { bytes, cid, value: structuredClone(value) });
 		repo.revision = ++this.#clock;
 		return cid;
@@ -155,34 +156,59 @@ export class MockPds {
 	/** An authenticated atcute client for `did`. */
 	client(did: Did): Client {
 		return new Client({
-			handler: async (path, init) => {
-				const url = new URL(path, 'https://pds.test');
-				const method = url.pathname.replace('/xrpc/', '');
-				const signal = init.signal ?? undefined;
-				signal?.throwIfAborted();
-				this.log.push(method);
-				this.requests[method] = (this.requests[method] ?? 0) + 1;
-				if (!this.online) throw new TypeError('Failed to fetch');
-				if (this.rateLimit > 0) {
-					this.rateLimit--;
-					return failure('RateLimitExceeded', 429);
-				}
-				if (!this.authorized) return failure('InvalidToken', 401);
-				const params = Object.fromEntries(url.searchParams);
-				const input =
-					typeof init.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
-				const answered = await this.intercept?.(method, { ...params, ...input });
-				if (answered) return answered;
-				return this.#handle(did, method, params, input, init.body);
+			handler: (path, init) => {
+				init.signal?.throwIfAborted();
+				return this.fetch(did, {
+					url: path,
+					body: init.body as string | Blob | null | undefined
+				});
 			}
 		});
+	}
+	/**
+	 * Answer one XRPC request as `did`. For harnesses that route real HTTP to the mock, such
+	 * as a browser test intercepting requests. Throws like `fetch` while `online` is false.
+	 */
+	async fetch(
+		did: string,
+		request: {
+			url: string;
+			body?: string | Blob | Uint8Array | null | undefined;
+			contentType?: string;
+		}
+	): Promise<Response> {
+		const url = new URL(request.url, 'https://pds.test');
+		const method = url.pathname.replace('/xrpc/', '');
+		this.log.push(method);
+		this.requests[method] = (this.requests[method] ?? 0) + 1;
+		if (!this.online) throw new TypeError('Failed to fetch');
+		if (this.rateLimit > 0) {
+			this.rateLimit--;
+			return failure('RateLimitExceeded', 429);
+		}
+		if (!this.authorized) return failure('InvalidToken', 401);
+		const params = Object.fromEntries(url.searchParams);
+		const { body } = request;
+		let input: Record<string, unknown> = {};
+		let blob: Blob | undefined;
+		if (method === 'com.atproto.repo.uploadBlob')
+			blob =
+				body instanceof Blob
+					? body
+					: new Blob([(body ?? '') as BlobPart], { type: request.contentType ?? '' });
+		else if (typeof body === 'string' && body) input = JSON.parse(body) as Record<string, unknown>;
+		else if (body instanceof Uint8Array && body.length)
+			input = JSON.parse(new TextDecoder().decode(body)) as Record<string, unknown>;
+		const answered = await this.intercept?.(method, { ...params, ...input });
+		if (answered) return answered;
+		return this.#handle(did, method, params, input, blob);
 	}
 	async #handle(
 		did: string,
 		method: string,
 		params: Record<string, string>,
 		input: Record<string, unknown>,
-		body: unknown
+		blob: Blob | undefined
 	): Promise<Response> {
 		const uri = (params.space ?? input.space) as string | undefined;
 		const space = uri === undefined ? undefined : this.spaces.get(uri);
@@ -209,7 +235,7 @@ export class MockPds {
 						const repo = this.spaces.get(u)!.repos.get(did);
 						if (!repo?.revision) return { space: u };
 						const commit = this.#commit(u, did, repo);
-						return { space: u, repoRev: commit.rev, data: toBytes(commit.data) };
+						return { space: u, repoRev: commit.rev, data: encodeLexBytes(commit.data) };
 					})
 				});
 			}
@@ -237,7 +263,7 @@ export class MockPds {
 				const repo = space?.repos.get(params.repo!);
 				if (params.repo !== did || !repo?.revision) return failure('RepoNotFound');
 				const commit = this.#commit(uri!, did, repo);
-				return json({ commit: { ...commit, data: toBytes(commit.data) } });
+				return json({ commit: { ...commit, data: encodeLexBytes(commit.data) } });
 			}
 			case 'com.atproto.space.getRepo': {
 				const repo = space?.repos.get(params.repo!);
@@ -290,7 +316,7 @@ export class MockPds {
 				this.remove(uri!, did, input.collection as string, input.rkey as string);
 				return json({});
 			case 'com.atproto.repo.uploadBlob': {
-				const blob = body as Blob;
+				if (!blob) return failure('InvalidRequest');
 				const bytes = new Uint8Array(await blob.arrayBuffer());
 				const cid = cidString(await createCid(0x55, bytes));
 				const mimeType = this.detectMimeType?.(blob.type) ?? blob.type;

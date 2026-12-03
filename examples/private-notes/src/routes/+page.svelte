@@ -35,7 +35,7 @@
 <svelte:head
 	><title>Private Notes</title><meta
 		name="description"
-		content="Private notes with local storage and personalspace sync."
+		content="Private notes, saved in this browser and synced to your account."
 	/></svelte:head
 >
 

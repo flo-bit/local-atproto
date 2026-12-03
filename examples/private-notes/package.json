@@ -17,12 +17,10 @@
 		"@atcute/client": "^5.1.2",
 		"@atcute/lexicons": "^2.1.1",
 		"@svelte-atproto/local": "workspace:^",
-		"@svelte-atproto/oauth": "^0.4.1",
+		"@svelte-atproto/oauth": "^0.6.0",
 		"local-atproto": "workspace:^"
 	},
 	"devDependencies": {
-		"@atcute/cbor": "^2.3.8",
-		"@atcute/cid": "^2.5.0",
 		"@atcute/lex-cli": "^3.3.0",
 		"@playwright/test": "^1.62.1",
 		"@sveltejs/adapter-static": "^3.0.10",

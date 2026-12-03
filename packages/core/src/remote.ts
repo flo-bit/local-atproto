@@ -1,10 +1,10 @@
 import type {} from '@atcute/atproto';
-import { decode, fromBytes, isBytes } from '@atcute/cbor';
 import type { Client, FailedClientResponse } from '@atcute/client';
 import type { Did, Nsid } from '@atcute/lexicons';
 import { isCid, isDid, isNsid, isRecordKey } from '@atcute/lexicons/syntax';
 import { encode } from '@atproto/lex-cbor';
-import { cidForCbor, parseCid } from '@atproto/lex-data';
+import { cidForCbor, parseCid, type LexValue } from '@atproto/lex-data';
+import { jsonToLex, lexToJson, parseLexBytes } from '@atproto/lex-json';
 import { MAX_RECORD_SIZE, RepoCommit, readRepoStar } from '@atproto/space';
 import {
 	SpacesError,
@@ -59,14 +59,22 @@ function object(value: unknown): Record<string, unknown> {
 	return value as Record<string, unknown>;
 }
 function commitDigest(value: unknown): string {
-	try {
-		const data =
-			value instanceof Uint8Array ? value : isBytes(value) ? fromBytes(value) : undefined;
-		if (data?.length === 32) return hex(data);
-	} catch {
-		/* reported below */
-	}
-	return invalid('Invalid commit digest.');
+	// Bytes in an archive, `{ $bytes }` in JSON.
+	const data =
+		value instanceof Uint8Array
+			? value
+			: value && typeof value === 'object'
+				? parseLexBytes(value as Record<string, unknown>)
+				: undefined;
+	return data?.length === 32 ? hex(data) : invalid('Invalid commit digest.');
+}
+/**
+ * The size of a record as the server measures it. Uses the reference codec on purpose:
+ * Vite 8.2.1's dependency pre-bundling (rolldown 1.2) drops a `return` from the string
+ * encoder of `@atcute/cbor` 2.3.8, which then writes every short string twice.
+ */
+export function encodedSize(record: Record<string, unknown>): number {
+	return encode(jsonToLex(record as never) as LexValue).length;
 }
 
 export async function readBoundedStream(
@@ -134,8 +142,8 @@ export async function decodeRepo(
 					collection: collection as Nsid,
 					rkey,
 					cid: cid.toString(),
-					// Bridge reference-library CID/bytes values to plain lexicon JSON.
-					record: JSON.parse(JSON.stringify(decode(canonical))) as Record<string, unknown>
+					// Reference-library CID and bytes values become plain lexicon JSON.
+					record: lexToJson(record) as Record<string, unknown>
 				});
 			}
 			// Only reached when the iterator ended without a set-hash mismatch.

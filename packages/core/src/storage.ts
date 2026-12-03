@@ -392,13 +392,15 @@ export class Storage {
 	}
 
 	// ---- sync lease ----
-	lease(owner: string, release = false, renew = false): Promise<boolean> {
+	/** `takeOver`: the caller knows the current holder is gone (it holds the dataset's Web Lock). */
+	lease(owner: string, release = false, renew = false, takeOver = false): Promise<boolean> {
 		return this.#tx(['meta'], async (tx) => {
 			const store = tx.objectStore('meta'),
 				meta = (await store.get('owner'))!;
 			if (renew && (!meta.lease || meta.lease.owner !== owner || meta.lease.expires <= Date.now()))
 				return false;
-			if (meta.lease && meta.lease.owner !== owner && meta.lease.expires > Date.now()) return false;
+			if (!takeOver && meta.lease && meta.lease.owner !== owner && meta.lease.expires > Date.now())
+				return false;
 			if (release) {
 				if (meta.lease?.owner !== owner) return false;
 				delete meta.lease;

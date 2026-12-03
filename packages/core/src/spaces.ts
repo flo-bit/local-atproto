@@ -1,4 +1,3 @@
-import { encode } from '@atcute/cbor';
 import { create as createCid, fromString, toString as cidString } from '@atcute/cid';
 import type { Did, Nsid } from '@atcute/lexicons';
 import { isDid, isNsid, isRecordKey } from '@atcute/lexicons/syntax';
@@ -13,6 +12,7 @@ import {
 	MAX_WRITE_REQUEST_BYTES,
 	createRemote,
 	digestOf,
+	encodedSize,
 	parseSpaceUri,
 	spaceUri,
 	type Remote
@@ -724,14 +724,20 @@ export class Spaces {
 			owner = crypto.randomUUID();
 		let acquired = false,
 			leaseLost = false,
-			heartbeat: ReturnType<typeof setInterval> | undefined;
+			heartbeat: ReturnType<typeof setInterval> | undefined,
+			unlock: (() => void) | undefined;
 		const active = () => {
 			if (leaseLost) throw new SpacesError('busy', 'The synchronization lease was lost.');
 			if (signal.aborted || this.#closed || this.#connection !== connection)
 				throw new SpacesError('disconnected', 'The connection changed.');
 		};
 		try {
-			if (!(await this.#storage.lease(owner)))
+			// Where Web Locks exist, holding the dataset's lock proves no live tab is syncing, so a
+			// lease left behind by a closed or reloaded tab does not have to run out first.
+			const lock = await webLock(this.#storage.db.name);
+			if (lock === false) throw new SpacesError('busy', 'Another tab is syncing this dataset.');
+			unlock = lock;
+			if (!(await this.#storage.lease(owner, false, false, !!lock)))
 				throw new SpacesError('busy', 'Another tab is syncing this dataset.');
 			acquired = true;
 			heartbeat = setInterval(() => {
@@ -846,6 +852,7 @@ export class Spaces {
 			clearInterval(heartbeat);
 			connection.controller.signal.removeEventListener('abort', abort);
 			if (acquired) await this.#storage.lease(owner, true).catch(() => {});
+			unlock?.();
 		}
 	}
 	/** Bring one space in line with the server: delete or create it, pull if it moved, then push. */
@@ -1096,6 +1103,22 @@ export class SpaceCollection<S extends RecordSchema> {
 /** Schema guards travel with the operation objects a collection builds, not in their JSON. */
 const guards = new WeakMap<BatchOperation, (previous: RecordRow) => void>();
 
+/** A release function, `false` when another context holds the lock, `undefined` without Web Locks. */
+async function webLock(name: string): Promise<(() => void) | false | undefined> {
+	const locks = typeof navigator === 'undefined' ? undefined : navigator.locks;
+	if (!locks?.request) return undefined;
+	return new Promise((resolve) => {
+		locks
+			.request(`${name}:sync`, { ifAvailable: true }, (lock) => {
+				if (!lock) {
+					resolve(false);
+					return;
+				}
+				return new Promise<void>((release) => resolve(release));
+			})
+			.catch(() => resolve(undefined));
+	});
+}
 function toError(cause: unknown): SpacesError {
 	return cause instanceof SpacesError
 		? cause
@@ -1125,7 +1148,7 @@ function checkSize(
 ) {
 	let encoded: number;
 	try {
-		encoded = encode(record).length;
+		encoded = encodedSize(record);
 	} catch {
 		throw new SpacesError('invalid-record', 'Record cannot be encoded.');
 	}

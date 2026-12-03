@@ -1,69 +1,62 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
-	import {
-		PersonalDataError,
-		type CollectionValue,
-		type PersonalData,
-		type PersonalEntry
-	} from 'local-atproto';
-	import { collectionStore, syncStore } from '@svelte-atproto/local';
-	import { ComExampleNote } from './personal-lexicons/index.js';
+	import { SpacesError, type CollectionValue, type Entry, type Spaces } from 'local-atproto';
+	import { collectionStore, conflictsStore, syncStore } from '@svelte-atproto/local';
+	import { ComExampleNote } from './lexicons/index.js';
 	import { atproto, session } from './atproto.js';
 
-	let { data }: { data: PersonalData } = $props();
+	// One note is one space holding one record with this key.
+	const RKEY = 'self';
+	let { data }: { data: Spaces } = $props();
 	const notes = $derived(data.collection(ComExampleNote.mainSchema));
 	const entries = $derived(collectionStore(notes));
+	const copies = $derived(conflictsStore(data));
 	const sync = $derived(syncStore(data));
-	type Entry = PersonalEntry<CollectionValue<typeof ComExampleNote.mainSchema>>;
+	type Note = Entry<CollectionValue<typeof ComExampleNote.mainSchema>>;
 	let selected = $state(''),
 		text = $state(''),
 		error = $state('');
 	let dirty = $state(false),
 		busy = $state(false),
-		conflict = $state(false),
+		stale = $state(false),
 		queued = $state(0);
-	let baseline: Entry | undefined;
+	let baseline: Note | undefined;
 	let chain = Promise.resolve(),
 		sequence = 0;
+	const copy = $derived(
+		$copies.data.find((c) => c.key === selected && c.kind !== 'space-delete-cancelled')
+	);
+	const orphans = $derived(
+		$copies.data.filter((c) => c.kind === 'space-deleted' && c.local && c.key !== selected)
+	);
 
-	function load(entry: Entry) {
+	function load(entry: Note) {
 		if (!entry.valid) return;
-		selected = entry.id;
+		selected = entry.key;
 		text = entry.value.text;
 		baseline = entry;
-		dirty = conflict = false;
+		dirty = stale = false;
 		error = '';
 	}
 	function failed(cause: unknown) {
 		error = cause instanceof Error ? cause.message : 'Could not save locally.';
-		conflict = cause instanceof PersonalDataError && cause.code === 'stale-record';
+		stale = cause instanceof SpacesError && cause.code === 'stale-record';
 	}
-	async function current() {
-		const entry = await notes.get(selected);
-		if (
-			!entry?.valid ||
-			!baseline?.valid ||
-			entry.value.text !== baseline.value.text ||
-			entry.value.title !== baseline.value.title
-		)
-			throw new PersonalDataError(
-				'stale-record',
-				'This note changed elsewhere. Reload it before saving.'
-			);
-		return entry;
-	}
+	const value = (body: string) => ({ text: body, title: body.split('\n')[0]!.slice(0, 100) });
 	function save() {
-		const value = { text, title: text.split('\n')[0]!.slice(0, 100) },
+		const key = selected,
+			next = value(text),
 			edit = ++sequence;
 		dirty = true;
 		queued++;
 		chain = chain
 			.catch(() => {})
 			.then(async () => {
-				const entry = await current();
-				baseline = await notes.put(selected, value, { expectedRevision: entry.revision });
+				baseline = await notes.put(key, RKEY, next, {
+					expectedRevision: baseline?.revision ?? 0
+				});
 				if (edit === sequence) {
-					dirty = conflict = false;
+					dirty = stale = false;
 					error = '';
 				}
 			})
@@ -88,36 +81,34 @@
 			busy = false;
 		}
 	}
-	async function select(id: string) {
+	async function select(key: string) {
 		await act(async () => {
-			const entry = await notes.get(id);
+			const entry = await notes.get(key, RKEY);
 			if (entry) load(entry);
 		});
 	}
-	async function create() {
-		await act(async () => {
-			const id = await notes.create({ title: '', text: '' });
-			load((await notes.get(id))!);
-		});
+	async function create(body = '') {
+		const key = crypto.randomUUID();
+		// The space and its record are saved together: no empty note can be left behind.
+		await data.batch([{ type: 'create-space', key }, notes.putOp(key, RKEY, value(body))]);
+		load((await notes.get(key, RKEY))!);
 	}
 	async function remove() {
 		await act(async () => {
-			const entry = await current();
-			await notes.delete(selected, { expectedRevision: entry.revision });
+			await data.deleteSpace(selected);
 			selected = text = '';
 			baseline = undefined;
 		});
 	}
 	async function reload() {
-		if (dirty && !confirm('Discard unsaved changes and reload this note?')) return;
 		busy = true;
 		try {
-			const entry = await notes.get(selected);
+			const entry = await notes.get(selected, RKEY);
 			if (entry) load(entry);
 			else {
 				selected = text = error = '';
 				baseline = undefined;
-				dirty = conflict = false;
+				dirty = stale = false;
 			}
 			chain = Promise.resolve();
 		} catch (cause) {
@@ -126,19 +117,36 @@
 			busy = false;
 		}
 	}
+	/** Put the losing local version back as the note's content. */
+	async function restore(id: string, local: Record<string, unknown> | null) {
+		await act(async () => {
+			if (local)
+				load(
+					await notes.put(selected, RKEY, value(String(local.text ?? '')), { replaceInvalid: true })
+				);
+			await data.conflicts.resolve(id);
+		});
+	}
 	$effect(() => {
 		const list = $entries.data;
 		const first = list.find((entry) => entry.valid);
 		if (!selected && !busy && first)
 			untrack(() => {
-				void select(first.id);
+				void select(first.key);
 			});
-		const entry = list.find((entry) => entry.id === selected);
+		const entry = list.find((entry) => entry.key === selected);
+		if (selected && !$entries.loading && !entry && !dirty && !queued && !busy)
+			untrack(() => {
+				selected = text = '';
+				baseline = undefined;
+			});
 		if (entry && !dirty && !queued && !busy && entry.revision !== baseline?.revision)
 			untrack(() => load(entry));
 	});
 	const reconnect = $derived(
-		$sync.status === 'local-only' || $sync.error?.code === 'auth-required'
+		$sync.status === 'local-only' ||
+			$sync.error?.code === 'auth-required' ||
+			$sync.error?.code === 'permission-required'
 	);
 	const status = $derived(
 		queued
@@ -149,9 +157,11 @@
 					? 'Syncing…'
 					: $sync.status === 'local-only' || $sync.status === 'error'
 						? 'Local only'
-						: !$sync.pendingCount && $sync.lastSyncedAt
-							? 'Synced'
-							: 'Saved locally'
+						: $sync.errorSpaces
+							? `${$sync.errorSpaces} not synced`
+							: !$sync.pendingCount && $sync.lastSyncedAt
+								? 'Synced'
+								: 'Saved locally'
 	);
 </script>
 
@@ -172,7 +182,7 @@
 					void act(() => atproto.login(data.did));
 				}}>Reconnect</button
 			>
-		{:else if $sync.status === 'error'}
+		{:else if $sync.status === 'error' || $sync.errorSpaces}
 			<button
 				onclick={() => {
 					void data.sync().catch(() => {});
@@ -189,7 +199,7 @@
 	{#if error || $entries.error}
 		<p class="message" role="alert">
 			{error || 'Could not read local notes.'}
-			{#if conflict}<button
+			{#if stale}<button
 					disabled={busy || queued > 0}
 					onclick={() => {
 						void reload();
@@ -197,21 +207,64 @@
 				>{/if}
 		</p>
 	{/if}
+	{#if copy}
+		<p class="message" role="alert">
+			{copy.remote
+				? 'Another device changed this note.'
+				: 'Another device deleted this note’s text.'}
+			{#if copy.local}Your version: “{String(copy.local.text ?? '').slice(0, 80)}”{/if}
+			<button
+				disabled={busy}
+				onclick={() => {
+					void restore(copy.id, copy.local);
+				}}>Use mine</button
+			>
+			<button
+				disabled={busy}
+				onclick={() => {
+					void data.conflicts.resolve(copy.id);
+				}}>Discard mine</button
+			>
+		</p>
+	{/if}
+	{#each orphans as orphan (orphan.id)}
+		<p class="message" role="alert">
+			A note you edited was deleted on another device: “{String(orphan.local?.text ?? '').slice(
+				0,
+				80
+			)}”
+			<button
+				disabled={busy}
+				onclick={() => {
+					void act(async () => {
+						await create(String(orphan.local?.text ?? ''));
+						await data.conflicts.resolve(orphan.id);
+					});
+				}}>Keep as a new note</button
+			>
+			<button
+				disabled={busy}
+				onclick={() => {
+					void data.conflicts.resolve(orphan.id);
+				}}>Discard</button
+			>
+		</p>
+	{/each}
 	<div class="workspace">
 		<nav aria-label="Notes">
 			<button
 				disabled={busy}
 				onclick={() => {
-					void create();
+					void act(() => create());
 				}}>New note</button
 			>
-			{#each $entries.data as entry (entry.id)}
+			{#each $entries.data as entry (entry.space)}
 				<button
-					class:active={entry.id === selected}
-					aria-current={entry.id === selected ? 'page' : undefined}
+					class:active={entry.key === selected}
+					aria-current={entry.key === selected ? 'page' : undefined}
 					disabled={!entry.valid || busy}
 					onclick={() => {
-						void select(entry.id);
+						void select(entry.key);
 					}}>{entry.valid ? entry.value.title || 'Untitled' : 'Unsupported note'}</button
 				>
 			{/each}

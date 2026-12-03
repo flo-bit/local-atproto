@@ -1,37 +1,39 @@
 import { writable, type Readable } from 'svelte/store';
-import {
-	openPersonalData,
-	type OpenPersonalDataOptions,
-	type PersonalData,
-	type PersonalAuth
-} from 'local-atproto';
+import { openSpaces, type OpenSpacesOptions, type Spaces, type SpacesAuth } from 'local-atproto';
 import type { AtprotoBrowserAuth, UserState } from '@svelte-atproto/oauth/browser';
 
-export type PersonalSessionState =
+export type SpacesSessionState =
 	| { status: 'signed-out'; error?: unknown }
 	| { status: 'opening' | 'closed' }
-	| { status: 'ready'; data: PersonalData }
+	| { status: 'ready'; data: Spaces }
 	| { status: 'error'; error: unknown };
-export interface PersonalDataSession extends Readable<PersonalSessionState> {
+export interface SpacesSession extends Readable<SpacesSessionState> {
 	init(): Promise<void>;
 	/** Flush editor buffers before calling. Retains the account's IndexedDB cache. */
 	logout(): Promise<void>;
 	/** Teardown is not explicit logout; remembered selection remains active. */
 	close(): Promise<void>;
 }
-type Selection = { version: 1; did: PersonalAuth['did'] | null; generation: string };
+type Selection = { version: 1; did: SpacesAuth['did'] | null; generation: string };
 
-/** Coordinates one browser-auth instance and one app dataset. Never reads OAuth SDK storage. */
-export function createPersonalDataSession({
+/**
+ * Coordinates one browser-auth instance and the signed-in account's dataset for one space
+ * type. Never reads OAuth SDK storage.
+ */
+export function createSpacesSession({
 	auth,
-	spaceType
+	spaceType,
+	syncDelay,
+	syncInterval
 }: {
 	auth: Pick<AtprotoBrowserAuth, 'user' | 'metadata' | 'init' | 'logout'>;
-	spaceType: OpenPersonalDataOptions['spaceType'];
-}): PersonalDataSession {
-	const state = writable<PersonalSessionState>({ status: 'signed-out' });
+	spaceType: OpenSpacesOptions['spaceType'];
+	syncDelay?: number;
+	syncInterval?: number;
+}): SpacesSession {
+	const state = writable<SpacesSessionState>({ status: 'signed-out' });
 	const key = `local-atproto:selection:v1:${JSON.stringify([auth.metadata.client_id, spaceType])}`;
-	let data: PersonalData | undefined, latest: UserState | undefined;
+	let data: Spaces | undefined, latest: UserState | undefined;
 	let channel: BroadcastChannel | undefined, unsubscribe: (() => void) | undefined;
 	let request = 0,
 		closed = false,
@@ -39,7 +41,7 @@ export function createPersonalDataSession({
 		loggingOut = false;
 	let initialized: Promise<void> | undefined;
 	const operations = new Set<Promise<void>>();
-	let attachedClient: PersonalAuth['client'] | undefined;
+	let attachedClient: SpacesAuth['client'] | undefined;
 	const read = (): Selection | undefined => {
 		const raw = localStorage.getItem(key);
 		if (!raw) return undefined;
@@ -81,7 +83,12 @@ export function createPersonalDataSession({
 				if (!current(selection, token) || !selection?.did) return;
 				if (!data) {
 					state.set({ status: 'opening' });
-					const opened = await openPersonalData({ did: selection.did, spaceType });
+					const opened = await openSpaces({
+						did: selection.did,
+						spaceType,
+						...(syncDelay === undefined ? {} : { syncDelay }),
+						...(syncInterval === undefined ? {} : { syncInterval })
+					});
 					if (!current(selection, token)) {
 						await opened.close();
 						return;
@@ -136,7 +143,7 @@ export function createPersonalDataSession({
 		subscribe: state.subscribe,
 		init() {
 			if (initialized) return initialized;
-			if (closed) return Promise.reject(new Error('Personal data session is closed.'));
+			if (closed) return Promise.reject(new Error('Spaces session is closed.'));
 			if (typeof window === 'undefined') return Promise.resolve();
 			return (initialized = (async () => {
 				try {
