@@ -1,4 +1,5 @@
 import { test, expect, type BrowserContext, type Page } from '@playwright/test';
+import { submitSignIn } from './sign-in.js';
 const modulePath = '/src/lib/testing.ts';
 const did = 'did:plc:alice';
 const spaceType = 'com.example.notes.page';
@@ -161,11 +162,15 @@ test('syncs many spaces with real IndexedDB and the reference archive reader', a
 	});
 	expect(result.listed).toBe(13);
 	expect(result.idle).toEqual(['com.atproto.space.listSpaces']);
-	// The edited space is asked again right before the write that the pull then makes unnecessary.
-	expect(result.changed).toEqual([
+	// The edited space is asked again right before the write that the pull then makes
+	// unnecessary; its policy is read along with the changed content.
+	expect(result.changed.slice(0, 2)).toEqual([
 		'com.atproto.space.listSpaces',
-		'com.atproto.space.getLatestCommit',
-		'com.atproto.space.getRepo'
+		'com.atproto.space.getLatestCommit'
+	]);
+	expect(result.changed.slice(2).sort()).toEqual([
+		'com.atproto.space.getRepo',
+		'com.atproto.space.getSpace'
 	]);
 	expect(result.winner).toBe('Theirs');
 	expect(result.copies).toMatchObject([
@@ -364,14 +369,12 @@ test('editor retains pending notes on logout and isolates the next user', async 
 	await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible();
 	await page.reload();
 	await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible();
-	await page.getByLabel('Handle or DID').fill('did:plc:bob');
-	await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+	await submitSignIn(page, 'did:plc:bob');
 	await expect(page.getByRole('button', { name: 'New note' })).toBeVisible();
 	await expect(note(page)).toHaveCount(0);
 	await expect(page.getByRole('button', { name: 'Alice secret' })).toHaveCount(0);
 	await page.getByRole('button', { name: 'Sign out' }).click();
-	await page.getByLabel('Handle or DID').fill(did);
-	await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+	await submitSignIn(page, did);
 	await expect(note(page)).toHaveValue('Alice secret');
 	const pending = await page.evaluate(async (modulePath) => {
 		const { get } = await import(modulePath);

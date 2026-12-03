@@ -1,4 +1,5 @@
 import { test, expect, type BrowserContext } from '@playwright/test';
+import { submitSignIn } from './sign-in.js';
 
 const did = 'did:web:alice.oauth.test';
 const pds = 'https://pds.oauth.test';
@@ -129,8 +130,7 @@ test('real OAuth redirect opens notes, restores on reload, and allows signing in
 }) => {
 	const server = await oauth(context);
 	await page.goto('/');
-	await page.getByLabel('Handle or DID').fill(did);
-	await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+	await submitSignIn(page, did);
 	await expect(page.getByRole('button', { name: 'New note' })).toBeVisible();
 	expect(server.redirect()).toBe(`${baseURL}/`);
 	expect(server.exchanges()).toBe(1);
@@ -142,8 +142,7 @@ test('real OAuth redirect opens notes, restores on reload, and allows signing in
 	);
 	await page.getByRole('button', { name: 'Sign out' }).click();
 	await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible();
-	await page.getByLabel('Handle or DID').fill(did);
-	await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+	await submitSignIn(page, did);
 	await expect(page.getByRole('textbox', { name: 'Note', exact: true })).toHaveValue(
 		'Real SDK session'
 	);
@@ -157,8 +156,7 @@ for (const outcome of ['denied', 'token-error', 'invalid-scope'] as const)
 	}) => {
 		await oauth(context, outcome);
 		await page.goto('/');
-		await page.getByLabel('Handle or DID').fill(did);
-		await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+		await submitSignIn(page, did);
 		await expect(page.getByRole('alert')).toContainText(
 			outcome === 'denied'
 				? 'cancelled'
