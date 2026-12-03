@@ -2,15 +2,20 @@
 // in this process, on free local ports, with throwaway accounts. Nothing leaves the machine.
 //
 // Evidence this gives: the real server's com.atproto.space.* handlers, STAR archives, commit
-// digests, blob attachment and member lists. Evidence it does NOT give: OAuth. Requests use
-// the test accounts' session tokens, which carry no scopes, so `space:` grants are not checked.
+// digests, blob attachment and member lists; and, in the "grants" steps, the server's own
+// permission checks against the scopes `spaceScopes()` builds.
+// Evidence it does NOT give: a real OAuth flow. Most steps use the test accounts' session
+// tokens, which carry no scopes. The "grants" steps replace only the server's token
+// verification (as the PDS's own test suite does) and say which scopes the token carries:
+// no consent screen, no token issuance, no DPoP, no lexicon resolution.
 import assert from 'node:assert/strict';
 import 'fake-indexeddb/auto';
 import { IDBFactory } from 'fake-indexeddb';
 import { Client } from '@atcute/client';
 import * as v from '@atcute/lexicons/validations';
 import { TestNetworkNoAppView } from '@atproto/dev-env';
-import { openSpaces } from 'local-atproto';
+import { SpacePermission } from '@atproto/oauth-scopes';
+import { openSpaces, spaceScopes } from 'local-atproto';
 
 const SPACE_TYPE = 'com.example.page';
 const NOTE = 'com.example.note';
@@ -280,6 +285,162 @@ try {
 		await members.remove([bob.did]);
 		assert.deepEqual(await members.list(), []);
 	});
+
+	await step('a write goes out on its own, touching only its space (push pass)', async () => {
+		globalThis.indexedDB = devices.get('a');
+		const live = await openSpaces({
+			did: alice.did,
+			spaceType: SPACE_TYPE,
+			syncDelay: 20,
+			syncInterval: 3_600_000
+		});
+		opened.push(live);
+		await live.connect(alice);
+		const settled = async () => {
+			const start = Date.now();
+			while (live.getSyncState().pendingCount || live.getSyncState().status !== 'idle') {
+				assert.ok(Date.now() - start < 10_000, JSON.stringify(live.getSyncState()));
+				await new Promise((resolve) => setTimeout(resolve, 10));
+			}
+		};
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		await settled();
+		const notes = live.collection(schema);
+		// A space with no record yet: the account has no repo in it.
+		await live.createSpace({ key: 'page-4' });
+		await settled();
+		reset();
+		await notes.put('page-4', 'self', note('first record'));
+		await settled();
+		assert.deepEqual(log, ['com.atproto.space.getLatestCommit', 'com.atproto.space.putRecord']);
+		reset();
+		await notes.put('page-4', 'self', note('second version'));
+		await settled();
+		assert.deepEqual(log, ['com.atproto.space.getLatestCommit', 'com.atproto.space.putRecord']);
+		assert.equal(live.getSyncState().errorSpaces, 0);
+		reset();
+		await live.sync();
+		assert.deepEqual(log, ['com.atproto.space.listSpaces']);
+		await live.close();
+	});
+
+	// ---- grants ----
+	const verifier = pds.ctx.authVerifier.oauthVerifier;
+	const verify = verifier.authenticateRequest;
+	/** A client whose requests the server treats as an OAuth token with these scopes. */
+	const granted = (user, scopes) => {
+		// At token issuance the server resolves `authority=self` to the account.
+		const scope = scopes
+			.map(
+				(value) =>
+					SpacePermission.fromString(value)?.withResolvedAuthority(user.did).toString() ?? value
+			)
+			.join(' ');
+		verifier.authenticateRequest = async () => ({ sub: user.did, scope });
+		return {
+			did: user.did,
+			client: new Client({
+				handler: async (pathname, init) => {
+					const headers = new Headers(init.headers);
+					headers.set('authorization', 'DPoP local-test-token');
+					return fetch(new URL(pathname, pds.url), { ...init, headers });
+				}
+			})
+		};
+	};
+	const options = { spaceType: SPACE_TYPE, collections: [NOTE], blobs: ['image/*'] };
+	try {
+		await step(
+			'grants: the scopes from spaceScopes() cover everything owner-only sync does',
+			async () => {
+				const user = granted(await account('scoped'), spaceScopes(options));
+				const one = await open('scoped-a', user);
+				opened.push(one);
+				const notes = one.collection(schema);
+				const picture = await one.blobs.add(png);
+				await one.batch([
+					{ type: 'create-space', key: 'g1' },
+					notes.putOp('g1', 'self', { ...note('granted'), image: picture }),
+					{ type: 'create-space', key: 'g2' },
+					notes.putOp('g2', 'self', note('second'))
+				]);
+				await one.sync();
+				assert.equal(one.getSyncState().pendingCount, 0);
+				assert.equal(one.getSyncState().errorSpaces, 0);
+				const two = await open('scoped-b', user);
+				opened.push(two);
+				assert.equal((await two.collection(schema).list()).length, 2);
+				const ref = (await two.collection(schema).get('g1', 'self')).value.image;
+				assert.equal((await two.blobs.get(ref, { space: 'g1' })).size, png.size);
+				await notes.put('g1', 'self', note('updated'));
+				await notes.put('g2', 'extra', note('extra'));
+				await one.sync();
+				await notes.delete('g2', 'extra');
+				await one.deleteSpace('g1');
+				await one.sync();
+				assert.equal(one.getSyncState().pendingCount, 0);
+				await two.sync();
+				assert.deepEqual(
+					(await two.spaces()).map((s) => s.key),
+					['g2']
+				);
+				// Listing members is a read; changing them needs manage=update, which was not asked for.
+				assert.deepEqual(await one.members('g2').list(), []);
+				await assert.rejects(
+					one.members('g2').put([{ did: bob.did, read: true, write: false }]),
+					(error) => error.code === 'permission-required'
+				);
+			}
+		);
+		await step('grants: manage=update allows member changes', async () => {
+			const user = granted(
+				await account('sharer'),
+				spaceScopes({ ...options, manage: ['create', 'update', 'delete'] })
+			);
+			const one = await open('sharer-a', user);
+			opened.push(one);
+			await one.createSpace({ key: 's1' });
+			await one.sync();
+			await one.members('s1').put([{ did: bob.did, read: true, write: true }]);
+			assert.deepEqual(await one.members('s1').list(), [{ did: bob.did, read: true, write: true }]);
+		});
+		await step(
+			'grants: a missing permission stops sync with permission-required and keeps the work',
+			async () => {
+				const user = granted(await account('narrow'), [
+					'atproto',
+					`space:${SPACE_TYPE}?action=read_self`
+				]);
+				const one = await open('narrow-a', user);
+				opened.push(one);
+				await one.batch([
+					{ type: 'create-space', key: 'n1' },
+					one.collection(schema).putOp('n1', 'self', note('kept'))
+				]);
+				await assert.rejects(one.sync(), (error) => error.code === 'permission-required');
+				assert.equal(one.getSyncState().error.code, 'permission-required');
+				assert.equal(one.getSyncState().pendingCount, 2);
+				assert.equal((await one.collection(schema).get('n1', 'self')).value.text, 'kept');
+			}
+		);
+		await step('grants: a blob type that was not granted is refused', async () => {
+			const user = granted(
+				await account('noblob'),
+				spaceScopes({ ...options, blobs: ['application/pdf'] })
+			);
+			const one = await open('noblob-a', user);
+			opened.push(one);
+			const picture = await one.blobs.add(png);
+			await one.batch([
+				{ type: 'create-space', key: 'b1' },
+				one.collection(schema).putOp('b1', 'self', { ...note('image'), image: picture })
+			]);
+			await assert.rejects(one.sync(), (error) => error.code === 'permission-required');
+			assert.equal(one.getSyncState().pendingCount, 1); // the space exists now; the record waits
+		});
+	} finally {
+		verifier.authenticateRequest = verify;
+	}
 
 	for (const n of [1, 50, 500]) {
 		await step(`${n} spaces: request counts`, async () => {

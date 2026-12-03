@@ -642,14 +642,18 @@ export class Storage {
 			if (!current) return;
 			if (current.revision === sent.revision) {
 				if (sent.deleted) await records.delete(key);
-				else
+				else {
+					// The revision is the editor's compare-and-set token: it moves only when the
+					// value does (here: when the server stored a blob under another MIME type).
+					const changed = value !== undefined && !equalRecords(value, current.value);
 					await records.put({
 						...current,
 						value: value ?? current.value,
 						cid: cid!,
 						dirty: 0,
-						revision: ++meta.sequence
+						revision: changed ? ++meta.sequence : current.revision
 					});
+				}
 			} else if (cid === undefined) {
 				const { cid: _cid, ...rest } = current;
 				if (current.deleted) await records.delete(key);

@@ -11,7 +11,8 @@
 		"@atproto/dev-env": "0.7.29",
 		"fake-indexeddb": "^6.2.5",
 		"local-atproto": "link:../../packages/core",
-		"@atcute/lexicons": "^2.1.1"
+		"@atcute/lexicons": "^2.1.1",
+		"@atproto/oauth-scopes": "0.6.0"
 	},
 	"packageManager": "pnpm@12.18.0"
 }

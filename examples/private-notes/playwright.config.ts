@@ -21,7 +21,8 @@ export default defineConfig({
 		{ name: 'webkit', use: { ...devices['Desktop Safari'] } }
 	],
 	webServer: {
-		command: `pnpm dev --host 127.0.0.1 --port ${port}`,
+		// --force: Vite caches the pre-bundled workspace packages and would serve a stale build.
+		command: `pnpm dev --force --host 127.0.0.1 --port ${port}`,
 		url: `http://127.0.0.1:${port}`,
 		reuseExistingServer: false,
 		timeout: 120_000

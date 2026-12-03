@@ -175,6 +175,9 @@ importers:
       '@atproto/dev-env':
         specifier: 0.7.29
         version: 0.7.29(@opentelemetry/api@1.10.0)(debug@4.4.3)
+      '@atproto/oauth-scopes':
+        specifier: 0.6.0
+        version: 0.6.0
       fake-indexeddb:
         specifier: ^6.2.5
         version: 6.2.8

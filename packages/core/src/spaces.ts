@@ -637,11 +637,11 @@ export class Spaces {
 		);
 		(this.#pushTimer as { unref?: () => void }).unref?.();
 	}
-	#timer(kind: PassKind, delay: number) {
+	#timer(kind: PassKind, delay: number, fresh = 0) {
 		clearTimeout(this.#retryTimer);
 		this.#retryTimer = setTimeout(() => {
 			this.#retryTimer = undefined;
-			void this.#auto(kind);
+			void this.#auto(kind, fresh);
 		}, delay);
 		(this.#retryTimer as { unref?: () => void }).unref?.();
 	}
@@ -725,7 +725,7 @@ export class Spaces {
 		let acquired = false,
 			leaseLost = false,
 			heartbeat: ReturnType<typeof setInterval> | undefined,
-			unlock: (() => void) | undefined;
+			unlock: (() => Promise<void>) | undefined;
 		const active = () => {
 			if (leaseLost) throw new SpacesError('busy', 'The synchronization lease was lost.');
 			if (signal.aborted || this.#closed || this.#connection !== connection)
@@ -834,10 +834,10 @@ export class Spaces {
 				? new SpacesError('busy', 'The synchronization lease was lost.')
 				: toError(cause);
 			if (error.code === 'busy') {
-				// Another tab is doing the work. Look again shortly; this is not a failure.
+				// Another tab is doing the work; this is not a failure. Look again shortly, and
+				// skip the listing if that tab completed one in the meantime.
 				this.#setStatus('idle');
-				if (!explicit) this.#want ??= kind;
-				this.#retryAt = Date.now() + 5000;
+				this.#timer(kind, 5000, 15_000);
 			} else {
 				this.#failures++;
 				const backoff = Math.min(5000 * 2 ** (this.#failures - 1), 10 * 60 * 1000);
@@ -852,7 +852,8 @@ export class Spaces {
 			clearInterval(heartbeat);
 			connection.controller.signal.removeEventListener('abort', abort);
 			if (acquired) await this.#storage.lease(owner, true).catch(() => {});
-			unlock?.();
+			// Wait until the lock is really free, so the next pass of this tab cannot find it held.
+			await unlock?.();
 		}
 	}
 	/** Bring one space in line with the server: delete or create it, pull if it moved, then push. */
@@ -1104,19 +1105,27 @@ export class SpaceCollection<S extends RecordSchema> {
 const guards = new WeakMap<BatchOperation, (previous: RecordRow) => void>();
 
 /** A release function, `false` when another context holds the lock, `undefined` without Web Locks. */
-async function webLock(name: string): Promise<(() => void) | false | undefined> {
+async function webLock(name: string): Promise<(() => Promise<void>) | false | undefined> {
 	const locks = typeof navigator === 'undefined' ? undefined : navigator.locks;
 	if (!locks?.request) return undefined;
 	return new Promise((resolve) => {
-		locks
+		const released = locks
 			.request(`${name}:sync`, { ifAvailable: true }, (lock) => {
 				if (!lock) {
 					resolve(false);
 					return;
 				}
-				return new Promise<void>((release) => resolve(release));
+				return new Promise<void>((release) =>
+					resolve(() => {
+						release();
+						return released;
+					})
+				);
 			})
-			.catch(() => resolve(undefined));
+			.then(
+				() => {},
+				() => resolve(undefined)
+			);
 	});
 }
 function toError(cause: unknown): SpacesError {

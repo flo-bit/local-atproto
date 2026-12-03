@@ -1,38 +1,41 @@
 # local-atproto
 
-Owner-bound, local-first private ATProto records in the browser. Typed local CRUD, content-addressed blobs, and automatic personalspace sync—nothing public and no anonymous/adoption mode.
+Local-first private ATProto records in the browser: any number of spaces of one app-defined type per account, each with a member-list policy, saved in IndexedDB first and synced to the account's server.
 
 ```ts
-import { openPersonalData } from 'local-atproto';
+import { openSpaces, spaceScopes } from 'local-atproto';
 import { ComExampleNote } from './lexicons';
 
-const data = await openPersonalData({ did, spaceType: 'com.example.notes.personal' });
+const data = await openSpaces({ did, spaceType: 'com.example.notes.page' });
 await data.connect({ did, client }); // authenticated atcute client from your OAuth integration
 
 const notes = data.collection(ComExampleNote.mainSchema);
-const id = await notes.create({ title: 'Shopping', text: 'Coffee' });
-const entry = await notes.get(id);
-if (entry?.valid) {
-	await notes.put(
-		id,
-		{ ...entry.value, text: 'Coffee, milk' },
-		{ expectedRevision: entry.revision }
-	);
-}
+const key = crypto.randomUUID();
+await data.batch([
+	{ type: 'create-space', key }, // one space per note
+	notes.putOp(key, 'self', { title: 'Shopping', text: 'Coffee' })
+]);
 
-await data.disconnect(); // stays locally editable, same immutable owner
-await data.close(); // terminal; retains the database
+await notes.list(); // every note in every space, one local read
+await notes.put(key, 'self', { title: 'Shopping', text: 'Coffee, milk' });
+await data.conflicts.list(); // local versions that lost to a server change
+data.getSyncState(); // status, pending counts, errors
+
+spaceScopes({ spaceType: 'com.example.notes.page', collections: ['com.example.note'] });
+// the exact OAuth scopes to request
 ```
 
-The core never performs OAuth or stores credentials. Account selection/logout is the app's responsibility; use `@svelte-atproto/local` for the small browser-OAuth lifecycle integration.
+- One dataset per account and space type; spaces are created with `com.atproto.memberspace.policy` and no members.
+- Typed records from generated atcute schemas, keyed by space, author, collection and record key.
+- Offline writes, space creation and deletion; pending work survives reloads and sign-out.
+- Sync lists the account's spaces with their commit digests and fetches only the ones that changed: one request per 100 spaces when nothing changed.
+- Last server write wins per record; the local loser is kept as a conflict copy.
+- Content-addressed blob cache with final CIDs before upload.
+- Owner-only for now. Member lists can be read and changed; reading other members' writes is not implemented.
+- `local-atproto/testing` exports an in-memory server for tests.
 
-- One DID + app `spaceType` per database, fixed `skey: main`.
-- Generated atcute schemas, local revision/CAS, and invalid remote-record retention.
-- Offline local records/blobs and durable pending puts/deletes.
-- Owner-only `com.atproto.personalspace.policy`, full verified repo snapshots, record-level server LWW.
-- Fenced cross-tab leases, revision-aware acknowledgements, abort/drain on disconnect/close.
-- No public repo writes, compatibility adapters, field merges, or exactly-once promise.
+The core never performs OAuth or stores credentials. Use `@svelte-atproto/local` for Svelte stores and the browser sign-in lifecycle.
 
-Experimental October 29, 2026 Spaces alpha; packages are pre-1.0 and not yet published. Installation needs the documented application-root `@atproto/lex-data` override while upstream packaging is broken. Real scoped browser OAuth/live reset verification remains outstanding.
+Built on `@atproto/space` 0.1.0. Pre-1.0 and not published yet. Tested against mocks in three browser engines and against the reference PDS in-process; not yet against a production PDS with real OAuth.
 
-See the [complete guide](https://github.com/flo-bit/local-atproto/blob/main/PERSONAL_DATA.md) for API, permissions, limits, privacy, and deployment prerequisites. Retained IndexedDB is unencrypted; normal logout is not secure erasure.
+See the [guide](https://github.com/flo-bit/local-atproto/blob/main/GUIDE.md) for the API, the sync and conflict model, what an app must publish, and the limits. Local data is unencrypted, and sign-out is not erasure.

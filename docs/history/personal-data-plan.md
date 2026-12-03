@@ -1,6 +1,6 @@
 # Private, local-first records — implementation plan
 
-**Status: private-only reset implemented and automated checks passing; live scoped OAuth/PDS verification outstanding.** This records the design and implementation checklist. Current API/guarantees are in [PERSONAL_DATA.md](./PERSONAL_DATA.md). It replaces the [historical publication plan](./docs/history/publication-plan.md).
+**Historical.** This was the plan for the owner-only personal-space design (October 2026, one `com.atproto.personalspace.policy` space per account and app, October 29 alpha). It was replaced on December 3, 2026 by many member-list spaces per account on `@atproto/space` 0.1.0; the current design is in the [guide](../../GUIDE.md). Links below to `PERSONAL_DATA.md` refer to the guide of that time. The earlier public-outbox plan is the [publication plan](./publication-plan.md).
 
 ## 1. The one thing this package does
 

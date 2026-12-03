@@ -1,64 +1,69 @@
 # @svelte-atproto/local
 
-Thin Svelte stores and one browser-OAuth lifecycle helper for private `local-atproto` data. Requires Svelte 5 and `@svelte-atproto/oauth` 0.4.1 or later compatible 0.4.x.
+Svelte stores and a browser sign-in lifecycle for [`local-atproto`](https://github.com/flo-bit/local-atproto) datasets. Needs Svelte 5 and `@svelte-atproto/oauth` 0.6.
 
 ```ts
 import { createAtprotoBrowserAuth } from '@svelte-atproto/oauth/browser';
-import { createPersonalDataSession } from '@svelte-atproto/local';
+import { createSpacesSession } from '@svelte-atproto/local';
+import { spaceScopes } from 'local-atproto';
 
+const spaceType = 'com.example.notes.page';
 export const auth = createAtprotoBrowserAuth({
 	origin: 'https://notes.example',
-	scope: [
-		'atproto',
-		'space:com.example.notes.personal?authority=self&skey=main&collection=com.example.note&action=read_self&action=create&action=update&action=delete&manage=create'
-	]
+	scope: spaceScopes({ spaceType, collections: ['com.example.note'] })
 });
-export const session = createPersonalDataSession({
-	auth,
-	spaceType: 'com.example.notes.personal'
-});
+export const session = createSpacesSession({ auth, spaceType });
 ```
 
-Call `session.init()` on mount. It owns `auth.init()`; do not initialize auth separately. Import/factory creation is SSR-safe. `init()` is idempotent in the browser.
+Call `session.init()` on mount. It owns `auth.init()`; do not initialize auth separately. Creating the session is SSR-safe, and `init()` is idempotent in the browser. `syncDelay` and `syncInterval` are passed on to `openSpaces`.
 
-Browser OAuth requires a secure context and Web Locks. For full TypeScript checking of the OAuth SDK declarations without `skipLibCheck`, include the ES2024 library types (`PromiseWithResolvers`), alongside DOM types.
+Browser OAuth needs a secure context and Web Locks. To typecheck the OAuth SDK's declarations without `skipLibCheck`, include ES2024 library types alongside DOM.
 
-The session is readable:
+The session is a readable store:
 
-- `signed-out`: no active data; optional `error` reports failed remote logout after local sign-out.
-- `opening`: switching/opening the account's database; old values must not be shown.
-- `ready`: `data` is the immutable owner-bound instance, usable locally even without valid auth.
-- `error`: local opening/initialization failed; `error` is available.
-- `closed`: helper was torn down and cannot be reused.
+- `signed-out`: no data is open. `error` is set when remote sign-out failed after the local one.
+- `opening`: the account's dataset is being opened; show nothing from the previous one.
+- `ready`: `data` is the account's `Spaces` instance. It works locally also without a valid sign-in.
+- `error`: opening failed.
+- `closed`: the session was torn down.
 
-Render the editor in `{#key $session.data}` when ready. Create stores against that instance:
+Render the app inside `{#key $session.data}` and create stores against that instance:
 
 ```ts
-import { collectionStore, recordStore, syncStore } from '@svelte-atproto/local';
+import {
+	collectionStore,
+	recordStore,
+	spacesStore,
+	conflictsStore,
+	syncStore
+} from '@svelte-atproto/local';
+
 const notes = data.collection(ComExampleNote.mainSchema);
-const list = collectionStore(notes); // { loading, data: entries[], error? }
-const one = recordStore(notes, id); // { loading, data: entry | undefined, error? }
-const sync = syncStore(data); // status, pendingCount, lastSyncedAt?, error?
+const all = collectionStore(notes); // every record of the collection, in all spaces
+const inOne = collectionStore(notes, { space: key });
+const one = recordStore(notes, key, 'self');
+const spaces = spacesStore(data); // SpaceInfo[] with pending and error state
+const copies = conflictsStore(data, { space: key }); // conflict copies, all or one space's
+const sync = syncStore(data); // status, pending counts, errors
 ```
 
-Query stores clear on close/resubscription and suppress stale async results. They do not manage accounts or implement a second sync engine.
+The query stores hold `{ loading, data, error? }`. They reload when a space they cover changes, in this tab, another tab, or through sync; a store scoped to one space ignores the others. They empty themselves when the dataset closes and drop late results.
 
-## Offline and logout
+## Sign-in, offline, sign-out
 
-The integration remembers only an authenticated DID and active/signed-out selection in its own app-scoped localStorage marker. It never reads OAuth SDK storage or persists clients/tokens. No anonymous dataset is opened before the first authenticated selection.
+The session remembers only the account's DID and whether it is signed in, in its own localStorage entry per app and space type. It never reads the OAuth SDK's storage and holds no tokens. No dataset is opened before the first successful sign-in.
 
-A failed/expired OAuth restoration keeps remembered data locally usable. `isLoggedIn === false` is **not** treated as explicit logout. A new authenticated DID closes the previous instance and opens its separate database. Selection changes and explicit logout propagate to other tabs.
+A sign-in that could not be restored (offline, expired) keeps the remembered account's data open and editable; `isLoggedIn === false` is not treated as sign-out. Another account signing in closes the previous dataset and opens its own. Both propagate to other tabs.
 
 ```ts
-await flushEditorBuffers(); // your responsibility; keep editor open if this fails
-await session.logout(); // hide/close data, retain DB/pending changes, delegate OAuth logout
+await flushEditorBuffers(); // yours to do; stay on the page if it fails
+await session.logout(); // hide and close the data, keep it and its pending changes, then OAuth logout
 
-// On component teardown, instead:
-await session.close(); // release resources without forgetting the active selection
+await session.close(); // on teardown: release resources, stay signed in
 ```
 
-Use `session.logout()`, not raw `auth.logout()`, for every app sign-out. A signed-out selection prevents automatic cached-data reopening on reload, even if a stale OAuth session remains. A fresh successful authorization callback can reopen it. Failed remote revocation does not undo local sign-out.
+Use `session.logout()` for every sign-out, not `auth.logout()`. After it, a reload does not reopen the data even if an old OAuth session is still around; a fresh sign-in does. A failed remote revocation does not undo the local sign-out.
 
-OAuth, permission requests, refresh, DPoP and revocation remain in the existing auth package. No general provider adapter framework is included. The core can also be used without Svelte or this helper.
+Login, permission requests, refresh, DPoP and revocation stay in `@svelte-atproto/oauth`. The session uses the active account only; it is not an account switcher.
 
-See the [private-data guide](https://github.com/flo-bit/local-atproto/blob/main/PERSONAL_DATA.md) for the experimental protocol, required consumer override, actual Spaces scopes, LWW semantics, and security limits. Local data is unencrypted, and logout does not erase it. Real scoped live browser OAuth remains unverified.
+See the [guide](https://github.com/flo-bit/local-atproto/blob/main/GUIDE.md) for the data API, scopes, the conflict model and the limits. Local data is unencrypted and sign-out does not erase it. Not yet verified against a production server with real OAuth.

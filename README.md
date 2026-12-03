@@ -1,63 +1,68 @@
 # local-atproto
 
-Private ATProto records, saved locally and synchronized through an owner-only personalspace.
+Private ATProto records in the browser, saved locally first and synced to the account's Spaces: any number of spaces of one app-defined type per account, each with a member-list policy.
 
-Sign in once, then keep reading and editing offline. Each account has its own IndexedDB database. Signing out hides the data without deleting pending changes.
+The shape it is built for: **one space per document** (a page, a note, a board). A document is private because its space has no members, and sharing it later means adding members to that one space. Nothing moves and no policy changes.
 
 ## Packages
 
-- [`local-atproto`](./packages/core/README.md): framework-neutral typed CRUD, blobs, and private Spaces sync.
-- [`@svelte-atproto/local`](./packages/svelte/README.md): query/status stores and a small integration with `@svelte-atproto/oauth/browser`.
-- [`Private Notes`](./examples/private-notes/README.md): a text-only SvelteKit example with autosaving, offline editing, and retained caches on logout.
+- [`local-atproto`](./packages/core/README.md): framework-neutral dataset, typed records, blobs, conflict copies, sync, and the OAuth scope helper.
+- [`@svelte-atproto/local`](./packages/svelte/README.md): Svelte stores and a small integration with `@svelte-atproto/oauth/browser`.
+- [`Private Notes`](./examples/private-notes/README.md): a text-only SvelteKit example, one space per note.
 
 ```ts
-import { openPersonalData } from 'local-atproto';
+import { openSpaces, spaceScopes } from 'local-atproto';
 import { ComExampleNote } from './lexicons';
 
-const data = await openPersonalData({
-	did: user.did,
-	spaceType: 'com.example.notes.personal'
-});
+const data = await openSpaces({ did: user.did, spaceType: 'com.example.notes.page' });
 await data.connect({ did: user.did, client: user.client });
 
 const notes = data.collection(ComExampleNote.mainSchema);
-await notes.create({ title: 'Shopping', text: 'Coffee' }); // durably saved locally
-// Connected foreground instances sync automatically.
+const key = crypto.randomUUID();
+await data.batch([
+	{ type: 'create-space', key },
+	notes.putOp(key, 'self', { title: 'Shopping', text: 'Coffee' })
+]); // saved in IndexedDB; the space and record reach the server at the next sync
+
+const all = await notes.list(); // every note in every space, one local read
 ```
 
-The DID and app space type are immutable. The space key is always `main`. A previously authenticated app may reopen the same database offline without credentials. OAuth itself stays in the auth package; the core never stores tokens.
+The [guide](./GUIDE.md) has the whole API, the sync and conflict model, what an app must publish, and the limits.
 
-There is no anonymous/adoption model, public publication API, memberspace compatibility, or account switching inside a dataset. This is a pre-1.0 API/storage reset: prototype databases and spaces are not migrated.
+## Status
 
-## Experimental protocol
+Not published to npm, pre-1.0, no git remote. Built on the released `@atproto/space` **0.1.0** (November 30, 2026); no dependency overrides are needed.
 
-Targets the October 29, 2026 Spaces alpha, **not a released standard**. Requires `com.atproto.space` endpoints and `com.atproto.personalspace.policy`. It never falls back to public repository writes.
+What has been run, and what it shows:
 
-Repo parsing/completeness verification uses the published `@atproto/space` reference package. atcute handles XRPC, schemas, and OAuth integration. A broken upstream alpha dependency currently requires an application-root package override; see the [guide](./PERSONAL_DATA.md#installation).
-
-Automated tests cover mocked OAuth/PDS behavior in Chromium, Firefox, and WebKit. **The reset's live PDS flow and real scoped browser OAuth have not been verified.** The opt-in session-token smoke test is not OAuth verification.
+| Evidence                                                                     | What ran                                                                                                                                                                                                | What it does not show                                                                                            |
+| ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| Unit tests (Node, fake IndexedDB)                                            | The library against an in-memory server that writes archives and digests with the reference `@atproto/space` code                                                                                       | Anything about a real server                                                                                     |
+| Browser tests (Chromium, Firefox, WebKit)                                    | Real IndexedDB, BroadcastChannel, Web Locks and the reference archive reader in each engine; the example app; a real browser OAuth SDK round trip against scripted HTTP                                 | A real authorization server or PDS                                                                               |
+| Reference PDS, in-process ([`integration/pds`](./integration/pds/README.md)) | The released `@atproto/pds` 0.6.1 on local ports with throwaway accounts: every request the library makes, request counts, and the server's permission checks against the scopes `spaceScopes()` builds | A real OAuth flow: token verification is replaced and tokens are not issued by the server. No lexicon resolution |
+| A production PDS, real OAuth                                                 | **Not run.** Needs published lexicons and a test account                                                                                                                                                |                                                                                                                  |
 
 ## Guarantees and limits
 
-- Successful local writes have committed to IndexedDB, not necessarily to the server.
-- Record-level last-server-write-wins; no field merges or exactly-once guarantee.
-- Pending writes survive network/auth failures, disconnects, reloads, and normal logout.
-- Attachments are cached locally when added/downloaded; remote attachments download lazily.
-- Local data is unencrypted. Logout is not secure erasure, and browser eviction can destroy unsynced work.
-- Offline data access does not provide an offline-loadable app shell or closed-tab background sync.
-
-See [the API and lifecycle guide](./PERSONAL_DATA.md), [implementation plan](./PLAN.md), and [development history](./DEVLOG.md).
+- A resolved write is in IndexedDB, not necessarily on the server.
+- Last server write wins per record. The losing local version is kept as a conflict copy. No field merges, no CRDT, no exactly-once delivery.
+- Pending writes, space creations and deletions survive reloads, network loss, expired sign-ins and sign-out.
+- Owner-only for now: the dataset reads and writes the account's own records in spaces it owns. Member lists can be read and changed; reading what other members write is not implemented (see the guide).
+- Private means access-controlled by the server, not end-to-end encrypted. IndexedDB is unencrypted, sign-out is not erasure, and the browser can evict unsynced work.
+- No service worker: nothing syncs after the tab closes, and the app shell is not cached for offline starts.
 
 ## Development
 
 ```sh
 pnpm install
 pnpm check
-pnpm test:run
+pnpm test:run     # unit tests, then the browser suites (port 4173, or E2E_PORT)
 pnpm build
-pnpm dev # Private Notes at http://127.0.0.1:5173
+pnpm dev          # Private Notes at http://127.0.0.1:5173
 ```
 
-Install browser engines with `pnpm --filter private-notes exec playwright install chromium firefox webkit`.
+Browser engines: `pnpm --filter private-notes exec playwright install chromium firefox webkit`. The run against the reference PDS is separate; see [`integration/pds`](./integration/pds/README.md).
+
+History: [DEVLOG.md](./DEVLOG.md) and [`docs/history`](./docs/history), including the earlier personal-space design this replaced.
 
 MIT licensed.

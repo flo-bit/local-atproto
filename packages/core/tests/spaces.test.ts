@@ -153,9 +153,9 @@ describe('sync', () => {
 		const notes = a.collection(schema);
 		await a.batch([
 			{ type: 'create-space', key: 'p1' },
-			notes.putOp('p1', 'self', note('First')),
 			{ type: 'create-space', key: 'p2' }
 		]);
+		const saved = await notes.put('p1', 'self', note('First'));
 		await a.connect({ did: ALICE, client: pds.client(ALICE) });
 		await a.sync();
 		expect(pds.spaces.get(uri('p1'))?.policy).toEqual({ $type: 'com.atproto.memberspace.policy' });
@@ -170,6 +170,8 @@ describe('sync', () => {
 		expect((await a.spaces()).map((s) => s.state)).toEqual(['synced', 'synced']);
 		const entry = await notes.get('p1', 'self');
 		expect(entry).toMatchObject({ pending: false });
+		// Being acknowledged does not move the revision an editor holds.
+		expect(entry?.revision).toBe(saved.revision);
 		expect(entry?.cid).toMatch(/^bafyrei/);
 
 		const b = await connected('b', pds);
