@@ -67,4 +67,4 @@ Use `session.logout()` for every sign-out, not `auth.logout()`. After it, a relo
 
 Login, permission requests, refresh, DPoP and revocation stay in `@svelte-atproto/oauth`. The session uses the active account only; it is not an account switcher.
 
-See the [guide](https://github.com/flo-bit/local-atproto/blob/main/GUIDE.md) for the data API, scopes, the conflict model and the limits. Local data is unencrypted and sign-out does not erase it. Not yet verified against a production server with real OAuth.
+See the [guide](https://github.com/flo-bit/local-atproto/blob/main/GUIDE.md) for the data API, scopes, the conflict model and the limits. Local data is unencrypted and sign-out does not erase it. Verified with real sign-in against a local PDS; not yet against a production server.

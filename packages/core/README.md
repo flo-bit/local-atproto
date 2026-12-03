@@ -36,6 +36,6 @@ spaceScopes({ spaceType: 'com.example.notes.page', collections: ['com.example.no
 
 The core never performs OAuth or stores credentials. Use `@svelte-atproto/local` for Svelte stores and the browser sign-in lifecycle.
 
-Built on `@atproto/space` 0.1.0. Pre-1.0 and not published yet. Tested against mocks in three browser engines and against the reference PDS in-process; not yet against a production PDS with real OAuth.
+Built on `@atproto/space` 0.1.0. Pre-1.0 and not published yet. Tested against mocks in three browser engines, against the reference PDS in-process, and with real sign-in against a PDS in Docker; not yet against a production PDS.
 
 See the [guide](https://github.com/flo-bit/local-atproto/blob/main/GUIDE.md) for the API, the sync and conflict model, what an app must publish, and the limits. Local data is unencrypted, and sign-out is not erasure.

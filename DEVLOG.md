@@ -197,3 +197,11 @@ Review of `ff0c2f8..ec6f283` (findings in `~/0-agents/handoffs/2026-12-03-atmo-n
 - The `@atcute/cbor` bug is rolldown 1.2.3 only, for every ASCII string of 1 to 1023 characters, in dev and production builds (the review's finding; my earlier description was too narrow). Moved to Vite 8.4.1 and tsdown 0.23 (rolldown 1.3.4); the reference codec stays.
 - Request counts changed: a new device costs `getSpace` per space (1006 for 500), a full pass with an edit waiting costs three requests.
 - Browser suite: the "storage fails" test stubbed IndexedDB before the note it edits existed; it now waits for the editor. Two workers by default. The sign-in tests timed out while the machine's load average was above 100 from other work; they pass at normal load.
+
+## 2026-12-03: real sign-in against a local PDS
+
+- `integration/snowglobe`: Private Notes, unmodified, against `ghcr.io/bluesky-social/pds@sha256:56a2…2f93` (`@atproto/pds` 0.6.0, `@atproto/space` 0.1.0) on a disposable Snowglobe 0.6 network, driven through the PDS's sign-in and consent pages in Chrome. Snowglobe 0.6 runs the release image as it is.
+- It takes a free HTTPS port and tells Chrome where the network's names are, so port 443, `tailscale serve` and other networks are not involved. Tailscale was not touched by this work.
+- Passed: sign-in with the `spaceScopes()` grants (consent shows "Note spaces you own: Read own data, Write, Manage"), three notes as member-list spaces, an image, non-disclosure through public endpoints and to a second account, sign-out and back, a second device, a conflict copy taken back, a deleted note.
+- First attempt failed on the test's own assumption (a "Retry" button after coming back online: the dataset had already retried by itself). No library change came out of the run.
+- The example gained one optional image per note so the blob path is exercised by a real app.

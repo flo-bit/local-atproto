@@ -1,0 +1,4 @@
+# A standalone project: Snowglobe and its patch stay out of the library workspace.
+packages: []
+patchedDependencies:
+  '@openmeet/snowglobe@0.6.0': patches/@openmeet__snowglobe@0.6.0.patch

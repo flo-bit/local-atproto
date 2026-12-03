@@ -1,0 +1,39 @@
+# A local-only network for one run of integration/snowglobe: one PDS, a private PLC directory.
+# `node run.mjs` copies this under a random name with its own state and removes it afterwards.
+globe: localatproto
+
+pds:
+  # The released PDS: @atproto/pds 0.6.0 with @atproto/space 0.1.0 (image of November 30, 2026).
+  # Pinned by digest. arm64 and amd64.
+  - name: owner
+    image: ghcr.io/bluesky-social/pds@sha256:56a265473c54e76aa69902f73a6ec6eb44d90b49a40526a725bcf69ec3e22f93
+
+services:
+  relay: false
+  jetstream: false
+  slingshot: false
+  pdsls: false
+  cdn: false
+
+# The example's record lexicon and space declaration, published to this network's own
+# authority only. Sign-in resolves the space declaration, also on a local network.
+lexicons:
+  authority: owner
+  publish: ../../examples/private-notes/lexicons
+
+# Real accounts on this private PDS, with generated passwords that exist only for the run.
+accounts:
+  - alice@owner
+  - bob@owner
+
+apps:
+  - name: tests
+    env:
+      NOTES_ALICE_DID: ${accounts.alice.did}
+      NOTES_ALICE_HANDLE: ${accounts.alice.handle}
+      NOTES_ALICE_PASSWORD: ${accounts.alice.password}
+      NOTES_BOB_DID: ${accounts.bob.did}
+      NOTES_BOB_PASSWORD: ${accounts.bob.password}
+      NOTES_PDS: ${pds.owner.url}
+      NOTES_PLC: ${services.plc.url}
+      NOTES_DOMAIN: ${domain}

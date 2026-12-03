@@ -24,4 +24,4 @@ This folder is deliberately not part of the workspace, so the library does not c
 
 ## What it does not show
 
-A real OAuth flow. No consent screen, no token issuance, no DPoP, and no resolution of the app's space declaration. Most steps use session tokens, which carry no scopes at all. That needs a browser, published lexicons and a real or Snowglobe PDS: see "Verification against a real server" in the [guide](../../GUIDE.md).
+A real OAuth flow. No consent screen, no token issuance, no DPoP, and no resolution of the app's space declaration. Most steps use session tokens, which carry no scopes at all. That is what [`integration/snowglobe`](../snowglobe/README.md) runs.

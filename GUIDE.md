@@ -423,17 +423,19 @@ What the suites cover:
 - `packages/svelte/tests`: the stores and the session lifecycle (first sign-in, offline reopening, expiry, sign-out across tabs, account switches).
 - `examples/private-notes/e2e` (Chromium, Firefox, WebKit): real IndexedDB, BroadcastChannel and Web Locks; the reference archive reader in each engine; the editor creating one member-list space per note; a conflict taken back in the UI; and a round trip of the real browser OAuth SDK against scripted HTTP.
 - `integration/pds`: the same library against the released reference PDS in-process, including the server's permission checks. See its [README](./integration/pds/README.md).
+- `integration/snowglobe`: the example app against a real PDS in Docker with real sign-in and consent. See its [README](./integration/snowglobe/README.md).
 
 ## Verification against a real server
 
-Not done. What is missing is a real OAuth flow: consent for the `space:` scopes, tokens the server issued, and the resolution of the app's space declaration. Two ways to get it, the first without touching anything public:
+**A. Locally, with real sign-in: done** ([`integration/snowglobe`](./integration/snowglobe/README.md), December 3, 2026). The example app, unmodified, against the released PDS image (`@atproto/pds` 0.6.0, `@atproto/space` 0.1.0) on a disposable local network, driven through the PDS's own password and consent pages in Chrome:
 
-**A. Local, with Snowglobe** (see `../SNOWGLOBE.md`)
+- sign-in with exactly the `spaceScopes()` grants; the consent page shows the space declaration's title with "Read own data", "Write" and "Manage";
+- three notes as three member-list spaces without members, an edit, an image;
+- nothing readable through public repository endpoints, without credentials, or by a second account;
+- sign-out and sign-in again, a reload;
+- a second browser context as a second device, an edit on both sides with the conflict copy taken back, and a deleted note disappearing on both.
 
-1. Pick a PDS image that contains `@atproto/space` 0.1.0. `ghcr.io/bluesky-social/pds@sha256:56a265473c54e76aa69902f73a6ec6eb44d90b49a40526a725bcf69ec3e22f93` (November 30, present in the local Docker cache) contains `@atproto/pds` 0.6.0 and `@atproto/space` 0.1.0. Whether Snowglobe 0.6 to 0.8 can run that image has not been tried; its own Spaces image alias is older.
-2. Add a `snowglobe.yml` and launcher to the example as the Chat and Tasks apps do (`SG_BIND=127.0.0.1`, `SG_ROUTER=off`, a free HTTPS port: only one globe can hold 443, and other apps' globes run on this Mac).
-3. Replace the example's `com.example.*` names with ones under the globe's local lexicon authority and publish the record lexicon and the space declaration there (`lexicons.authority`, `lexicons.publish`).
-4. Sign in through the browser with a fixture account and check: consent lists the space type by its title; create, edit and delete notes; a second browser profile as the same account receives them; an edit in both produces a conflict copy; a second account sees nothing; `com.atproto.repo.listRecords` and `com.atproto.sync.getBlob` return nothing for the data; reload and sign-out keep pending work.
+It does not cover: a production PDS and whatever sits in front of it, an authorization server separate from the PDS, token refresh after expiry, sign-in by handle, Firefox or Safari against a real server, or lexicon resolution through real DNS.
 
 **B. A production PDS** (needs Florian's approval for each step)
 
