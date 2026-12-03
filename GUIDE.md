@@ -38,7 +38,7 @@ await data.connect({ did, client }); // the account's authenticated atcute clien
 - `disconnect()` stops syncing; the dataset stays open and editable.
 - `sync(options?)` runs one full pass now and waits for it. It is also the retry button: it ignores backoff.
 - `close()` ends the instance. Data and pending work stay in IndexedDB.
-- `eraseSpaces({ did, spaceType })` (a separate export) deletes the dataset from this browser, unsynced changes included, and closes open instances of it in every tab. Nothing on the server is touched. This is what "sign out and remove my data from this device" calls.
+- `eraseSpaces({ did, spaceType, timeout? })` (a separate export) deletes the dataset from this browser, unsynced changes included, and closes open instances of it in every tab. Nothing on the server is touched. This is what "sign out and remove my data from this device" calls. A tab that holds the data and does not let go (an old build of the app) cannot hang it: after `timeout` (5 s) it rejects with `busy`, and the deletion stays queued until that tab is closed.
 - `data.did`, `data.spaceType`, `data.spaceUri(key)` → `at:space/{did}/{spaceType}/{key}`.
 
 `syncDelay` (default 2000 ms) is the quiet time after a local write before it is sent; under a steady stream of edits a send still happens every five delays. `syncInterval` (default 30000 ms) is the time between full passes while the tab is visible.
@@ -47,7 +47,15 @@ await data.connect({ did, client }); // the account's authenticated atcute clien
 
 Every space the library creates has the policy `{ $type: 'com.atproto.memberspace.policy' }` with no members and every flag at its default (not public, nothing published), and the account as authority. The library never changes a space's policy.
 
-**Spaces it did not create are checked before they are used.** The server lists every space of the type, including ones made by another app or another version of this one, and a key created offline may already exist on the server. For each such space the dataset reads the policy once per browser (`getSpace`), and again before a write when that check is more than a day old. It accepts only a member-list policy with `publicRead` and `publicWrite` false. Anything else is refused: the space shows `state: 'error'` with `unsafe-space`, its records are not downloaded, and nothing is written to it; local records waiting for it stay pending. Three policy fields do not widen who can read a space and are accepted: `allowedApps` (which apps may read), and `publishPolicy` / `publishMembers` (copies of the policy and member list as records inside the space, visible to its members). A policy changed to public on another device is noticed at the next daily check before a write, not immediately.
+**Spaces it did not create are checked before they are used.** The server lists every space of the type, including ones made by another app or another version of this one, and a key created offline may already exist on the server. For each such space the dataset reads the policy (`getSpace`) before it reads anything from it. It accepts only a member-list policy with `publicRead` and `publicWrite` false. Anything else is refused: the space shows `state: 'error'` with `unsafe-space`, its records are not downloaded, and nothing is written to it; local records waiting for it stay pending. Three policy fields do not widen who can read a space and are accepted: `allowedApps` (which apps may read), and `publishPolicy` / `publishMembers` (copies of the policy and member list as records inside the space, visible to its members).
+
+**And read again whenever they may have changed.** Other software with the account's grant for the space type can delete a space and create it again under the same key with another policy, or change a policy in place (which changes no record, so nothing else shows it). So the policy is read again:
+
+- with every download of a space whose content changed on the server (in parallel with the download, so it adds a request but no waiting);
+- before a write, unless it was read in this connection less than an hour ago. The hour is measured on `performance.now()`, which a changed device clock does not move, and the wall-clock age must be between 0 and an hour as well;
+- before the first write into a space that is empty on the server, unless the same pass just created it (an empty space shows no sign of having been made again).
+
+A refusal is stored, so no other tab writes to the space either, and the space stays refused until a later reading accepts it (its retry, an edit in it, or `sync()`). What remains: a policy made public in place is noticed by the next write after the hour, or by the first write of the next connection (a reload, a new sign-in), whichever is first. Until then a write can still go into that space.
 
 ```ts
 const space = await data.createSpace({ key: crypto.randomUUID() }); // key optional: a TID by default
@@ -73,7 +81,7 @@ interface SpaceInfo {
 }
 ```
 
-`local`: created here, not on the server yet. `loading`: the server lists it, and its records are not downloaded (or its policy not checked) yet. `pending`: on the server, with writes waiting. `error`: the last attempt for this space failed; the others are not affected. `spaces()` sorts by key, then authority.
+`local`: created here, not on the server yet. `loading`: the server lists it, and its records are not downloaded (or its policy not checked) yet. `pending`: on the server, with writes waiting. `error`: the last attempt for this space failed (a refused policy too); the others are not affected. A space in `error` is not `loading`, also when its records were never downloaded. `spaces()` sorts by key, then authority.
 
 Deleting a space removes its records and conflict copies locally at once and deletes it on the server at the next sync (see [Conflicts](#conflicts) for the one case where that is cancelled). A deleted key can be used again once the deletion has synced; until then creating it fails with `exists`.
 
@@ -127,7 +135,7 @@ await data.batch([
 ]);
 ```
 
-Record operations must be built with `putOp` / `deleteOp`: they carry the schema validation, and a hand-written `{ type: 'put', … }` is refused with `invalid-record`. All operations commit in one IndexedDB transaction, or none does. Use it to create a document (space plus first record) without a moment in which an empty space exists, to import many documents, and to delete many spaces. It emits one `changed` event. On the server, the writes of one space go out as one commit (below); different spaces are separate requests. A batch is atomic locally, not across spaces remotely.
+Record operations must be built with `putOp` / `deleteOp`: they carry the schema validation, and a hand-written `{ type: 'put', … }` is refused with `invalid-record`. The operations they return are frozen, value included, so what was validated is what is written; changing one throws a `TypeError`. All operations commit in one IndexedDB transaction, or none does. Use it to create a document (space plus first record) without a moment in which an empty space exists, to import many documents, and to delete many spaces. It emits one `changed` event. On the server, the writes of one space go out as one commit (below); different spaces are separate requests. A batch is atomic locally, not across spaces remotely.
 
 ## Blobs
 
@@ -153,15 +161,15 @@ await data.blobs.prune(); // drop cached bytes nothing refers to, older than a d
 **Full pass** (on connect, every `syncInterval`, when the tab gets focus or comes online, and on `sync()`):
 
 1. `com.atproto.space.listSpaces` filtered to this account and space type, 100 per page. Each entry carries the commit digest of the account's repo in that space.
-2. The digest is compared with the one the dataset holds for the server state it last saw. Equal: no request for that space. Different: the space's repo is fetched (`getRepo`) and verified. A space seen for the first time has its policy checked first (`getSpace`).
+2. The digest is compared with the one the dataset holds for the server state it last saw. Equal: no request for that space. Different: the space's repo is fetched (`getRepo`) and verified, and its policy read alongside (`getSpace`). A space seen for the first time has its policy checked first, before anything is fetched.
 3. Spaces created here are created on the server; spaces deleted here are deleted there; spaces the server no longer lists are removed here.
-4. For spaces with pending writes: blobs are uploaded; then the space's current state is asked again (`getLatestCommit`), and pulled if it moved; then the writes go out, one record as `putRecord` / `deleteRecord`, several as one `com.atproto.space.applyWrites` commit (up to 200 per request).
+4. For spaces with pending writes: blobs are uploaded; then the space's current state is asked again (`getLatestCommit`), and pulled if it moved; the policy is read if it is not recent (see [Spaces](#spaces)); then the writes go out, one record as `putRecord` / `deleteRecord`, several as one `com.atproto.space.applyWrites` commit (up to 200 per request). Before each request the CID of what it carries is noted on the record, computed locally with the server's codec; see [Conflicts](#conflicts) for why.
 
 Spaces are worked on four at a time.
 
 After its own writes the dataset computes the digest the server now has (the commit digest is a hash over the record CIDs, so it can be computed locally) and stores it. Its own writes therefore do not cause a download on the next pass.
 
-**Push pass** (after a local write, debounced by `syncDelay`): only spaces with pending work are touched. Per such space: uploads, one `getLatestCommit` to see whether it changed on the server (a pull first if it did), then the writes. No listing.
+**Push pass** (after a local write, debounced by `syncDelay`): only spaces with pending work are touched. Per such space: uploads, one `getLatestCommit` to see whether it changed on the server (a pull first if it did), the policy if it is not recent, then the writes. No listing.
 
 The order matters because the server has no compare-and-swap for space records: "did it change?" is asked after the slow part (uploads) and directly before the write or the space deletion, never taken from a listing that may be a minute old. See [Conflicts](#conflicts) for what remains.
 
@@ -169,15 +177,15 @@ The order matters because the server has no compare-and-swap for space records: 
 
 Measured against the reference PDS (`integration/pds`) and identical against the mock server (`packages/core/tests/scale.test.ts`). Each space holds one record.
 
-| Spaces | Idle full pass | First upload                | Fresh device, first pass            | One space changed elsewhere | One edit (push pass) |
-| ------ | -------------- | --------------------------- | ----------------------------------- | --------------------------- | -------------------- |
-| 1      | 1              | 3 (1 list, 1 create, 1 put) | 3 (1 list, 1 policy check, 1 fetch) | 2                           | 2                    |
-| 50     | 1              | 101 (1 + 50 + 50)           | 101 (1 + 50 + 50)                   | 2                           | 2                    |
-| 500    | 6              | 1001 (1 + 500 + 500)        | 1006 (6 + 500 + 500)                | 7 (6 + 1)                   | 2                    |
+| Spaces | Idle full pass | First upload                | Fresh device, first pass            | One space changed elsewhere   | One edit (push pass) |
+| ------ | -------------- | --------------------------- | ----------------------------------- | ----------------------------- | -------------------- |
+| 1      | 1              | 3 (1 list, 1 create, 1 put) | 3 (1 list, 1 policy check, 1 fetch) | 3 (1 list, 1 policy, 1 fetch) | 2, or 3              |
+| 50     | 1              | 101 (1 + 50 + 50)           | 101 (1 + 50 + 50)                   | 3                             | 2, or 3              |
+| 500    | 6              | 1001 (1 + 500 + 500)        | 1006 (6 + 500 + 500)                | 8 (6 + 1 + 1)                 | 2, or 3              |
 
-An idle pass is `floor(n / 100) + 1` requests: the server returns a cursor with every full page, so an exact multiple of 100 costs one extra, empty page. Nothing is requested per space. A full pass that finds an edit waiting costs one request more than a push pass would (list, `getLatestCommit`, write). The policy check doubles a new device's first pass; it happens once per space and browser, and 1006 requests are a third of the reference server's limit of 3,000 per five minutes per address. Against the in-process PDS on a loaded laptop, the 500-space upload took about 8 s, the fresh download about 2.5 s and the idle pass about 30 ms; these are not network timings.
+An idle pass is `floor(n / 100) + 1` requests: the server returns a cursor with every full page, so an exact multiple of 100 costs one extra, empty page. Nothing is requested per space. An edit costs 2 requests (`getLatestCommit`, write), and 3 (plus `getSpace`) for the first write to a space in a connection, after an hour, or into a space that is empty on the server. A full pass that finds an edit waiting costs one request more than a push pass would (the listing). The policy check doubles a new device's first pass, and 1006 requests are a third of the reference server's limit of 3,000 per five minutes per address. A changed space's policy is read in parallel with its download, so it costs a request but no waiting. Against the in-process PDS on a loaded laptop, the 500-space upload took about 15 s, the fresh download about 4.5 s and the idle pass about 60 ms; these are not network timings.
 
-While a new device loads, `getSyncState()` has `spaceCount` and `loadingSpaces`, and each space is `loading` until its records are there.
+While a new device loads, `getSyncState()` has `spaceCount` and `loadingSpaces`, and each space is `loading` until its records are there. A space that was refused or failed is counted in `errorSpaces` instead, so a progress line like "Loading 3 of 5" ends.
 
 Server rate limits to keep in mind (reference PDS defaults): space writes share 5,000 points per hour and 35,000 per day per account (a create 3, an update 2, a delete 1; creating a space is free); blob uploads are limited to 1,000 per day; all requests from one address to 3,000 per five minutes, so a first upload of about 1,500 spaces runs into that and resumes after the wait. Progress is kept per space: an interrupted pass does not redo what it finished.
 
@@ -224,21 +232,22 @@ interface ConflictCopy {
 }
 ```
 
-| Situation                                                 | Result                                                                                                           |
-| --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| Edited here and on the server                             | Server version; copy `update` with both values                                                                   |
-| Edited here, deleted on the server                        | Record gone; copy `update` with `remote: null`                                                                   |
-| Deleted here, edited on the server                        | Server version stays; copy `delete` with `local: null`                                                           |
-| Same change on both sides                                 | No conflict                                                                                                      |
-| Different records of one space changed                    | No conflict; both are kept                                                                                       |
-| Space deleted on the server, edits waiting here           | Space gone; one copy `space-deleted` per waiting record                                                          |
-| Space deleted here, changed on the server since           | The delete is dropped, the space comes back with the server's content; copy `space-delete-cancelled` (no values) |
-| Record deleted here while its first upload was on its way | The delete follows as soon as the upload is acknowledged; no conflict                                            |
-| Same key created on two devices                           | The first to reach the server wins; the other's records become `update` copies                                   |
+| Situation                                                 | Result                                                                                                                                                                                |
+| --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Edited here and on the server                             | Server version; copy `update` with both values                                                                                                                                        |
+| Edited here, deleted on the server                        | Record gone; copy `update` with `remote: null`                                                                                                                                        |
+| Deleted here, edited on the server                        | Server version stays; copy `delete` with `local: null`                                                                                                                                |
+| Same change on both sides                                 | No conflict                                                                                                                                                                           |
+| Different records of one space changed                    | No conflict; both are kept                                                                                                                                                            |
+| Space deleted on the server, edits waiting here           | Space gone; one copy `space-deleted` per waiting record                                                                                                                               |
+| Space deleted here, changed on the server since           | The delete is dropped, the space comes back with the server's content; copy `space-delete-cancelled` (no values). If its policy is no longer private, it comes back refused and empty |
+| Record deleted here while its first upload was on its way | The delete follows as soon as the upload is acknowledged (or, if the answer was lost, found on the server); no conflict                                                               |
+| Sent, the answer lost, edited again here meanwhile        | The server's version is recognised as this browser's own write; the newer edit goes on top; no conflict                                                                               |
+| Same key created on two devices                           | The first to reach the server wins; the other's records become `update` copies                                                                                                        |
 
 Copies are kept until resolved, survive reloads, and keep their blobs cached. To take a losing version back, write `copy.local` with `put` and resolve the copy.
 
-Limits: the server has no compare-and-swap for space records, so one request's round trip remains between the last check and the write, in which another device's write is overwritten without a copy anywhere. Uploads, the rest of the pass and the other records of the space are outside that window: uploads come first, the check is made per space right before its write or deletion, and a space's pending records are one commit. A batch additionally fails as a whole, and is redone against the new state, when it creates a record that appeared in that moment or updates one that vanished. Writes are retried until acknowledged, so a write may be applied twice. No field merging, no CRDT, no history.
+Limits: the server has no compare-and-swap for space records, so one request's round trip remains between the last check and the write, in which another device's write is overwritten without a copy anywhere. Uploads, the rest of the pass and the other records of the space are outside that window: uploads come first, the check is made per space right before its write or deletion, and a space's pending records are one commit. A batch additionally fails as a whole, and is redone against the new state, when it creates a record that appeared in that moment or updates one that vanished. If the redo meets another such change, the space shows `error.code: 'conflict'` and is tried again at its next retry (an edit in it, or `sync()`, retries at once). Writes are retried until acknowledged, so a write may be applied twice. An answer lost on the way back (a dropped connection, a proxy error, a reload) is not mistaken for another device's change: each record notes the CID of what it sent, and a pull that finds exactly that on the server counts as the acknowledgement. No field merging, no CRDT, no history.
 
 The "changed on the server" check for deleting a space looks at the account's own records in it. Once a space has members, what they wrote is not seen, and deleting the space deletes it for them. That belongs to reading other writers ([Sharing](#sharing-what-is-and-is-not-implemented)).
 
@@ -249,7 +258,7 @@ data.getSyncState(); // {
 //   status: 'local-only' | 'idle' | 'syncing' | 'error' | 'closed',
 //   pendingCount,      record writes + space creates and deletes waiting
 //   pendingSpaces, errorSpaces, conflictCount,
-//   spaceCount, loadingSpaces,   spaces in the dataset, and how many are not downloaded yet
+//   spaceCount, loadingSpaces,   spaces in the dataset, and how many are not downloaded yet (errors not counted)
 //   lastSyncedAt?,     last pass that completed
 //   error?             why the whole dataset could not sync
 // }
@@ -266,24 +275,25 @@ const off = data.subscribe((event) => {
 
 `SpacesError.code`:
 
-| Code                      | Meaning                                                             |
-| ------------------------- | ------------------------------------------------------------------- |
-| `invalid-record`          | Does not match the schema, is too large, or the server refused it   |
-| `stale-record`            | `expectedRevision` did not match                                    |
-| `exists`                  | A space with that key exists                                        |
-| `space-missing`           | No such space                                                       |
-| `missing-blob`            | A blob's bytes are neither cached nor on the server                 |
-| `auth-required`           | Not connected, or the session expired                               |
-| `permission-required`     | The grant lacks a permission this needs                             |
-| `unsupported`             | The server has no Spaces API                                        |
-| `unsafe-space`            | Wrong account, or the space is public or has another kind of policy |
-| `remote-missing`          | The safety stop above                                               |
-| `rate-limited`, `network` | Try later. On a space: the upload limit holds back its images       |
-| `invalid-snapshot`        | The server sent data that failed verification                       |
-| `quota`, `storage-error`  | IndexedDB refused; the write was not saved                          |
-| `busy`                    | Another tab is syncing (only from an explicit `sync()`)             |
-| `disconnected`, `closed`  | The connection or instance went away                                |
-| `not-implemented`         | A sharing seam, see below                                           |
+| Code                      | Meaning                                                                                                   |
+| ------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `invalid-record`          | Does not match the schema, is too large, or the server refused it                                         |
+| `stale-record`            | `expectedRevision` did not match                                                                          |
+| `exists`                  | A space with that key exists                                                                              |
+| `conflict`                | On a space: it changed on the server while its writes were sent; they are sent again                      |
+| `space-missing`           | No such space                                                                                             |
+| `missing-blob`            | A blob's bytes are neither cached nor on the server                                                       |
+| `auth-required`           | Not connected, or the session expired                                                                     |
+| `permission-required`     | The grant lacks a permission this needs                                                                   |
+| `unsupported`             | The server has no Spaces API                                                                              |
+| `unsafe-space`            | Wrong account, or the space is public or has another kind of policy                                       |
+| `remote-missing`          | The safety stop above                                                                                     |
+| `rate-limited`, `network` | Try later. On a space: the upload limit holds back its images                                             |
+| `invalid-snapshot`        | The server sent data that failed verification                                                             |
+| `quota`, `storage-error`  | IndexedDB refused; the write was not saved                                                                |
+| `busy`                    | Another tab is syncing (from an explicit `sync()`), or holds the data `eraseSpaces()` was asked to delete |
+| `disconnected`, `closed`  | The connection or instance went away                                                                      |
+| `not-implemented`         | A sharing seam, see below                                                                                 |
 
 Server messages are never copied into errors or state.
 
@@ -419,7 +429,7 @@ It has no OAuth, no scope checks and no lexicons. It is test tooling, not a deve
 
 What the suites cover:
 
-- `packages/core/tests` (Node, fake IndexedDB): local transactions and revisions, batches, account isolation, sync round trips between two devices, request counts for 1, 50 and 500 spaces, every row of the conflict table, failures per dataset and per space, backoff, the safety stop, corrupted archives, blobs, the member pass-through, and the scope strings against `@atproto/oauth-scopes`. Also the policy check against the real listing, and the races between a local change and a running pass: a space deleted during a download or an upload, a record deleted during its first upload, a change arriving during a blob upload or after the listing, the upload limit, clock jumps, and a long pass without its heartbeat.
+- `packages/core/tests` (Node, fake IndexedDB): local transactions and revisions, batches, account isolation, sync round trips between two devices, request counts for 1, 50 and 500 spaces, every row of the conflict table, failures per dataset and per space, backoff, the safety stop, corrupted archives, blobs, the member pass-through, and the scope strings against `@atproto/oauth-scopes`. Also the policy check against the real listing and when it is read again (a space deleted and made again in public, an empty space, an hour on the monotonic clock, a clock set back, a new connection, another tab), refused spaces not counted as loading, and the races between a local change and a running pass: a space deleted during a download or an upload, a record deleted during its first upload, answers lost on the way back with edits made meanwhile, a change arriving during a blob upload or after the listing, a batch redone twice, the upload limit, clock jumps, and a long pass without its heartbeat.
 - `packages/svelte/tests`: the stores and the session lifecycle (first sign-in, offline reopening, expiry, sign-out across tabs, account switches).
 - `examples/private-notes/e2e` (Chromium, Firefox, WebKit): real IndexedDB, BroadcastChannel and Web Locks; the reference archive reader in each engine; the editor creating one member-list space per note; a conflict taken back in the UI; and a round trip of the real browser OAuth SDK against scripted HTTP.
 - `integration/pds`: the same library against the released reference PDS in-process, including the server's permission checks. See its [README](./integration/pds/README.md).
@@ -429,21 +439,22 @@ What the suites cover:
 
 **A. Locally, with real sign-in: done** ([`integration/snowglobe`](./integration/snowglobe/README.md), December 3, 2026). The example app, unmodified, against the released PDS image (`@atproto/pds` 0.6.0, `@atproto/space` 0.1.0) on a disposable local network, driven through the PDS's own password and consent pages in Chrome:
 
-- sign-in with exactly the `spaceScopes()` grants; the consent page shows the space declaration's title with "Read own data", "Write" and "Manage";
+- sign-in, with the scope the issued token carries compared to the `spaceScopes()` strings; the consent page shows the space declaration's title with "Read own data", "Write" and "Manage";
 - three notes as three member-list spaces without members, an edit, an image;
-- nothing readable through public repository endpoints, without credentials, or by a second account;
+- nothing readable through public repository endpoints, without credentials, or by a second account, each checked by status code and error name next to the same request answered for the owner (and, for the public endpoints, a public record and blob the test writes);
 - sign-out and sign-in again, a reload;
-- a second browser context as a second device, an edit on both sides with the conflict copy taken back, and a deleted note disappearing on both.
+- a second browser context as a second device, an edit on both sides with the conflict copy taken back, and a deleted note disappearing on both;
+- spaces of the type that are not private: one made public elsewhere, a note's space deleted and made again in public under the same key, and a note's policy made public in place. Edits to those notes are not written, the app says "3 not synced" and not "Loading".
 
-It does not cover: a production PDS and whatever sits in front of it, an authorization server separate from the PDS, token refresh after expiry, sign-in by handle, Firefox or Safari against a real server, or lexicon resolution through real DNS.
+It does not cover: a production PDS and whatever sits in front of it, an authorization server separate from the PDS, token refresh after expiry, sign-in by handle, `logout({ erase: true })` (covered by the unit and Svelte tests only), Firefox or Safari against a real server, or lexicon resolution through real DNS.
 
-**B. A production PDS** (needs Florian's approval for each step)
+**B. A production PDS: not run.** It needs a real account and Florian's approval for each step, because steps 2, 3 and 5 publish things others can see.
 
-1. Decide the real names. For the notes app: space type `works.atmo.notes.page`, collection `works.atmo.notes.document`.
-2. Publish the record lexicon and the space declaration as `com.atproto.lexicon.schema` records in the repository of the DID that will be the authority for `atmo.works`.
-3. Add the DNS TXT record `_lexicon.notes.atmo.works` with the value `did=<that DID>` (the authority domain of `works.atmo.notes.*`).
-4. Deploy the app, or at least its `oauth-client-metadata.json`, at an HTTPS origin, with the scopes from `spaceScopes()`.
-5. With a dedicated test account on a PDS that runs the beta: the checks of A.4, plus a look at the rate-limit headers during a bulk import.
-6. Record what was run and against which server in `../SPACES.md`.
+1. A dedicated test account on a PDS that runs the beta (not a personal account), and a namespace: either the notes app's real one (space type `works.atmo.notes.page`, collection `works.atmo.notes.document`) or a throwaway one under a domain Florian controls, so the app's names are not published early.
+2. Publish the record lexicon and the space declaration as `com.atproto.lexicon.schema` records in the repository of the DID that is the namespace's authority.
+3. Add the DNS TXT record `_lexicon.<authority domain>` (for the notes app `_lexicon.notes.atmo.works`) with `did=<that DID>`. Without it the consent screen fails with `invalid_scope` before the password page.
+4. An OAuth client the authorization server accepts: the app's `oauth-client-metadata.json` at an HTTPS origin with the `spaceScopes()` scopes, or, if that server allows it, the loopback development client from `127.0.0.1`.
+5. Then the steps of A against it, sign-in done by hand or with the test account's password. The refusal steps write a public space with a record; on a real server that is public data and needs its own approval (or is left out). Also: Firefox and Safari, a token refresh (a session longer than the token's life), the `getRepo` STAR response and CORS through whatever sits in front of the PDS, and the rate-limit headers during a bulk import of a few hundred notes.
+6. Afterwards: delete the test spaces, keep or remove the lexicon records as decided, and record what was run against which server in `../SPACES.md`.
 
 **Publishing the packages**: choose the npm names' owners, add a git remote, run `pnpm changeset version`, and `pnpm -r publish`. The tarball override in [Installation](#installation) then goes away. Not done, and not to be done without approval.

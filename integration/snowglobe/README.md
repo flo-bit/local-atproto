@@ -28,17 +28,23 @@ Needs Docker Desktop and Google Chrome (macOS). Not part of the workspace.
 
 ## What the test does (`tests/notes.spec.ts`)
 
-1. Signs in as a fixture account through the PDS's password and consent pages, with exactly the scopes from `spaceScopes()`. The consent page names the space by the title of its declaration ("Note"), with "Read own data", "Write" and "Manage".
+1. Signs in as a fixture account through the PDS's password and consent pages. The consent page names the space by the title of its declaration ("Note"), with "Read own data", "Write" and "Manage". The scope of the issued token (`atproto.getPermissions()` in the page) is compared with the `spaceScopes()` strings, with the default authority spelled out.
 2. Creates three notes, edits one and attaches an image; waits for "Synced".
 3. Asks the PDS directly: three spaces of the type, each with a member-list policy, not public, no members, one record; the image as a blob.
-4. Checks that none of it is public (`com.atproto.repo.listRecords`, `describeRepo`, `com.atproto.sync.getBlob`, unauthenticated `getRepo`) and that a second account can read neither the repo nor the blob nor see the spaces.
+4. Checks that none of it is public, every time by status code and error name, and next to a request that must succeed, so that a wrong port or parameter fails the test instead of passing it:
+   - the owner gets the repo as a STAR archive and the image byte-identical through `com.atproto.space.*`;
+   - without credentials `getRepo` is `401 AuthMissing`; a second account gets `400 RepoNotFound` for the repo and the image, and an empty `listSpaces`;
+   - the public endpoints (`com.atproto.repo.listRecords`, `describeRepo`, `com.atproto.sync.getBlob`) serve a public record and blob the test writes for this purpose, and nothing of the notes (`400 BlobNotFound` for the image).
 5. Signs out (notes disappear), signs in again (they are back), reloads.
 6. Opens a second browser context as a second device: all notes and the image arrive.
 7. Edits the same note on both, the second device offline: back online, the server's version is shown, the local one is offered, "Use mine" writes it back, and the first device receives it.
 8. Deletes a note: its space is gone on the server and on the other device.
+9. Plays other software with the account's grant (a password session): creates a public space of the type with a record, deletes a note's space and creates it again in public under the same key, and makes another note's policy public in place with `updateSpace`. After a reload (a new session) the app shows "2 not synced", not "Loading", and does not list the public note; edits to both affected notes stay on the device ("3 not synced", also after "Retry"), and the server still holds only what the other software wrote.
 
 Screenshots of the consent page and the app are written to `test-results/screenshots` (or `--screenshots`).
 
 ## What it does not show
 
-A production PDS and its edge (rate limits, CORS at a CDN), an authorization server separate from the PDS, token refresh after expiry (the run is shorter than a token's life), handle sign-in (it signs in by DID; the browser's handle lookups go to a public resolver and are refused here), Firefox or Safari against a real PDS, and lexicon resolution through real DNS.
+A production PDS and its edge (rate limits, CORS at a CDN), an authorization server separate from the PDS, token refresh after expiry (the run is shorter than a token's life), handle sign-in (it signs in by DID; the browser's handle lookups go to a public resolver and are refused here), `logout({ erase: true })`, Firefox or Safari against a real PDS, and lexicon resolution through real DNS.
+
+Last run: December 3, 2026, twice, on HTTPS ports 53872 and 59171, about 40 s each once the images were there.
