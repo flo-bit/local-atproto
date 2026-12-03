@@ -1,8 +1,8 @@
 import type {} from '@atcute/atproto';
 import type { Client, FailedClientResponse } from '@atcute/client';
 import type { Blob as AtprotoBlob, Did, Nsid } from '@atcute/lexicons';
-import { isCid, isDid, isNsid, isRecordKey } from '@atcute/lexicons/syntax';
-import { PersonalDataError, type PersonalConnection } from './personal-types.js';
+import { isCid, isDid, isNsid } from '@atcute/lexicons/syntax';
+import { PersonalDataError, type PersonalConnection, type PersonalAuth } from './personal-types.js';
 import {
 	DEFAULT_MAX_REPO_BYTES,
 	decodeSpaceRepo,
@@ -13,10 +13,8 @@ import {
 export interface AtcutePersonalConnectionOptions {
 	did: Did;
 	/** Authenticated client from e.g. @svelte-atproto/oauth/browser. */
-	client: Client;
+	client: PersonalAuth['client'];
 	spaceType: Nsid;
-	skey?: string;
-	maxRepoBytes?: number;
 }
 /** Compatibility boundary for the permissioned-data branch's experimental XRPC methods.
  * Keep unknown responses here; do not augment or pretend these exist in released atcute schemas.
@@ -25,13 +23,10 @@ export function createAtcutePersonalConnection(
 	options: AtcutePersonalConnectionOptions
 ): PersonalConnection {
 	const { did, spaceType } = options;
-	const skey = options.skey ?? 'main';
-	if (!isDid(did) || !isNsid(spaceType) || !isRecordKey(skey))
-		throw new TypeError('Invalid personal space identity.');
+	const skey = 'main';
+	if (!isDid(did) || !isNsid(spaceType)) throw new TypeError('Invalid personal space identity.');
 	const space = `at://${did}/space/${spaceType}/${skey}`;
-	const maxRepoBytes = options.maxRepoBytes ?? DEFAULT_MAX_REPO_BYTES;
-	if (!Number.isSafeInteger(maxRepoBytes) || maxRepoBytes <= 0)
-		throw new TypeError('maxRepoBytes must be a positive safe integer.');
+	const maxRepoBytes = DEFAULT_MAX_REPO_BYTES;
 	const client = options.client as unknown as Client<
 		Record<string, unknown>,
 		Record<string, unknown>
@@ -81,23 +76,11 @@ export function createAtcutePersonalConnection(
 			const policy = object(config.policy);
 			if (config.uri !== space)
 				throw new PersonalDataError('unsafe-space', 'PDS described an unexpected space.');
-			if (policy.$type === 'com.atproto.personalspace.policy') return;
-			// The PDS migrates earlier owner-only simplespaces to memberspaces. Keep them
-			// usable without changing their policy, but never accept public or unknown access.
-			if (
-				policy.$type !== 'com.atproto.memberspace.policy' ||
-				(policy.publicRead !== undefined && policy.publicRead !== false) ||
-				(policy.publicWrite !== undefined && policy.publicWrite !== false)
-			)
+			if (policy.$type !== 'com.atproto.personalspace.policy')
 				throw new PersonalDataError(
 					'unsafe-space',
-					'Personal sync refuses spaces with public, app-managed, or unknown access.'
+					'Personal sync requires personalspace policy. Other policies are not supported.'
 				);
-			const members = await get('com.atproto.memberspace.listMembers', { space, limit: 1 }, signal);
-			if (!Array.isArray(members.members))
-				throw new PersonalDataError('invalid-snapshot', 'PDS omitted the member list.');
-			if (members.members.length || members.cursor)
-				throw new PersonalDataError('unsafe-space', 'Personal sync refuses shared spaces.');
 		},
 		async getRevision(signal) {
 			try {
@@ -147,13 +130,14 @@ export function createAtcutePersonalConnection(
 			);
 		},
 		async uploadBlob(blob, signal) {
-			const res = await options.client.post('com.atproto.repo.uploadBlob', {
+			const res = await client.post('com.atproto.repo.uploadBlob', {
+				as: 'json',
 				input: blob,
 				headers: { 'content-type': blob.type },
 				signal
 			});
 			if (!res.ok) throw rpcError(res);
-			return res.data.blob;
+			return object(res.data).blob as AtprotoBlob;
 		},
 		async getBlob(blob: AtprotoBlob, signal) {
 			const res = await client.get('com.atproto.space.getBlob', {

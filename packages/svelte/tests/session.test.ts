@@ -1,0 +1,281 @@
+import 'fake-indexeddb/auto';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { writable, get } from 'svelte/store';
+import * as core from 'local-atproto';
+import type { UserState } from '@svelte-atproto/oauth/browser';
+import { createPersonalDataSession, type PersonalDataSession } from '../src/index.js';
+import { ComExampleNote } from '../../core/tests/fixtures/generated/index.js';
+import { ALICE, BOB, SPACE_TYPE, PersonalServer, gate } from '../../core/tests/personal-helpers.js';
+import { useDevice } from '../../core/tests/helpers.js';
+
+class MemoryStorage {
+	values = new Map<string, string>();
+	getItem(key: string) {
+		return this.values.get(key) ?? null;
+	}
+	setItem(key: string, value: string) {
+		this.values.set(key, value);
+	}
+	removeItem(key: string) {
+		this.values.delete(key);
+	}
+}
+const sessions: PersonalDataSession[] = [];
+const clientId = 'https://notes.example/oauth-client-metadata.json';
+const markerKey = `local-atproto:selection:v1:${JSON.stringify([clientId, SPACE_TYPE])}`;
+const metadata = {
+	client_id: clientId,
+	redirect_uris: ['https://notes.example/'],
+	scope: 'atproto',
+	grant_types: ['authorization_code', 'refresh_token'],
+	response_types: ['code'],
+	token_endpoint_auth_method: 'none' as const,
+	application_type: 'web' as const,
+	dpop_bound_access_tokens: true as const
+};
+function user(
+	did: typeof ALICE | null = null,
+	client = new PersonalServer().connect(did ?? ALICE).client
+): UserState {
+	return {
+		did,
+		client: did ? client : null,
+		agent: null,
+		isInitializing: false,
+		isLoggedIn: !!did,
+		authorizationError: null,
+		permissions: { did, requestedScope: null, grantedScope: [] }
+	};
+}
+function auth(initial = user()) {
+	const state = writable(initial);
+	return {
+		user: state,
+		metadata,
+		init: vi.fn(async () => {}),
+		logout: vi.fn(async () => {
+			state.set(user());
+		})
+	};
+}
+function session(a: ReturnType<typeof auth>) {
+	const s = createPersonalDataSession({ auth: a, spaceType: SPACE_TYPE });
+	sessions.push(s);
+	return s;
+}
+function ready(s: PersonalDataSession) {
+	const state = get(s);
+	if (state.status !== 'ready') throw new Error(`Expected ready, got ${state.status}`);
+	return state.data;
+}
+beforeEach(() => {
+	useDevice();
+	vi.stubGlobal('localStorage', new MemoryStorage());
+	const window = Object.assign(new EventTarget(), { location: { hash: '' } });
+	vi.stubGlobal('window', window);
+});
+afterEach(async () => {
+	await Promise.all(sessions.splice(0).map((s) => s.close()));
+	vi.unstubAllGlobals();
+	vi.restoreAllMocks();
+});
+
+describe('browser OAuth / private-data lifecycle', () => {
+	it('has no anonymous data on first visit or failed first authentication', async () => {
+		const a = auth(),
+			s = session(a);
+		await s.init();
+		expect(get(s)).toEqual({ status: 'signed-out' });
+		a.user.set({ ...user(), authorizationError: 'failed' });
+		await Promise.resolve();
+		expect(get(s)).toEqual({ status: 'signed-out' });
+		expect(localStorage.getItem(markerKey)).toBeNull();
+	});
+	it('opens only after a verified DID and gives initialization one owner', async () => {
+		const a = auth(),
+			s = session(a);
+		a.init.mockImplementation(async () => {
+			a.user.set(user(ALICE));
+		});
+		await Promise.all([s.init(), s.init()]);
+		expect(a.init).toHaveBeenCalledTimes(1);
+		expect(ready(s).did).toBe(ALICE);
+		expect(JSON.parse(localStorage.getItem(markerKey)!)).toMatchObject({ did: ALICE });
+	});
+	it('reopens remembered data when OAuth restoration fails offline', async () => {
+		const a = auth(user(ALICE)),
+			s = session(a);
+		await s.init();
+		await ready(s).collection(ComExampleNote.mainSchema).put('one', { title: '', text: 'offline' });
+		await s.close();
+		const offlineAuth = auth();
+		offlineAuth.init.mockRejectedValue(new Error('network'));
+		const offline = session(offlineAuth);
+		await offline.init();
+		expect(ready(offline).getSyncState()).toMatchObject({ status: 'local-only', pendingCount: 1 });
+		expect(await ready(offline).collection(ComExampleNote.mainSchema).get('one')).toMatchObject({
+			value: { text: 'offline' }
+		});
+	});
+	it('session expiry keeps local content and reauthentication resumes the same database', async () => {
+		const server = new PersonalServer(),
+			a = auth(user(ALICE, server.connect().client)),
+			s = session(a);
+		await s.init();
+		const data = ready(s);
+		await data.collection(ComExampleNote.mainSchema).put('one', { title: '', text: 'pending' });
+		a.user.set(user());
+		await vi.waitFor(() => expect(data.getSyncState().status).toBe('local-only'));
+		expect(ready(s)).toBe(data);
+		a.user.set(user(ALICE, server.connect().client));
+		await vi.waitFor(() => expect(data.getSyncState().status).not.toBe('local-only'));
+		await data.sync();
+		expect(data.getSyncState().pendingCount).toBe(0);
+		expect(server.records.size).toBe(1);
+	});
+	it('logout retains pending data but prevents reload from reopening even a stale OAuth session', async () => {
+		const server = new PersonalServer();
+		server.available = false;
+		const a = auth(user(ALICE, server.connect().client)),
+			s = session(a);
+		await s.init();
+		const data = ready(s);
+		await data.collection(ComExampleNote.mainSchema).put('one', { title: '', text: 'retained' });
+		await s.logout();
+		expect(get(s)).toEqual({ status: 'signed-out' });
+		expect(data.getSyncState().status).toBe('closed');
+		const stale = session(auth(user(ALICE)));
+		await stale.init();
+		expect(get(stale)).toEqual({ status: 'signed-out' });
+		await stale.close();
+		(window.location as { hash: string }).hash = '#code=mock-verified-callback';
+		const returned = session(auth(user(ALICE)));
+		await returned.init();
+		expect(await ready(returned).collection(ComExampleNote.mainSchema).get('one')).toMatchObject({
+			pending: true,
+			value: { text: 'retained' }
+		});
+	});
+	it('does not establish an initial account on callback identity mismatch', async () => {
+		window.location.hash = '#code=failed';
+		const a = auth({ ...user(ALICE), authorizationError: 'identity_mismatch' }),
+			s = session(a);
+		await s.init();
+		expect(get(s)).toEqual({ status: 'signed-out' });
+		expect(localStorage.getItem(markerKey)).toBeNull();
+	});
+	it('different users get independent data and the old instance closes before B is exposed', async () => {
+		const a = auth(user(ALICE)),
+			s = session(a);
+		await s.init();
+		const alice = ready(s);
+		await alice.collection(ComExampleNote.mainSchema).put('secret', { title: '', text: 'alice' });
+		a.user.set(user(BOB));
+		expect(get(s).status).not.toBe('ready');
+		expect(alice.getSyncState().status).toBe('closed');
+		await vi.waitFor(() => expect(ready(s).did).toBe(BOB));
+		expect(await ready(s).collection(ComExampleNote.mainSchema).list()).toEqual([]);
+		a.user.set(user(ALICE));
+		await vi.waitFor(() => expect(ready(s).did).toBe(ALICE));
+		expect(await ready(s).collection(ComExampleNote.mainSchema).get('secret')).toMatchObject({
+			value: { text: 'alice' }
+		});
+	});
+	it('cross-tab sign-out hides data and cannot be undone by a stale same-DID store update', async () => {
+		const a = auth(user(ALICE)),
+			b = auth(user(ALICE)),
+			sa = session(a),
+			sb = session(b);
+		await sa.init();
+		await sb.init();
+		const old = ready(sb);
+		await sa.logout();
+		await vi.waitFor(() => expect(get(sb)).toEqual({ status: 'signed-out' }));
+		expect(old.getSyncState().status).toBe('closed');
+		b.user.set(user(ALICE));
+		await Promise.resolve();
+		expect(get(sb)).toEqual({ status: 'signed-out' });
+	});
+	it('cross-tab account selection closes the prior account without attaching its old client', async () => {
+		const a = auth(user(ALICE)),
+			b = auth(user(ALICE)),
+			sa = session(a),
+			sb = session(b);
+		await sa.init();
+		await sb.init();
+		const old = ready(sb);
+		a.user.set(user(BOB));
+		await vi.waitFor(() => expect(ready(sb).did).toBe(BOB));
+		expect(old.getSyncState().status).toBe('closed');
+		expect(ready(sb).getSyncState().status).toBe('local-only');
+	});
+	it('logout during slow initialization cannot revive the previous account', async () => {
+		const a = auth(),
+			s = session(a),
+			entered = gate(),
+			release = gate();
+		a.init.mockImplementation(async () => {
+			entered.resolve();
+			await release.promise;
+			a.user.set(user(ALICE));
+		});
+		const init = s.init();
+		await entered.promise;
+		await s.logout();
+		release.resolve();
+		await init;
+		expect(get(s)).toEqual({ status: 'signed-out' });
+	});
+	it.each(['logout', 'close'] as const)('a late database open cannot escape %s', async (action) => {
+		const a = auth(user(ALICE)),
+			s = session(a),
+			entered = gate(),
+			release = gate();
+		const original = core.openPersonalData;
+		let opened: core.PersonalData | undefined;
+		vi.spyOn(core, 'openPersonalData').mockImplementation(async (options) => {
+			opened = await original(options);
+			entered.resolve();
+			await release.promise;
+			return opened;
+		});
+		const initializing = s.init();
+		await entered.promise;
+		const stopping = s[action]();
+		release.resolve();
+		await stopping;
+		await initializing;
+		expect(get(s).status).toBe(action === 'logout' ? 'signed-out' : 'closed');
+		expect(opened!.getSyncState().status).toBe('closed');
+	});
+	it('offline revocation failure leaves the app explicitly signed out', async () => {
+		const a = auth(user(ALICE)),
+			s = session(a);
+		await s.init();
+		a.logout.mockRejectedValue(new Error('offline revocation'));
+		await expect(s.logout()).rejects.toThrow('offline revocation');
+		expect(get(s)).toMatchObject({ status: 'signed-out', error: expect.any(Error) });
+		expect(JSON.parse(localStorage.getItem(markerKey)!)).toMatchObject({ did: null });
+	});
+	it('selection persistence failure leaves the current data visible instead of pretending logout succeeded', async () => {
+		const a = auth(user(ALICE)),
+			s = session(a);
+		await s.init();
+		const data = ready(s);
+		vi.spyOn(localStorage, 'setItem').mockImplementation(() => {
+			throw new Error('storage blocked');
+		});
+		await expect(s.logout()).rejects.toThrow('storage blocked');
+		expect(ready(s)).toBe(data);
+		expect(a.logout).not.toHaveBeenCalled();
+	});
+	it('teardown retains selection and cannot be undone by late auth callbacks', async () => {
+		const a = auth(user(ALICE)),
+			s = session(a);
+		await s.init();
+		await s.close();
+		a.user.set(user(BOB));
+		expect(get(s)).toEqual({ status: 'closed' });
+		expect(JSON.parse(localStorage.getItem(markerKey)!)).toMatchObject({ did: ALICE });
+	});
+});

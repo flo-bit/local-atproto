@@ -1,102 +1,64 @@
-# `@svelte-atproto/local`
+# @svelte-atproto/local
 
-Thin Svelte readable stores for [`local-atproto`](https://www.npmjs.com/package/local-atproto). It does not own OAuth, UI, or publication policy.
-
-## Install
-
-```sh
-pnpm add local-atproto @svelte-atproto/local
-```
-
-## Personal-data stores
+Thin Svelte stores and one browser-OAuth lifecycle helper for private `local-atproto` data. Requires Svelte 5 and `@svelte-atproto/oauth` 0.4.1 or later compatible 0.4.x.
 
 ```ts
-import {
-	personalCollectionStore,
-	personalRecordStore,
-	personalSyncStore
-} from '@svelte-atproto/local';
+import { createAtprotoBrowserAuth } from '@svelte-atproto/oauth/browser';
+import { createPersonalDataSession } from '@svelte-atproto/local';
 
+export const auth = createAtprotoBrowserAuth({
+	origin: 'https://notes.example',
+	scope: [
+		'atproto',
+		'space:com.example.notes.personal?authority=self&skey=main&collection=com.example.note&action=read_self&action=create&action=update&action=delete&manage=create'
+	]
+});
+export const session = createPersonalDataSession({
+	auth,
+	spaceType: 'com.example.notes.personal'
+});
+```
+
+Call `session.init()` on mount. It owns `auth.init()`; do not initialize auth separately. Import/factory creation is SSR-safe. `init()` is idempotent in the browser.
+
+Browser OAuth requires a secure context and Web Locks. For full TypeScript checking of the OAuth SDK declarations without `skipLibCheck`, include the ES2024 library types (`PromiseWithResolvers`), alongside DOM types.
+
+The session is readable:
+
+- `signed-out`: no active data; optional `error` reports failed remote logout after local sign-out.
+- `opening`: switching/opening the account's database; old values must not be shown.
+- `ready`: `data` is the immutable owner-bound instance, usable locally even without valid auth.
+- `error`: local opening/initialization failed; `error` is available.
+- `closed`: helper was torn down and cannot be reused.
+
+Render the editor in `{#key $session.data}` when ready. Create stores against that instance:
+
+```ts
+import { collectionStore, recordStore, syncStore } from '@svelte-atproto/local';
 const notes = data.collection(ComExampleNote.mainSchema);
-const allNotes = personalCollectionStore(notes);
-const currentNote = personalRecordStore(notes, id);
-const sync = personalSyncStore(data);
+const list = collectionStore(notes); // { loading, data: entries[], error? }
+const one = recordStore(notes, id); // { loading, data: entry | undefined, error? }
+const sync = syncStore(data); // status, pendingCount, lastSyncedAt?, error?
 ```
 
-Collection/record stores expose `AsyncState` containing typed entries (`id`, local `revision`, `pending`, `valid`, and `value`). Invalid remote records are retained as invalid entries rather than removed. Check `entry.valid` before using the inferred value. Queries react to local writes and incoming snapshots and immediately clear previous-account data on account transitions. Use `expectedRevision` when saving a previously loaded editor buffer; incoming UI updates must not themselves trigger outgoing writes.
+Query stores clear on close/resubscription and suppress stale async results. They do not manage accounts or implement a second sync engine.
 
-The sync store exposes local-only/idle/syncing/error/closed status and the current target. See [the personal-data guide](https://github.com/flo-bit/local-atproto/blob/main/PERSONAL_DATA.md). Personal-data synchronization is owned by the core, not these bindings.
+## Offline and logout
 
-## Explicit outbox usage
+The integration remembers only an authenticated DID and active/signed-out selection in its own app-scoped localStorage marker. It never reads OAuth SDK storage or persists clients/tokens. No anonymous dataset is opened before the first authenticated selection.
 
-Create the outbox in the browser:
+A failed/expired OAuth restoration keeps remembered data locally usable. `isLoggedIn === false` is **not** treated as explicit logout. A new authenticated DID closes the previous instance and opens its separate database. Selection changes and explicit logout propagate to other tabs.
 
 ```ts
-// src/lib/outbox.ts
-import { createOutbox } from 'local-atproto';
+await flushEditorBuffers(); // your responsibility; keep editor open if this fails
+await session.logout(); // hide/close data, retain DB/pending changes, delegate OAuth logout
 
-let instance: ReturnType<typeof createOutbox> | undefined;
-
-export function getOutbox() {
-	return (instance ??= createOutbox({ namespace: 'com.example.notes' }));
-}
+// On component teardown, instead:
+await session.close(); // release resources without forgetting the active selection
 ```
 
-Then bind a workspace and its staged writes:
+Use `session.logout()`, not raw `auth.logout()`, for every app sign-out. A signed-out selection prevents automatic cached-data reopening on reload, even if a stale OAuth session remains. A fresh successful authorization callback can reopen it. Failed remote revocation does not undo local sign-out.
 
-```svelte
-<script lang="ts">
-	import type { AtprotoOutbox } from 'local-atproto';
-	import { workspaceStore, writesStore } from '@svelte-atproto/local';
+OAuth, permission requests, refresh, DPoP and revocation remain in the existing auth package. No general provider adapter framework is included. The core can also be used without Svelte or this helper.
 
-	let {
-		outbox,
-		workspaceId
-	}: {
-		outbox: AtprotoOutbox;
-		workspaceId: string;
-	} = $props();
-
-	// If workspaceId can change, key/remount this component for the new ID.
-	const workspace = workspaceStore(outbox, workspaceId);
-	const writes = writesStore(outbox, workspaceId);
-</script>
-
-{#if $workspace.loading}
-	<p>Loading local workspace…</p>
-{:else if $workspace.error}
-	<p>{String($workspace.error)}</p>
-{:else}
-	<p>Revision {$workspace.data?.revision}</p>
-	<pre>{JSON.stringify($writes.data, null, 2)}</pre>
-{/if}
-```
-
-Publication state and progress:
-
-```svelte
-<script lang="ts">
-	import { publicationStore, publicationProgressStore } from '@svelte-atproto/local';
-
-	const attempt = publicationStore(outbox, attemptId);
-	const progress = publicationProgressStore(outbox, attemptId);
-</script>
-
-<p>Status: {$attempt.data?.status}</p>
-{#if $progress}
-	<progress value={$progress.completed} max={$progress.total}></progress>
-{/if}
-```
-
-## Stores
-
-- `workspaceStore(outbox, id)` → `AsyncState<Workspace | undefined>`
-- `workspaceListStore(outbox, query?)` → `AsyncState<Workspace[]>`
-- `writesStore(outbox, workspaceId)` → `AsyncState<StagedWrite[]>`
-- `publicationStore(outbox, attemptId)` → `AsyncState<PublicationAttempt | undefined>`
-- `publicationListStore(outbox, query?)` → `AsyncState<PublicationAttempt[]>`
-- `publicationProgressStore(outbox, attemptId)` → durable checkpoint-derived `PublicationProgress | undefined`, then live updates
-
-`AsyncState` always keeps a correctly shaped `data` value and retains the latest accepted data if a refresh fails. Obsolete responses cannot replace it; workspace removal invalidates writes. Imports are SSR-safe; IndexedDB is only touched when the core's `createOutbox` or `openPersonalData` is called.
-
-See the [Field Notes example](https://github.com/flo-bit/local-atproto/tree/main/examples/field-notes) for OAuth handoff, editing, publication, retries, and continued updates.
+See the [private-data guide](https://github.com/flo-bit/local-atproto/blob/main/PERSONAL_DATA.md) for the experimental protocol, required consumer override, actual Spaces scopes, LWW semantics, and security limits. Local data is unencrypted, and logout does not erase it. Real scoped live browser OAuth remains unverified.

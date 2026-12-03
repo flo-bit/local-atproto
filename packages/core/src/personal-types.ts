@@ -1,9 +1,15 @@
+import type { Client } from '@atcute/client';
 import type { Blob as AtprotoBlob, LegacyBlob, Did, Nsid } from '@atcute/lexicons';
 import type * as v from '@atcute/lexicons/validations';
-import type { LocalBlobRef } from './types.js';
 
+export interface LocalBlobRef {
+	readonly $atprotoLocal: 'blob';
+	/** Raw content CID, computed before upload. */
+	readonly key: string;
+	readonly mimeType: string;
+	readonly size: number;
+}
 export type PersonalRecordSchema = v.RecordSchema<v.RecordObjectSchema, v.RecordKeySchema>;
-/** Only blobs need placeholders; relative application IDs remain ordinary strings. */
 export type PersonalValue<T> = T extends LegacyBlob
 	? never
 	: T extends AtprotoBlob
@@ -25,21 +31,26 @@ export type PersonalEntry<T> = EntryMetadata &
 	({ valid: true; value: T } | { valid: false; value: unknown; error: string });
 export interface PersonalWriteOptions {
 	expectedRevision?: number;
-	/** Unknown/invalid remote content is protected from implicit replacement. */
 	replaceInvalid?: boolean;
 }
+export interface OpenPersonalDataOptions {
+	did: Did;
+	spaceType: Nsid;
+}
+export interface PersonalAuth {
+	did: Did;
+	client: Pick<Client, 'get' | 'post'>;
+}
+/** Internal transport contract, not a public extension point. */
 export interface SpaceSnapshot {
 	revision: string;
 	records: Array<{ collection: Nsid; rkey: string; record: Record<string, unknown> }>;
 }
-/** Bound to exactly one owner and space. Never persist credentials in this object. */
 export interface PersonalConnection {
 	readonly did: Did;
 	readonly space: string;
-	/** Must refuse public/shared spaces. create=false must never recreate a missing space. */
 	ensureSpace(options: { create: boolean; signal: AbortSignal }): Promise<void>;
 	getRevision(signal: AbortSignal): Promise<string | null>;
-	/** Return a complete, integrity-checked snapshot, not an appview or paginated partial result. */
 	getRepo(signal: AbortSignal): Promise<SpaceSnapshot>;
 	putRecord(input: {
 		collection: Nsid;
@@ -47,21 +58,9 @@ export interface PersonalConnection {
 		record: Record<string, unknown>;
 		signal: AbortSignal;
 	}): Promise<void>;
-	/** Missing records must count as success. */
 	deleteRecord(input: { collection: Nsid; rkey: string; signal: AbortSignal }): Promise<void>;
 	uploadBlob(blob: Blob, signal: AbortSignal): Promise<AtprotoBlob>;
 	getBlob(blob: AtprotoBlob, signal: AbortSignal): Promise<Blob>;
-}
-export interface OpenPersonalDataOptions {
-	namespace: string;
-	spaceType: Nsid;
-	skey?: string;
-	/** Separate from the existing outbox database; no destructive prototype migration. */
-	databaseName?: string;
-	/** Automatic foreground retry/poll interval. Default 30 seconds. 0 disables the timer. */
-	syncIntervalMs?: number;
-	broadcast?: boolean;
-	onStorageEvent?: (type: 'storage-blocked' | 'storage-closed') => void;
 }
 export type PersonalErrorCode =
 	| 'invalid-record'
@@ -89,20 +88,18 @@ export class PersonalDataError extends Error {
 }
 export interface PersonalSyncState {
 	status: 'local-only' | 'idle' | 'syncing' | 'error' | 'closed';
-	target?: { did: Did; space: string };
+	pendingCount: number;
 	lastSyncedAt?: number;
 	error?: { code: PersonalErrorCode; message: string };
 }
 export type PersonalDataEvent =
 	| { type: 'records-changed'; collection?: Nsid }
-	| { type: 'scope-changed' }
 	| { type: 'sync-changed' }
 	| { type: 'storage-blocked' | 'storage-closed' };
 export type PersonalDataListener = (event: PersonalDataEvent) => void;
-
 export function personalError(error: unknown): PersonalDataError {
 	if (error instanceof PersonalDataError) return error;
-	if (error instanceof Error && error.name === 'QuotaExceededError')
-		return new PersonalDataError('quota', 'Local storage quota exceeded; the write was not saved.');
-	return new PersonalDataError('storage-error', 'Local storage operation failed.');
+	return error instanceof Error && error.name === 'QuotaExceededError'
+		? new PersonalDataError('quota', 'Local storage quota exceeded; the write was not saved.')
+		: new PersonalDataError('storage-error', 'Local storage operation failed.');
 }

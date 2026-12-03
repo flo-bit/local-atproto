@@ -2,13 +2,12 @@ import 'fake-indexeddb/auto';
 import { Client } from '@atcute/client';
 import { toBytes } from '@atcute/cbor';
 import { createSync, toString as cidString } from '@atcute/cid';
-import { sha256 } from '@noble/hashes/sha2.js';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createAtcutePersonalConnection } from '../src/spaces.js';
 import { openPersonalData, type PersonalData } from '../src/index.js';
 import { ComExampleNote } from './fixtures/generated/index.js';
 import { ALICE, SPACE_TYPE, note } from './personal-helpers.js';
-import { databaseName } from './helpers.js';
+import { useDevice } from './helpers.js';
 import { archive, expected, REV } from './space-fixtures.js';
 
 function pds() {
@@ -17,19 +16,20 @@ function pds() {
 	const state = {
 		exists: true,
 		policy: { $type: 'com.atproto.personalspace.policy' } as Record<string, unknown>,
-		members: [] as unknown[],
-		memberCursor: undefined as string | undefined,
 		unsupported: false,
 		createRace: false,
 		wrongSpace: false,
 		wrongRepo: false,
 		corrupt: false,
-		creates: 0
+		creates: 0,
+		missingRepo: false,
+		status: 200,
+		rev: REV
 	};
 	const client = new Client({
 		handler: async (path, init) => {
-			const url = new URL(path, 'https://pds.example');
-			const method = url.pathname.split('/').pop()!;
+			const url = new URL(path, 'https://pds.example'),
+				method = url.pathname.split('/').pop()!;
 			const input =
 				typeof init.body === 'string'
 					? (JSON.parse(init.body) as Record<string, unknown>)
@@ -40,14 +40,16 @@ function pds() {
 					status,
 					headers: { 'content-type': 'application/json' }
 				});
+			if (state.status !== 200)
+				return json({ error: 'Denied', message: 'secret server details' }, state.status);
 			if (state.unsupported) return json({ error: 'XRPCNotSupported' }, 400);
-			if (method === 'com.atproto.space.getSpace') {
-				if (!state.exists) return json({ error: 'SpaceNotFound' }, 400);
-				return json({
-					uri: state.wrongSpace ? `${expected.space}-other` : expected.space,
-					policy: state.policy
-				});
-			}
+			if (method === 'com.atproto.space.getSpace')
+				return state.exists
+					? json({
+							uri: state.wrongSpace ? `${expected.space}-other` : expected.space,
+							policy: state.policy
+						})
+					: json({ error: 'SpaceNotFound' }, 400);
 			if (method === 'com.atproto.space.createSpace') {
 				state.exists = true;
 				state.creates++;
@@ -55,31 +57,31 @@ function pds() {
 				state.policy = input!.policy as Record<string, unknown>;
 				return json({ uri: expected.space });
 			}
-			if (method === 'com.atproto.memberspace.listMembers')
-				return json({ members: state.members, cursor: state.memberCursor });
 			if (method === 'com.atproto.space.getLatestCommit')
-				return json({
-					commit: {
-						ver: 1,
-						repo: state.wrongRepo ? 'did:plc:bob' : ALICE,
-						space: expected.space,
-						rev: REV,
-						data: toBytes(sha256(new Uint8Array(2048)))
-					}
-				});
-			if (method === 'com.atproto.space.getRepo') {
-				const bytes = archive(
-					[['com.example.note/one', note('from PDS')]],
-					state.corrupt ? { data: toBytes(new Uint8Array(32)) } : {}
+				return state.missingRepo
+					? json({ error: 'RepoNotFound' }, 400)
+					: json({
+							commit: {
+								ver: 1,
+								repo: state.wrongRepo ? 'did:plc:bob' : ALICE,
+								space: expected.space,
+								rev: state.rev,
+								data: toBytes(new Uint8Array(32))
+							}
+						});
+			if (method === 'com.atproto.space.getRepo')
+				return new Response(
+					archive([['com.example.note/one', note('from PDS')]], {
+						rev: state.rev,
+						...(state.corrupt ? { data: toBytes(new Uint8Array(32)) } : {})
+					})
 				);
-				return new Response(bytes, { headers: { 'content-type': 'application/octet-stream' } });
-			}
 			if (method === 'com.atproto.space.putRecord')
 				return json({
 					uri: `${expected.space}/${ALICE}/${input?.collection}/${input?.rkey}`,
 					cid: cidString(createSync(0x71, new Uint8Array([1])))
 				});
-			if (method === 'com.atproto.space.deleteRecord') return new Response(null, { status: 200 });
+			if (method === 'com.atproto.space.deleteRecord') return new Response(null);
 			return json({ error: 'UnknownMethod' }, 400);
 		}
 	});
@@ -94,23 +96,19 @@ const instances: PersonalData[] = [];
 afterEach(async () => {
 	await Promise.all(instances.splice(0).map((d) => d.close()));
 });
-async function data() {
-	const d = await openPersonalData({
-		namespace: 'com.example.notes',
-		spaceType: SPACE_TYPE,
-		databaseName: databaseName('spaces'),
-		broadcast: false,
-		syncIntervalMs: 0
-	});
+async function data(mock: ReturnType<typeof pds>) {
+	useDevice();
+	const d = await openPersonalData({ did: ALICE, spaceType: SPACE_TYPE });
 	instances.push(d);
+	await d.connect({ did: ALICE, client: mock.client });
 	return d;
 }
+const signal = () => new AbortController().signal;
 
-describe('experimental atcute Spaces adapter', () => {
-	it('uses owner OAuth methods and decodes a complete STAR snapshot', async () => {
-		const mock = pds();
-		const d = await data();
-		await d.connect(mock.connection);
+describe('internal personalspace transport', () => {
+	it('uses only owner OAuth reads and verifies the full STAR repo', async () => {
+		const mock = pds(),
+			d = await data(mock);
 		await d.sync();
 		expect(await d.collection(ComExampleNote.mainSchema).get('one')).toMatchObject({
 			valid: true,
@@ -122,16 +120,15 @@ describe('experimental atcute Spaces adapter', () => {
 			'com.atproto.space.getLatestCommit',
 			'com.atproto.space.getRepo'
 		]);
-		for (const c of mock.calls.filter((c) => c.method !== 'com.atproto.space.getSpace')) {
+		for (const c of mock.calls.slice(1)) {
 			expect(c.params.get('repo')).toBe(ALICE);
 			expect(c.params.get('space')).toBe(expected.space);
 		}
 	});
-	it('creates the deterministic owner-only space, then verifies its policy before writing', async () => {
+	it('creates only personalspace and verifies the resulting identity/policy', async () => {
 		const mock = pds();
 		mock.state.exists = false;
-		await mock.connection.ensureSpace({ create: true, signal: new AbortController().signal });
-		expect(mock.state.creates).toBe(1);
+		await mock.connection.ensureSpace({ create: true, signal: signal() });
 		expect(mock.calls.find((c) => c.method.endsWith('.createSpace'))?.input).toEqual({
 			spaceType: SPACE_TYPE,
 			skey: 'main',
@@ -139,62 +136,31 @@ describe('experimental atcute Spaces adapter', () => {
 		});
 		mock.state.exists = false;
 		await expect(
-			mock.connection.ensureSpace({ create: false, signal: new AbortController().signal })
+			mock.connection.ensureSpace({ create: false, signal: signal() })
 		).rejects.toMatchObject({ code: 'space-missing' });
 		expect(mock.state.creates).toBe(1);
 	});
 	it.each([
+		{ $type: 'com.atproto.memberspace.policy' },
+		{ $type: 'com.atproto.memberspace.policy', publicRead: false, publicWrite: false },
 		{ $type: 'com.atproto.memberspace.policy', publicRead: true },
-		{ $type: 'com.atproto.memberspace.policy', publicWrite: true },
-		{ $type: 'com.atproto.memberspace.policy', publicRead: 'false' },
-		{ $type: 'com.atproto.memberspace.policy', publicWrite: null },
 		{ $type: 'com.atproto.managedspace.policy', managingApp: 'did:web:app.example' },
 		{ $type: 'com.example.unknownPolicy' }
-	])('refuses unsafe policy %j before any record or blob writes', async (policy) => {
+	])('refuses every other policy without listing members or writing: %j', async (policy) => {
 		const mock = pds();
 		mock.state.policy = policy;
-		const d = await data();
-		await d.connect(mock.connection);
-		await d.collection(ComExampleNote.mainSchema).create({ title: '', text: 'private' });
+		const d = await data(mock);
+		await d.collection(ComExampleNote.mainSchema).put('one', { title: '', text: 'private' });
 		await expect(d.sync()).rejects.toMatchObject({ code: 'unsafe-space' });
-		expect(
-			mock.calls.some((c) => c.method.endsWith('.putRecord') || c.method.endsWith('.uploadBlob'))
-		).toBe(false);
-	});
-	it.each([{}, { publicRead: false, publicWrite: false }])(
-		'accepts a migrated private memberspace with an empty member list: %j',
-		async (flags) => {
-			const mock = pds();
-			mock.state.policy = { $type: 'com.atproto.memberspace.policy', ...flags };
-			await mock.connection.ensureSpace({ create: false, signal: new AbortController().signal });
-			expect(mock.calls.map((c) => c.method)).toEqual([
-				'com.atproto.space.getSpace',
-				'com.atproto.memberspace.listMembers'
-			]);
-			expect(mock.calls[1]?.params.get('space')).toBe(expected.space);
-			expect(mock.calls[1]?.params.get('limit')).toBe('1');
-		}
-	);
-	it.each(['member', 'cursor'] as const)('refuses a shared memberspace (%s)', async (mode) => {
-		const mock = pds();
-		mock.state.policy = { $type: 'com.atproto.memberspace.policy' };
-		if (mode === 'member') mock.state.members = [{ did: 'did:plc:bob', read: true, write: false }];
-		else mock.state.memberCursor = 'more';
-		const d = await data();
-		await d.connect(mock.connection);
-		await d.collection(ComExampleNote.mainSchema).create({ title: '', text: 'private' });
-		await expect(d.sync()).rejects.toMatchObject({ code: 'unsafe-space' });
-		expect(
-			mock.calls.every((c) => c.method.endsWith('.getSpace') || c.method.endsWith('.listMembers'))
-		).toBe(true);
+		expect(mock.calls.map((c) => c.method)).toEqual(['com.atproto.space.getSpace']);
 	});
 	it('rechecks the winning policy after a concurrent create', async () => {
 		const mock = pds();
 		mock.state.exists = false;
 		mock.state.createRace = true;
-		mock.state.policy = { $type: 'com.atproto.memberspace.policy', publicRead: true };
+		mock.state.policy = { $type: 'com.atproto.memberspace.policy' };
 		await expect(
-			mock.connection.ensureSpace({ create: true, signal: new AbortController().signal })
+			mock.connection.ensureSpace({ create: true, signal: signal() })
 		).rejects.toMatchObject({ code: 'unsafe-space' });
 		expect(mock.calls.map((c) => c.method)).toEqual([
 			'com.atproto.space.getSpace',
@@ -202,42 +168,66 @@ describe('experimental atcute Spaces adapter', () => {
 			'com.atproto.space.getSpace'
 		]);
 	});
-	it('refuses a policy describing another space', async () => {
+	it('rejects descriptions for another space', async () => {
 		const mock = pds();
 		mock.state.wrongSpace = true;
 		await expect(
-			mock.connection.ensureSpace({ create: false, signal: new AbortController().signal })
+			mock.connection.ensureSpace({ create: false, signal: signal() })
 		).rejects.toMatchObject({ code: 'unsafe-space' });
 	});
-	it('keeps data pending on an unsupported PDS and never falls back to public writes', async () => {
+	it('keeps pending work on unsupported PDSes and never falls back to public writes', async () => {
 		const mock = pds();
 		mock.state.unsupported = true;
-		const d = await data();
-		const notes = d.collection(ComExampleNote.mainSchema);
-		await notes.create({ title: '', text: 'private' }, { id: 'private' });
-		await d.connect(mock.connection, { adoptAnonymous: true });
+		const d = await data(mock);
+		await d.collection(ComExampleNote.mainSchema).put('one', { title: '', text: 'private' });
 		await expect(d.sync()).rejects.toMatchObject({ code: 'unsupported' });
-		expect(await notes.get('private')).toMatchObject({ pending: true });
+		expect(d.getSyncState().pendingCount).toBe(1);
 		expect(mock.calls.map((c) => c.method)).toEqual(['com.atproto.space.getSpace']);
 	});
-	it('rejects wrong-account commits and corrupted archive digests without changing local data', async () => {
-		for (const mode of ['wrongRepo', 'corrupt'] as const) {
+	it.each(['wrongRepo', 'corrupt'] as const)(
+		'rejects invalid snapshots without changing local data: %s',
+		async (mode) => {
 			const mock = pds();
 			mock.state[mode] = true;
-			const d = await data();
-			await d.connect(mock.connection);
+			const d = await data(mock);
 			await expect(d.sync()).rejects.toMatchObject({ code: 'invalid-snapshot' });
 			expect(await d.collection(ComExampleNote.mainSchema).list()).toEqual([]);
 		}
+	);
+	it('retains the prior complete cache after a corrupt refresh', async () => {
+		const mock = pds(),
+			d = await data(mock);
+		await d.sync();
+		const before = await d.collection(ComExampleNote.mainSchema).get('one');
+		mock.state.corrupt = true;
+		mock.state.rev = '3jzfcijpj2z2b';
+		await expect(d.sync()).rejects.toMatchObject({ code: 'invalid-snapshot' });
+		expect(await d.collection(ComExampleNote.mainSchema).get('one')).toEqual(before);
 	});
-	it('enforces request-byte limits before dispatch and validates returned permissioned URIs', async () => {
+	it('distinguishes empty repos from missing spaces', async () => {
+		const mock = pds();
+		mock.state.missingRepo = true;
+		expect(await mock.connection.getRevision(signal())).toBeNull();
+		mock.state.exists = false;
+		await expect(mock.connection.getRevision(signal())).rejects.toMatchObject({
+			code: 'space-missing'
+		});
+	});
+	it.each([401, 403])('maps missing permissions to safe auth errors (%s)', async (status) => {
+		const mock = pds();
+		mock.state.status = status;
+		await expect(
+			mock.connection.ensureSpace({ create: false, signal: signal() })
+		).rejects.toMatchObject({ code: 'auth-required' });
+	});
+	it('enforces JSON byte limits before dispatch and checks permissioned write URIs', async () => {
 		const mock = pds();
 		await expect(
 			mock.connection.putRecord({
 				collection: 'com.example.note',
 				rkey: 'one',
 				record: note('x'.repeat(1_000_000)),
-				signal: new AbortController().signal
+				signal: signal()
 			})
 		).rejects.toMatchObject({ code: 'invalid-record' });
 		expect(mock.calls).toHaveLength(0);
@@ -245,13 +235,9 @@ describe('experimental atcute Spaces adapter', () => {
 			collection: 'com.example.note',
 			rkey: 'one',
 			record: note('small'),
-			signal: new AbortController().signal
+			signal: signal()
 		});
-		expect(mock.calls[0]?.input).toMatchObject({
-			repo: ALICE,
-			space: expected.space,
-			record: note('small')
-		});
+		expect(mock.calls[0]?.input).toMatchObject({ repo: ALICE, space: expected.space });
 		expect(mock.calls[0]?.input).not.toHaveProperty('swapRecord');
 	});
 });

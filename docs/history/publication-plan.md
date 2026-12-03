@@ -1,6 +1,6 @@
 # local-atproto — v1 plan
 
-Status: historical v1 plan, superseded by [PUBLICATION_SEMANTICS.md](../../PUBLICATION_SEMANTICS.md). The review follow-up separates portable content from target plans and implements reconciliation, leases, preflight and optional atomic writes. Packages remain unpublished and do not maintain prototype compatibility; the dedicated live-PDS contract test passed on Eurosky. The original design below is retained as history, not the current API contract.
+Status: historical v1 plan, superseded by [PUBLICATION_SEMANTICS.md](./PUBLICATION_SEMANTICS.md). The review follow-up separates portable content from target plans and implements reconciliation, leases, preflight and optional atomic writes. Packages remain unpublished and do not maintain prototype compatibility; the dedicated live-PDS contract test passed on Eurosky. The original design below is retained as history, not the current API contract.
 
 ## 1. Summary
 

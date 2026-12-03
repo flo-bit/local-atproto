@@ -1,6 +1,6 @@
 # Private, local-first records — implementation plan
 
-**Status: agreed direction; implementation not started.** This is the target design, not a description of the current API. It replaces the [historical publication plan](./docs/history/publication-plan.md).
+**Status: private-only reset implemented and automated checks passing; live scoped OAuth/PDS verification outstanding.** This records the design and implementation checklist. Current API/guarantees are in [PERSONAL_DATA.md](./PERSONAL_DATA.md). It replaces the [historical publication plan](./docs/history/publication-plan.md).
 
 ## 1. The one thing this package does
 
@@ -57,7 +57,7 @@ Use the published reference release, not filesystem imports from `98-temp/atprot
 - Retain the matching `@atproto/lex-data` root override while the published `0.0.0` manifest contains an unresolved `workspace:*` dependency. Document that consumers need a root override too; a library's overrides are not inherited.
 - Verify the resolved graph rather than overriding every transitive dependency. Keep independent fixture hashing in devDependencies.
 
-The current example resolves OAuth `0.3.0`; the inspected `04-svelte-atproto/svelte-atproto-oauth` checkout is `0.4.1`. Verify registry availability and update the example/integration to that implementation before relying on its lifecycle behavior. Do not silently leave the example on the old implementation or turn another repository into an accidental runtime file dependency.
+The original example resolved OAuth `0.3.0`. The reset uses published `@svelte-atproto/oauth@0.4.1`, matching the inspected `04-svelte-atproto/svelte-atproto-oauth` implementation, with aligned atcute dependencies. No runtime file dependency on that checkout was introduced.
 
 ## 3. A deliberately small core API
 
@@ -309,7 +309,7 @@ When the data instance changes or closes, immediately clear previous-instance va
 Replace Field Notes' publication-oriented UI with one minimal private-notes example (rename its folder/workspace to `examples/private-notes` / `private-notes`):
 
 - Sign-in screen on first use and after explicit logout.
-- One notes list/editor and an attachment input.
+- One text-only notes list/editor, with new/delete actions. No attachment or download UI.
 - Local persistence immediately on changes, with editor save failures kept visible.
 - Short save/sync feedback and a user-triggered retry/reconnect action when needed.
 - Offline reads/edits after the first authenticated use.
@@ -345,50 +345,50 @@ Implement in reviewable steps, but do not ship a compatibility bridge between ol
 
 ### Phase 1 — contracts and deletion boundary
 
-- [ ] Finalize the small core/session/store types from this plan.
-- [ ] Add owner-database identity and protocol scope tests before replacing persistence.
-- [ ] Establish the new schema/name prefix and explicitly reject owner/metadata mismatch.
-- [ ] Remove publication exports and the unsupported public product surface; mark no migration path.
+- [x] Finalize the small core/session/store types from this plan.
+- [x] Add owner-database identity and protocol scope coverage.
+- [x] Establish the new schema/name prefix and explicitly reject owner/metadata mismatch.
+- [x] Remove publication exports and the unsupported public product surface; mark no migration path.
 
 ### Phase 2 — owner-bound local storage
 
-- [ ] Replace scoped tables with metadata/records/blobs in each account database.
-- [ ] Keep local CAS, schema validation, invalid-record retention, atomic dirty writes, and transaction error handling.
-- [ ] Use raw-CID blob storage and remove upload aliases/duplicate byte copies.
-- [ ] Make disconnect local-only and close terminal; remove anonymous/adoption/account-rebinding code.
-- [ ] Provide accurate pending counts, including deletes and cross-tab mutations.
+- [x] Replace scoped tables with metadata/records/blobs in each account database.
+- [x] Keep local CAS, schema validation, invalid-record retention, atomic dirty writes, and transaction error handling.
+- [x] Use raw-CID blob storage and remove upload aliases/duplicate byte copies.
+- [x] Make disconnect local-only and close terminal; remove anonymous/adoption/account-rebinding code.
+- [x] Provide accurate pending counts, including deletes and cross-tab mutations.
 
 ### Phase 3 — internal personalspace sync
 
-- [ ] Connect the authenticated atcute client directly to the internal transport.
-- [ ] Require personalspace policy only; verify create races and refuse other policies.
-- [ ] Keep the lease, frozen revisions, guarded acknowledgements, LWW retries, and complete snapshot application.
-- [ ] Keep the reference repo helper and canonical validation; no new custom protocol implementation.
-- [ ] Test missing/cleared repos, upload/download races, quota failures, aborts, and late responses.
+- [x] Connect the authenticated atcute client directly to the internal transport.
+- [x] Require personalspace policy only; verify create races and refuse other policies.
+- [x] Keep the lease, frozen revisions, guarded acknowledgements, LWW retries, and complete snapshot application.
+- [x] Keep the reference repo helper and canonical validation; no new custom protocol implementation.
+- [x] Test missing/cleared repos, upload/download races, quota failures, aborts, and late responses.
 
 ### Phase 4 — OAuth integration and Svelte
 
-- [ ] Verify/update the OAuth dependency to the current `04` implementation and its browser SDK contract.
-- [ ] Implement the small session helper with one initialization owner and a non-secret remembered-account marker.
-- [ ] Handle offline restoration, same-DID reconnect, explicit logout, cross-tab logout/account changes, and stale generations.
-- [ ] Keep only the private query/sync stores and test immediate clearing of old-instance values.
-- [ ] Add concrete OAuth space/blob declarations; keep auth/token ownership in `04`.
+- [x] Update to the current published `04` implementation and test its public browser-auth lifecycle contract through mocks.
+- [x] Implement the small session helper with one initialization owner and a non-secret remembered-account marker.
+- [x] Handle offline restoration, same-DID reconnect, explicit logout, cross-tab logout/account changes, and stale generations.
+- [x] Keep only the private query/sync stores and test immediate clearing of old-instance values.
+- [x] Declare only required OAuth permissions; keep auth/token ownership in `04`. The text-only example needs no blob grants.
 
 ### Phase 5 — private example and documentation
 
-- [ ] Replace/rename Field Notes with the private-notes example and its private Lexicons.
-- [ ] Remove publication/viewer routes, demo diagnostics, public scopes, obsolete tests, and dependencies.
-- [ ] Document initial sign-in, offline use, reconnect, retained caches on logout, LWW risks, alpha prerequisites, and the dependency override.
-- [ ] Update package descriptions/exports, root scripts, CI, and the reset changeset.
-- [ ] Archive historical publication docs and fix links. Keep this plan distinct from implemented guarantees until completion.
+- [x] Replace/rename Field Notes with the private-notes example and its private Lexicons.
+- [x] Remove publication/viewer routes, demo diagnostics, public scopes, obsolete tests, and dependencies.
+- [x] Document initial sign-in, offline use, reconnect, retained caches on logout, LWW risks, alpha prerequisites, and the dependency override.
+- [x] Update package descriptions/exports, root scripts, CI, and the reset changeset.
+- [x] Archive historical publication docs and fix links; the guide describes implemented guarantees.
 
 ### Phase 6 — release verification
 
-- [ ] Run the full automated suite and the acceptance matrix below.
-- [ ] Verify production browser bundling and SSR-safe imports; inspect that auth/server-only code is not pulled into the core.
-- [ ] Verify packed core/Svelte packages in a clean consumer with the documented alpha override, not only workspace links.
-- [ ] With explicit consent and a dedicated account, perform the scoped OAuth/private-space smoke test. If unavailable, mark live OAuth unverified rather than claiming completion.
-- [ ] Remove any remaining feature/configuration/export that does not serve this private-data contract.
+- [x] Run the automated suite, including the mocked lifecycle/browser coverage below.
+- [x] Verify production browser bundling and SSR-safe imports; inspect that auth/server-only code is not pulled into the core.
+- [x] Verify packed core/Svelte packages and their public types in a clean consumer with the documented alpha override, not only workspace links.
+- [ ] With explicit consent and a dedicated account, perform the scoped OAuth/private-space smoke test. **Not run; real scoped OAuth and the reset's live PDS flow remain unverified.**
+- [x] Remove unused features/configuration/exports outside this private-data contract.
 
 ## 10. Acceptance tests
 

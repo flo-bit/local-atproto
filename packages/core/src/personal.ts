@@ -1,18 +1,20 @@
-import type { Blob as AtprotoBlob, Did, Nsid } from '@atcute/lexicons';
+import type { Blob as AtprotoBlob, Nsid } from '@atcute/lexicons';
 import { isDid, isNsid, isRecordKey } from '@atcute/lexicons/syntax';
 import * as v from '@atcute/lexicons/validations';
 import { encode } from '@atcute/cbor';
 import { fromString, create as createCid, toString as cidString } from '@atcute/cid';
 import * as TID from '@atcute/tid';
 import { collectLocalBlobRefs, createLocalBlobRef, isLocalBlobRef } from './references.js';
-import type { LocalBlobRef } from './types.js';
 import { PersonalStorage, type StoredPersonalRecord } from './personal-storage.js';
-import { normalizeWrite } from './normalize.js';
+import { normalizeRecord } from './normalize.js';
+import { createAtcutePersonalConnection } from './spaces.js';
 import {
 	PersonalDataError,
 	type CollectionInput,
 	type CollectionValue,
+	type LocalBlobRef,
 	type OpenPersonalDataOptions,
+	type PersonalAuth,
 	type PersonalConnection,
 	type PersonalDataEvent,
 	type PersonalDataListener,
@@ -25,26 +27,16 @@ import {
 
 const MAX_RECORD_BYTES = 1024 * 1024;
 const MAX_BLOB_BYTES = 32 * 1024 * 1024;
-const PLACEHOLDER_CID = 'bafkreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 
-/** Browser-only open; importing the module is SSR-safe. */
+/** Browser-only open; importing the module is SSR-safe. No network access. */
 export async function openPersonalData(options: OpenPersonalDataOptions): Promise<PersonalData> {
-	if (!options.namespace || !isNsid(options.spaceType) || !isRecordKey(options.skey ?? 'main'))
-		throw new TypeError('A namespace, valid spaceType NSID, and valid space key are required.');
-	if (
-		options.syncIntervalMs !== undefined &&
-		(!Number.isFinite(options.syncIntervalMs) || options.syncIntervalMs < 0)
-	)
-		throw new TypeError('syncIntervalMs must be a nonnegative finite number.');
+	if (!isDid(options.did) || !isNsid(options.spaceType))
+		throw new TypeError('An owner DID and app spaceType NSID are required.');
 	let instance: PersonalData | undefined;
-	const storage = await PersonalStorage.open(options, (type) => {
-		options.onStorageEvent?.(type);
-		instance?.storageEvent(type);
-	});
+	const identity = Object.freeze({ did: options.did, spaceType: options.spaceType });
+	const storage = await PersonalStorage.open(identity, (type) => instance?.storageEvent(type));
 	try {
-		const selected = await storage.selectedScope();
-		const scope = selected && validSelectedScope(selected, options) ? selected : 'anonymous';
-		instance = new PersonalData(storage, Object.freeze({ ...options }), scope);
+		instance = new PersonalData(storage, identity, await storage.pendingCount());
 		return instance;
 	} catch (error) {
 		storage.close();
@@ -53,51 +45,64 @@ export async function openPersonalData(options: OpenPersonalDataOptions): Promis
 }
 
 export class PersonalData {
-	#scope = 'anonymous';
+	#identity: Readonly<OpenPersonalDataOptions>;
+	get did() {
+		return this.#identity.did;
+	}
+	get space() {
+		return `at://${this.did}/space/${this.#identity.spaceType}/main`;
+	}
+	#storage: PersonalStorage;
+	#spaceType: OpenPersonalDataOptions['spaceType'];
 	#connection: PersonalConnection | undefined;
 	#controller: AbortController | undefined;
 	#running: Promise<void> | undefined;
 	#resync = false;
 	#closed = false;
-	#transition = false;
+	#generation = 0;
+	#countRequest = 0;
+	#closing?: Promise<void>;
 	#scheduled: ReturnType<typeof setTimeout> | undefined;
-	#interval?: ReturnType<typeof setInterval>;
+	#interval: ReturnType<typeof setInterval>;
 	#channel: BroadcastChannel | undefined;
 	#listeners = new Set<PersonalDataListener>();
-	#state: PersonalSyncState = { status: 'local-only' };
+	#downloads = new Set<Promise<Blob | undefined>>();
+	#state: PersonalSyncState;
 	#wake = () => this.#schedule();
-	readonly blobs: {
-		add: (blob: Blob) => Promise<LocalBlobRef>;
-		get: (
-			ref: LocalBlobRef | AtprotoBlob,
-			options?: { cachedOnly?: boolean }
-		) => Promise<Blob | undefined>;
-		prefetch: (refs: readonly (LocalBlobRef | AtprotoBlob)[]) => Promise<void>;
-	};
-	constructor(
-		readonly storage: PersonalStorage,
-		readonly options: Readonly<OpenPersonalDataOptions>,
-		scope = 'anonymous'
-	) {
-		this.#scope = scope;
-		if (scope !== 'anonymous') {
-			const [did, space] = JSON.parse(scope);
-			this.#state = { status: 'local-only', target: { did, space } };
-		}
-		this.blobs = {
-			add: (blob) => this.#addBlob(blob),
-			get: (ref, options) => this.#getBlob(ref, options?.cachedOnly ?? false),
-			prefetch: async (refs) => {
-				for (const ref of refs) await this.#getBlob(ref, false);
-			}
-		};
-		if (options.broadcast !== false && typeof BroadcastChannel !== 'undefined') {
-			this.#channel = new BroadcastChannel(
-				`local-atproto-personal:${storage.db.name}:${options.namespace}`
+	readonly blobs = {
+		add: (blob: Blob): Promise<LocalBlobRef> => this.#addBlob(blob),
+		get: (ref: LocalBlobRef | AtprotoBlob, options?: { cachedOnly?: boolean }) => {
+			const operation = this.#getBlob(ref, options?.cachedOnly ?? false);
+			this.#downloads.add(operation);
+			void operation.then(
+				() => this.#downloads.delete(operation),
+				() => this.#downloads.delete(operation)
 			);
-			this.#channel.onmessage = ({ data }) => {
-				if (data?.scope !== this.#scope || this.#closed) return;
-				this.#emit({ type: 'records-changed' });
+			return operation;
+		},
+		prefetch: async (refs: readonly (LocalBlobRef | AtprotoBlob)[]) => {
+			for (const ref of refs) await this.blobs.get(ref);
+		}
+	};
+	/** @internal Open through openPersonalData. */
+	constructor(
+		storage: PersonalStorage,
+		options: Readonly<OpenPersonalDataOptions>,
+		pendingCount: number
+	) {
+		this.#storage = storage;
+		this.#identity = options;
+		this.#spaceType = options.spaceType;
+		this.#state = { status: 'local-only', pendingCount };
+		if (typeof BroadcastChannel !== 'undefined') {
+			this.#channel = new BroadcastChannel(storage.db.name);
+			this.#channel.onmessage = () => {
+				if (this.#closed) return;
+				void this.#refreshCount()
+					.then(() => {
+						if (!this.#closed) this.#emit({ type: 'records-changed' });
+					})
+					.catch(() => {});
 				this.#schedule();
 			};
 		}
@@ -106,129 +111,96 @@ export class PersonalData {
 			window.addEventListener('focus', this.#wake);
 		}
 		if (typeof document !== 'undefined') document.addEventListener('visibilitychange', this.#wake);
-		const interval = options.syncIntervalMs ?? 30_000;
-		if (interval) {
-			this.#interval = setInterval(this.#wake, interval);
-			this.#interval.unref?.();
-		}
+		this.#interval = setInterval(this.#wake, 30_000);
+		this.#interval.unref?.();
 	}
 	getSyncState(): PersonalSyncState {
 		return structuredClone(this.#state);
 	}
-	subscribe(listener: PersonalDataListener): () => void {
+	subscribe(listener: PersonalDataListener) {
 		this.#listeners.add(listener);
-		return () => this.#listeners.delete(listener);
+		return () => {
+			this.#listeners.delete(listener);
+		};
 	}
 	#emit(event: PersonalDataEvent) {
 		for (const listener of this.#listeners) {
 			try {
 				listener(event);
 			} catch {
-				/* A subscriber cannot break a durable save. */
+				/* subscribers cannot break durable saves */
 			}
 		}
 	}
-	#changed(scope: string, collection?: Nsid) {
-		if (scope === this.#scope)
-			this.#emit({ type: 'records-changed', ...(collection ? { collection } : {}) });
-		this.#broadcast(scope);
-	}
-	#broadcast(scope: string) {
-		try {
-			this.#channel?.postMessage({ scope });
-		} catch {
-			/* Notifications cannot invalidate a committed write. */
+	async #refreshCount() {
+		const request = ++this.#countRequest;
+		const pendingCount = await this.#storage.pendingCount();
+		if (!this.#closed && request === this.#countRequest) {
+			this.#state = { ...this.#state, pendingCount };
+			this.#emit({ type: 'sync-changed' });
 		}
 	}
-	#setState(state: PersonalSyncState) {
-		this.#state = state;
+	async #changed(collection?: Nsid) {
+		if (this.#closed) return;
+		await this.#refreshCount();
+		if (this.#closed) return;
+		this.#emit({ type: 'records-changed', ...(collection ? { collection } : {}) });
+		try {
+			this.#channel?.postMessage(null);
+		} catch {
+			/* notifications cannot invalidate writes */
+		}
+	}
+	#setState(state: Omit<PersonalSyncState, 'pendingCount'>) {
+		this.#state = {
+			pendingCount: this.#state.pendingCount,
+			...(this.#state.lastSyncedAt ? { lastSyncedAt: this.#state.lastSyncedAt } : {}),
+			...state
+		};
 		this.#emit({ type: 'sync-changed' });
 	}
 	#assertOpen() {
 		if (this.#closed) throw new PersonalDataError('closed', 'Personal data is closed.');
-		if (this.#transition)
-			throw new PersonalDataError('busy', 'An account transition is in progress.');
 	}
-	#assertScope(scope: string) {
-		this.#assertOpen();
-		if (scope !== this.#scope)
-			throw new PersonalDataError(
-				'disconnected',
-				'The active account changed during this operation.'
-			);
-	}
+	/** @internal Storage lifecycle notification. */
 	storageEvent(type: 'storage-blocked' | 'storage-closed') {
-		if (type === 'storage-closed') {
-			this.#closed = true;
-			this.#controller?.abort();
-			this.#setState({ status: 'closed' });
-			this.#cleanup();
-		}
+		if (type === 'storage-closed') void this.close();
 		this.#emit({ type });
 	}
 	collection<S extends PersonalRecordSchema>(schema: S): PersonalCollection<S> {
+		this.#assertOpen();
 		const collection = schema.object.shape.$type.expected;
 		if (!isNsid(collection))
 			throw new TypeError('Expected an atcute record schema with a literal $type NSID.');
 		return new PersonalCollection(this, schema, collection);
 	}
-
-	async connect(
-		connection: PersonalConnection,
-		options: { adoptAnonymous?: boolean } = {}
-	): Promise<void> {
+	async connect(auth: PersonalAuth): Promise<void> {
 		this.#assertOpen();
-		const target = { did: connection.did, space: connection.space };
-		if (
-			!isDid(target.did) ||
-			target.space !==
-				`at://${target.did}/space/${this.options.spaceType}/${this.options.skey ?? 'main'}`
-		)
-			throw new PersonalDataError(
-				'unsafe-space',
-				'Connection must name the configured personal space owned by this account.'
-			);
-		const previousScope = this.#scope;
-		const previousTarget = this.#state.target;
-		this.#transition = true;
-		try {
-			await this.#stop();
-			const scope = JSON.stringify([target.did, target.space]);
-			if (options.adoptAnonymous) await this.storage.adopt(scope);
-			else await this.storage.select(scope);
-			this.#scope = scope;
-			// Capture immutable identity instead of trusting a caller-mutated adapter later.
-			this.#connection = connection;
-			this.#controller = new AbortController();
-		} catch (error) {
-			this.#scope = previousScope;
-			this.#setState({
-				status: 'local-only',
-				...(previousTarget ? { target: previousTarget } : {})
-			});
-			throw error;
-		} finally {
-			this.#transition = false;
-			this.#emit({ type: 'scope-changed' });
-		}
-		this.#setState({ status: 'idle', target });
-		this.#broadcast('anonymous');
-		// Adoption changes the destination dataset even if network sync cannot run.
-		if (options.adoptAnonymous) this.#broadcast(this.#scope);
+		if (auth.did !== this.did)
+			throw new PersonalDataError('unsafe-space', 'This dataset cannot change owners.');
+		const connection = createAtcutePersonalConnection({
+			did: this.did,
+			spaceType: this.#spaceType,
+			client: auth.client
+		});
+		if (connection.did !== this.did || connection.space !== this.space)
+			throw new PersonalDataError('unsafe-space', 'Unexpected connection identity.');
+		const generation = ++this.#generation;
+		await this.#stop();
+		this.#assertOpen();
+		if (generation !== this.#generation)
+			throw new PersonalDataError('disconnected', 'A newer connection replaced this operation.');
+		this.#connection = connection;
+		this.#controller = new AbortController();
+		// A session is not proof of a successful synchronization.
+		this.#setState({ status: 'idle' });
 		this.#schedule();
 	}
 	async disconnect(): Promise<void> {
 		this.#assertOpen();
-		this.#transition = true;
-		try {
-			await this.#stop();
-			await this.storage.select('anonymous');
-		} finally {
-			this.#scope = 'anonymous';
-			this.#transition = false;
-			this.#setState({ status: 'local-only' });
-			this.#emit({ type: 'scope-changed' });
-		}
+		const generation = ++this.#generation;
+		await this.#stop();
+		if (!this.#closed && generation === this.#generation) this.#setState({ status: 'local-only' });
 	}
 	async #stop() {
 		clearTimeout(this.#scheduled);
@@ -236,11 +208,12 @@ export class PersonalData {
 		this.#resync = false;
 		this.#controller?.abort();
 		this.#connection = undefined;
-		await this.#running?.catch(() => {});
 		this.#controller = undefined;
+		await this.#running?.catch(() => {});
+		await Promise.allSettled([...this.#downloads]);
 	}
 	#schedule() {
-		if (this.#closed || this.#transition || !this.#connection) return;
+		if (this.#closed || !this.#connection) return;
 		if (this.#running) {
 			this.#resync = true;
 			return;
@@ -255,45 +228,47 @@ export class PersonalData {
 	async sync(): Promise<void> {
 		this.#assertOpen();
 		if (this.#running) return this.#running;
-		const connection = this.#connection;
-		const signal = this.#controller?.signal;
-		if (!connection || !signal) return;
+		const connection = this.#connection,
+			signal = this.#controller?.signal;
+		if (!connection || !signal)
+			throw new PersonalDataError(
+				'auth-required',
+				'Connect an authenticated session to sync. Local data remains available.'
+			);
 		clearTimeout(this.#scheduled);
 		this.#scheduled = undefined;
-		const scope = this.#scope;
-		this.#running = this.#synchronize(connection, scope, signal);
+		const running = this.#synchronize(connection, signal);
+		this.#running = running;
 		try {
-			await this.#running;
+			await running;
 		} finally {
-			this.#running = undefined;
+			if (this.#running === running) this.#running = undefined;
 			if (this.#resync) {
 				this.#resync = false;
 				this.#schedule();
 			}
 		}
 	}
-	async #synchronize(connection: PersonalConnection, scope: string, connectionSignal: AbortSignal) {
-		const pass = new AbortController();
-		const abort = () => pass.abort();
+	async #synchronize(connection: PersonalConnection, connectionSignal: AbortSignal) {
+		const pass = new AbortController(),
+			abort = () => pass.abort();
 		connectionSignal.addEventListener('abort', abort, { once: true });
 		if (connectionSignal.aborted) pass.abort();
-		const signal = pass.signal;
-		let leaseError: unknown;
-		const owner = crypto.randomUUID();
-		let heartbeat: ReturnType<typeof setInterval> | undefined;
-		const [did, space] = JSON.parse(scope) as [Did, string];
-		const target = { did, space };
-		let acquired = false;
+		const signal = pass.signal,
+			owner = crypto.randomUUID();
+		let acquired = false,
+			leaseError: unknown,
+			heartbeat: ReturnType<typeof setInterval> | undefined;
 		const active = async () => {
 			if (
 				signal.aborted ||
+				this.#closed ||
 				this.#connection !== connection ||
-				this.#scope !== scope ||
-				connection.did !== target.did ||
-				connection.space !== target.space
+				connection.did !== this.did ||
+				connection.space !== this.space
 			)
 				throw new PersonalDataError('disconnected', 'The synchronization connection changed.');
-			if (!(await this.storage.lease(scope, owner, false, acquired)))
+			if (!(await this.#storage.lease(owner, false, acquired)))
 				throw new PersonalDataError(
 					'busy',
 					'Another tab is syncing this space or its lease was lost.'
@@ -303,42 +278,46 @@ export class PersonalData {
 		try {
 			await active();
 			heartbeat = setInterval(() => {
-				void active().catch((error: unknown) => {
+				void active().catch((error) => {
 					leaseError = error;
 					pass.abort();
 				});
 			}, 5_000);
 			heartbeat.unref?.();
-			this.#setState({ status: 'syncing', target });
-			const state = await this.storage.state(scope);
+			this.#setState({ status: 'syncing' });
+			const state = await this.#storage.state();
 			await connection.ensureSpace({ create: !state?.provisioned, signal });
 			await active();
-			await this.storage.provisioned(scope, owner);
-			// Freeze this pass; edits during requests remain pending for a later pass.
-			const pending = (await this.storage.list(scope)).filter((r) => r.pending);
+			await this.#storage.provisioned(owner);
+			const pending = (await this.#storage.list()).filter((r) => r.dirty);
+			const uploads = new Map<string, AtprotoBlob>();
 			for (const row of pending) {
 				await active();
 				if (row.deleted) {
 					await connection.deleteRecord({ collection: row.collection, rkey: row.id, signal });
 					await active();
-					await this.storage.acknowledge(scope, owner, row);
+					await this.#storage.acknowledge(owner, row);
 				} else {
-					const uploads = new Map<string, AtprotoBlob>();
 					for (const ref of collectLocalBlobRefs(row.value)) {
-						const asset = await this.storage.asset(scope, ref.key);
+						const asset = await this.#storage.asset(ref.key);
 						if (!asset || asset.bytes.byteLength !== ref.size || asset.mimeType !== ref.mimeType)
-							throw new PersonalDataError('missing-blob', `Missing local blob: ${ref.key}`);
-						// Upload again on a later attempt: unreferenced remote uploads may have expired.
+							throw new PersonalDataError(
+								'missing-blob',
+								'Local blob bytes or metadata are missing.'
+							);
+						if (uploads.has(ref.key)) continue;
 						await active();
 						const uploaded = await connection.uploadBlob(
 							new Blob([asset.bytes], { type: asset.mimeType }),
 							signal
 						);
 						await verifyBlob(uploaded, new Uint8Array(asset.bytes));
-						if (uploaded.mimeType !== ref.mimeType)
-							throw new PersonalDataError('invalid-record', 'Blob upload changed its MIME type.');
+						if (uploaded.mimeType !== ref.mimeType || uploaded.ref.$link !== ref.key)
+							throw new PersonalDataError(
+								'invalid-snapshot',
+								'Blob upload changed its content or MIME type.'
+							);
 						await active();
-						await this.storage.mapUpload(scope, ref.key, uploaded.ref.$link);
 						uploads.set(ref.key, uploaded);
 					}
 					const materialized = replaceBlobs(row.value, (ref) => uploads.get(ref.key)!) as Record<
@@ -358,14 +337,14 @@ export class PersonalData {
 						signal
 					});
 					await active();
-					await this.storage.acknowledge(scope, owner, row, materialized);
+					await this.#storage.acknowledge(owner, row, materialized);
 				}
-				this.#changed(scope, row.collection);
+				await this.#changed(row.collection);
 			}
 			await active();
 			const revision = await connection.getRevision(signal);
 			await active();
-			const baseline = await this.storage.state(scope);
+			const baseline = await this.#storage.state();
 			if (revision === null) {
 				if (baseline?.seenRemote)
 					throw new PersonalDataError(
@@ -376,13 +355,14 @@ export class PersonalData {
 				const snapshot = await connection.getRepo(signal);
 				validateSnapshot(snapshot);
 				await active();
-				await this.storage.applySnapshot(scope, owner, snapshot);
-				this.#changed(scope);
+				await this.#storage.applySnapshot(owner, snapshot);
+				await this.#changed();
 			}
 			await active();
-			this.#setState({ status: 'idle', target, lastSyncedAt: Date.now() });
+			await this.#refreshCount();
+			this.#setState({ status: 'idle', lastSyncedAt: Date.now() });
 		} catch (error) {
-			if (!connectionSignal.aborted && this.#connection === connection && this.#scope === scope) {
+			if (!connectionSignal.aborted && !this.#closed && this.#connection === connection) {
 				const cause = leaseError ?? error;
 				const failure =
 					cause instanceof PersonalDataError
@@ -393,7 +373,6 @@ export class PersonalData {
 							);
 				this.#setState({
 					status: 'error',
-					target,
 					error: { code: failure.code, message: failure.message }
 				});
 				throw failure;
@@ -401,22 +380,20 @@ export class PersonalData {
 		} finally {
 			clearInterval(heartbeat);
 			connectionSignal.removeEventListener('abort', abort);
-			await this.storage.lease(scope, owner, true).catch(() => {});
+			if (acquired) await this.#storage.lease(owner, true).catch(() => {});
 		}
 	}
-
+	/** @internal Collection implementation. */
 	async read(collection: Nsid, id?: string) {
 		this.#assertOpen();
-		const scope = this.#scope;
 		const rows =
 			id === undefined
-				? await this.storage.list(scope)
-				: [await this.storage.get(scope, collection, id)];
-		this.#assertScope(scope);
-		return rows.filter(
-			(r): r is StoredPersonalRecord => !!r && !r.deleted && r.collection === collection
-		);
+				? await this.#storage.list(collection)
+				: [await this.#storage.get(collection, id)];
+		this.#assertOpen();
+		return rows.filter((r): r is StoredPersonalRecord => !!r && !r.deleted);
 	}
+	/** @internal Collection implementation. */
 	async write(
 		schema: PersonalRecordSchema,
 		collection: Nsid,
@@ -425,22 +402,13 @@ export class PersonalData {
 		options: PersonalWriteOptions
 	) {
 		this.#assertOpen();
-		const scope = this.#scope;
 		if (!isRecordKey(id) || !v.safeParse(schema.key, id).ok)
 			throw new PersonalDataError('invalid-record', 'Record key does not match the lexicon.');
 		if (value !== null) {
-			try {
-				const normalized = normalizeWrite({ action: 'put', collection, rkey: id, record: value });
-				if (normalized.action === 'put') value = normalized.record;
-			} catch {
-				throw new PersonalDataError(
-					'invalid-record',
-					'Record contains a value outside the ATProto data model.'
-				);
-			}
+			value = normalizeRecord(value);
 			validateLocal(schema, value);
 		}
-		const row = await this.storage.write(scope, collection, id, value, (previous) => {
+		const row = await this.#storage.write(collection, id, value, (previous) => {
 			if (
 				options.expectedRevision !== undefined &&
 				options.expectedRevision !== (previous?.revision ?? 0)
@@ -460,74 +428,79 @@ export class PersonalData {
 					'Unsupported remote content is protected. Explicitly opt in to replacing it.'
 				);
 		});
-		this.#changed(scope, collection);
+		await this.#changed(collection);
 		this.#schedule();
-		this.#assertScope(scope);
+		this.#assertOpen();
 		return row;
 	}
 	async #addBlob(blob: Blob): Promise<LocalBlobRef> {
 		this.#assertOpen();
-		const scope = this.#scope;
 		if (!blob.type || blob.size > MAX_BLOB_BYTES)
 			throw new PersonalDataError(
 				'invalid-record',
 				'Blobs need a MIME type and must not exceed 32 MiB.'
 			);
-		const bytes = new Uint8Array(await blob.arrayBuffer());
-		const cid = await createCid(0x55, bytes);
-		const key =
-			`sha256:${Array.from(cid.digest.contents, (b) => b.toString(16).padStart(2, '0')).join('')}` as const;
-		this.#assertScope(scope);
-		const existing = await this.storage.asset(scope, key);
-		if (existing && existing.mimeType !== blob.type)
-			throw new PersonalDataError(
-				'invalid-record',
-				'These bytes are already stored with a different MIME type.'
-			);
-		if (!existing) await this.storage.putAsset(scope, key, blob);
-		this.#assertScope(scope);
-		return createLocalBlobRef({ key, mimeType: blob.type, size: blob.size });
+		const key = cidString(await createCid(0x55, new Uint8Array(await blob.arrayBuffer())));
+		this.#assertOpen();
+		await this.#storage.putAsset(key, blob);
+		this.#assertOpen();
+		return createLocalBlobRef(key, blob.type, blob.size);
 	}
 	async #getBlob(ref: LocalBlobRef | AtprotoBlob, cachedOnly: boolean): Promise<Blob | undefined> {
 		this.#assertOpen();
-		const scope = this.#scope;
-		const local = isLocalBlobRef(ref);
-		const key = local ? ref.key : ref.ref.$link;
-		const cached = await this.storage.asset(scope, key);
-		this.#assertScope(scope);
+		const local = isLocalBlobRef(ref),
+			key = local ? ref.key : ref.ref.$link;
+		const cached = await this.#storage.asset(key);
+		this.#assertOpen();
 		if (cached) {
-			if (cached.bytes.byteLength !== ref.size)
+			if (cached.bytes.byteLength !== ref.size || cached.mimeType !== ref.mimeType)
 				throw new PersonalDataError(
 					'invalid-snapshot',
-					'Cached blob size does not match its reference.'
+					'Cached blob metadata does not match its reference.'
 				);
-			return new Blob([cached.bytes], { type: ref.mimeType });
+			return new Blob([cached.bytes], { type: cached.mimeType });
 		}
 		if (cachedOnly) return undefined;
 		if (local) throw new PersonalDataError('missing-blob', 'Local blob bytes are missing.');
-		const connection = this.#connection;
-		const signal = this.#controller?.signal;
+		const connection = this.#connection,
+			signal = this.#controller?.signal;
 		if (!connection || !signal)
 			throw new PersonalDataError(
 				'disconnected',
 				'This blob is not cached. Connect to download it.'
 			);
-		if (JSON.stringify([connection.did, connection.space]) !== scope)
+		if (connection.did !== this.did || connection.space !== this.space)
 			throw new PersonalDataError('disconnected', 'The blob connection identity changed.');
 		if (ref.size > MAX_BLOB_BYTES)
 			throw new PersonalDataError('invalid-record', 'Blob exceeds the 32 MiB cache limit.');
-		const blob = await connection.getBlob(ref, signal);
-		const bytes = new Uint8Array(await blob.arrayBuffer());
+		let bytes: Uint8Array<ArrayBuffer>;
+		try {
+			await connection.ensureSpace({ create: false, signal });
+			if (signal.aborted || connection !== this.#connection)
+				throw new PersonalDataError('disconnected', 'The blob connection changed.');
+			const blob = await connection.getBlob(ref, signal);
+			bytes = new Uint8Array(await blob.arrayBuffer());
+		} catch (error) {
+			this.#assertOpen();
+			if (signal.aborted || connection !== this.#connection)
+				throw new PersonalDataError('disconnected', 'The blob connection changed.');
+			throw error instanceof PersonalDataError
+				? error
+				: new PersonalDataError('network', 'Blob download failed; local bytes were retained.');
+		}
 		await verifyBlob(ref, bytes);
-		this.#assertScope(scope);
+		this.#assertOpen();
 		if (signal.aborted || connection !== this.#connection)
 			throw new PersonalDataError('disconnected', 'Connection changed while downloading a blob.');
 		const typed = new Blob([bytes], { type: ref.mimeType });
-		await this.storage.putAsset(scope, key, typed);
-		this.#assertScope(scope);
+		await this.#storage.putAsset(key, typed);
+		this.#assertOpen();
 		return typed;
 	}
-	#cleanup() {
+	close(): Promise<void> {
+		if (this.#closed) return this.#closing ?? Promise.resolve();
+		this.#closed = true;
+		++this.#generation;
 		clearInterval(this.#interval);
 		clearTimeout(this.#scheduled);
 		this.#channel?.close();
@@ -538,23 +511,16 @@ export class PersonalData {
 		}
 		if (typeof document !== 'undefined')
 			document.removeEventListener('visibilitychange', this.#wake);
-	}
-	async close() {
-		if (this.#closed) return;
-		this.#transition = true;
-		await this.#stop();
-		this.#closed = true;
-		this.#cleanup();
-		this.storage.close();
 		this.#setState({ status: 'closed' });
 		this.#listeners.clear();
+		return (this.#closing = this.#stop().finally(() => this.#storage.close()));
 	}
 }
-
 export class PersonalCollection<S extends PersonalRecordSchema> {
+	/** @internal Create through data.collection. */
 	constructor(
 		readonly data: PersonalData,
-		readonly schema: S,
+		private readonly schema: S,
 		readonly nsid: Nsid
 	) {}
 	subscribe(listener: PersonalDataListener) {
@@ -587,15 +553,15 @@ export class PersonalCollection<S extends PersonalRecordSchema> {
 		await this.data.write(this.schema, this.nsid, id, null, options);
 	}
 	#entry(row: StoredPersonalRecord): PersonalEntry<CollectionValue<S>> {
-		const metadata = { id: row.id, revision: row.revision, pending: row.pending };
-		if (!isValidStored(this.schema, row))
-			return {
-				...metadata,
-				valid: false,
-				value: row.value,
-				error: 'Record does not match the supported lexicon.'
-			};
-		return { ...metadata, valid: true, value: row.value as CollectionValue<S> };
+		const metadata = { id: row.id, revision: row.revision, pending: !!row.dirty };
+		return isValidStored(this.schema, row)
+			? { ...metadata, valid: true, value: row.value as CollectionValue<S> }
+			: {
+					...metadata,
+					valid: false,
+					value: row.value,
+					error: 'Record does not match the supported lexicon.'
+				};
 	}
 }
 function replaceBlobs(value: unknown, replace: (ref: LocalBlobRef) => AtprotoBlob): unknown {
@@ -603,10 +569,7 @@ function replaceBlobs(value: unknown, replace: (ref: LocalBlobRef) => AtprotoBlo
 	if (Array.isArray(value)) return value.map((v) => replaceBlobs(v, replace));
 	if (value !== null && typeof value === 'object') {
 		if ('$atprotoLocal' in value)
-			throw new PersonalDataError(
-				'invalid-record',
-				'Personal records only support local blob placeholders. Use relative IDs for links.'
-			);
+			throw new PersonalDataError('invalid-record', 'Only local blob placeholders are supported.');
 		return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, replaceBlobs(v, replace)]));
 	}
 	return value;
@@ -615,7 +578,7 @@ function validateLocal(schema: PersonalRecordSchema, value: Record<string, unkno
 	try {
 		const expanded = replaceBlobs(value, (ref) => ({
 			$type: 'blob',
-			ref: { $link: PLACEHOLDER_CID },
+			ref: { $link: ref.key },
 			mimeType: ref.mimeType,
 			size: ref.size
 		}));
@@ -623,7 +586,7 @@ function validateLocal(schema: PersonalRecordSchema, value: Record<string, unkno
 			!v.safeParse(schema, expanded, { strict: true }).ok ||
 			encode(expanded).length > MAX_RECORD_BYTES
 		)
-			throw new Error('Invalid record');
+			throw new Error();
 	} catch {
 		throw new PersonalDataError(
 			'invalid-record',
@@ -632,13 +595,9 @@ function validateLocal(schema: PersonalRecordSchema, value: Record<string, unkno
 	}
 }
 function isValidStored(schema: PersonalRecordSchema, row: StoredPersonalRecord) {
-	return (
-		(row.pending || collectLocalBlobRefs(row.value).length === 0) && isValidLocal(schema, row.value)
-	);
-}
-function isValidLocal(schema: PersonalRecordSchema, value: Record<string, unknown>) {
 	try {
-		validateLocal(schema, value);
+		if (!row.dirty && collectLocalBlobRefs(row.value).length) return false;
+		validateLocal(schema, row.value);
 		return true;
 	} catch {
 		return false;
@@ -650,28 +609,13 @@ async function verifyBlob(ref: AtprotoBlob, bytes: Uint8Array) {
 			ref.$type !== 'blob' ||
 			!ref.mimeType ||
 			ref.size !== bytes.length ||
-			bytes.length > MAX_BLOB_BYTES
+			bytes.length > MAX_BLOB_BYTES ||
+			fromString(ref.ref.$link).codec !== 0x55 ||
+			cidString(await createCid(0x55, bytes)) !== ref.ref.$link
 		)
-			throw new Error();
-		const cid = fromString(ref.ref.$link);
-		if (cid.codec !== 0x55 || cidString(await createCid(0x55, bytes)) !== ref.ref.$link)
 			throw new Error();
 	} catch {
 		throw new PersonalDataError('invalid-snapshot', 'Blob bytes do not match their reference.');
-	}
-}
-function validSelectedScope(scope: string, options: OpenPersonalDataOptions) {
-	if (scope === 'anonymous') return true;
-	try {
-		const value: unknown = JSON.parse(scope);
-		return (
-			Array.isArray(value) &&
-			value.length === 2 &&
-			isDid(value[0]) &&
-			value[1] === `at://${value[0]}/space/${options.spaceType}/${options.skey ?? 'main'}`
-		);
-	} catch {
-		return false;
 	}
 }
 function validateSnapshot(snapshot: SpaceSnapshot) {

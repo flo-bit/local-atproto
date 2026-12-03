@@ -1,11 +1,13 @@
-export { openPersonalData, PersonalData, PersonalCollection } from './personal.js';
+export { openPersonalData } from './personal.js';
+export type { PersonalData, PersonalCollection } from './personal.js';
 export { PersonalDataError } from './personal-types.js';
 export type {
 	CollectionInput,
 	CollectionValue,
 	EntryMetadata,
+	LocalBlobRef,
 	OpenPersonalDataOptions,
-	PersonalConnection,
+	PersonalAuth,
 	PersonalDataEvent,
 	PersonalDataListener,
 	PersonalEntry,
@@ -13,56 +15,5 @@ export type {
 	PersonalRecordSchema,
 	PersonalSyncState,
 	PersonalValue,
-	PersonalWriteOptions,
-	SpaceSnapshot
+	PersonalWriteOptions
 } from './personal-types.js';
-export { createOutbox, AtprotoOutbox } from './outbox.js';
-export { OutboxError } from './errors.js';
-export { localDid, localUri, isLocalBlobRef, isLocalDidRef, isLocalUriRef } from './references.js';
-export { materializeRecord, type MaterializeOptions } from './materialize.js';
-export type {
-	AtprotoBlob,
-	AtprotoPutResult,
-	CanonicalResourceUri,
-	Cid,
-	ApplyWritesInput,
-	CreateOutboxOptions,
-	CreatePublicationOptions,
-	PublicationPreview,
-	RemoteRecord,
-	WriteOptions,
-	CreateWorkspaceOptions,
-	DeleteRecordInput,
-	Did,
-	GarbageCollectionResult,
-	LocalBlobRef,
-	LocalDidRef,
-	Localize,
-	LocalPlaceholder,
-	LocalRecord,
-	LocalUriRef,
-	Nsid,
-	OutboxEvent,
-	OutboxListener,
-	PublicationAttempt,
-	PublicationErrorCode,
-	PublicationProgress,
-	PublicationProgressPhase,
-	PublicationQuery,
-	PublicationResult,
-	PublicationStatus,
-	PublishOptions,
-	PutRecordInput,
-	RepoPublisher,
-	RepoRecordKey,
-	SerializedPublicationError,
-	StagedDelete,
-	StagedPut,
-	StagedWrite,
-	UploadBlobInput,
-	ValidateRecord,
-	Workspace,
-	WorkspacePatch,
-	WorkspacePhase,
-	WorkspaceQuery
-} from './types.js';

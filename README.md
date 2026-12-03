@@ -1,27 +1,52 @@
 # local-atproto
 
-> **Redesign planned:** [PLAN.md](./PLAN.md) defines the authenticated-first, private-records-only replacement. It intentionally drops prototype API/storage compatibility. The implementation and API descriptions below still describe the current, broader prototype until that plan is implemented.
+Private ATProto records, saved locally and synchronized through an owner-only personalspace.
 
-Local-first ATProto data, before and after sign-in.
-
-Two separate browser APIs share the same goal of keeping local work safe:
-
-- **Personal data:** atcute-schema-typed local CRUD with automatic private Spaces sync across devices, using last-server-write-wins and complete-repo refreshes. Start with [PERSONAL_DATA.md](./PERSONAL_DATA.md).
-- **Explicit publication:** stage portable records/blobs before authentication, then publish an immutable snapshot to a confirmed DID. The existing outbox contract is unchanged.
+Sign in once, then keep reading and editing offline. Each account has its own IndexedDB database. Signing out hides the data without deleting pending changes.
 
 ## Packages
 
-- [`local-atproto`](./packages/core/README.md) — framework-neutral personal-data/outbox APIs, atcute Spaces and publisher adapters.
-- [`@svelte-atproto/local`](./packages/svelte/README.md) — reactive Svelte stores over the core API.
-- [`Field Notes`](./examples/field-notes/README.md) — complete SvelteKit test application: anonymous photo-notebook editing, OAuth handoff, publication, updates/deletes, interruption/retry, and a public account notebook reader.
+- [`local-atproto`](./packages/core/README.md): framework-neutral typed CRUD, blobs, and private Spaces sync.
+- [`@svelte-atproto/local`](./packages/svelte/README.md): query/status stores and a small integration with `@svelte-atproto/oauth/browser`.
+- [`Private Notes`](./examples/private-notes/README.md): a text-only SvelteKit example with autosaving, offline editing, and retained caches on logout.
 
-## Explicit publication principles
+```ts
+import { openPersonalData } from 'local-atproto';
+import { ComExampleNote } from './lexicons';
 
-- Local save and PDS publication are separate, explicit actions.
-- A workspace contains portable ATProto puts; DID-specific deletes and CID guards belong to immutable publication plans.
-- Staged records stay actor-neutral through local DID, URI, and blob placeholders.
-- Publication snapshots are immutable and account-bound; OAuth credentials are never persisted by the outbox.
-- Failed publication retains local content. Durable dispatch intents, checkpoints, repository reads, and fenced leases support conservative recovery; uncertain outcomes are never blindly replayed.
+const data = await openPersonalData({
+	did: user.did,
+	spaceType: 'com.example.notes.personal'
+});
+await data.connect({ did: user.did, client: user.client });
+
+const notes = data.collection(ComExampleNote.mainSchema);
+await notes.create({ title: 'Shopping', text: 'Coffee' }); // durably saved locally
+// Connected foreground instances sync automatically.
+```
+
+The DID and app space type are immutable. The space key is always `main`. A previously authenticated app may reopen the same database offline without credentials. OAuth itself stays in the auth package; the core never stores tokens.
+
+There is no anonymous/adoption model, public publication API, memberspace compatibility, or account switching inside a dataset. This is a pre-1.0 API/storage reset: prototype databases and spaces are not migrated.
+
+## Experimental protocol
+
+Targets the October 29, 2026 Spaces alpha, **not a released standard**. Requires `com.atproto.space` endpoints and `com.atproto.personalspace.policy`. It never falls back to public repository writes.
+
+Repo parsing/completeness verification uses the published `@atproto/space` reference package. atcute handles XRPC, schemas, and OAuth integration. A broken upstream alpha dependency currently requires an application-root package override; see the [guide](./PERSONAL_DATA.md#installation).
+
+Automated tests cover mocked OAuth/PDS behavior in Chromium, Firefox, and WebKit. **The reset's live PDS flow and real scoped browser OAuth have not been verified.** The opt-in session-token smoke test is not OAuth verification.
+
+## Guarantees and limits
+
+- Successful local writes have committed to IndexedDB, not necessarily to the server.
+- Record-level last-server-write-wins; no field merges or exactly-once guarantee.
+- Pending writes survive network/auth failures, disconnects, reloads, and normal logout.
+- Attachments are cached locally when added/downloaded; remote attachments download lazily.
+- Local data is unencrypted. Logout is not secure erasure, and browser eviction can destroy unsynced work.
+- Offline data access does not provide an offline-loadable app shell or closed-tab background sync.
+
+See [the API and lifecycle guide](./PERSONAL_DATA.md), [implementation plan](./PLAN.md), and [development history](./DEVLOG.md).
 
 ## Development
 
@@ -30,9 +55,9 @@ pnpm install
 pnpm check
 pnpm test:run
 pnpm build
-pnpm dev          # Field Notes on http://127.0.0.1:5173
+pnpm dev # Private Notes at http://127.0.0.1:5173
 ```
 
-The repository is pre-1.0 and currently intended for local development. The personal-data Spaces adapter targets the October 29, 2026 alpha, creating owner-only personalspaces while accepting safe PDS-migrated memberspaces. The earlier flow passed a live session-authenticated smoke test; the updated policy flow and browser OAuth with Spaces scopes still need live verification. See [PUBLICATION_SEMANTICS.md](./PUBLICATION_SEMANTICS.md) for the current contract, fresh-storage and live-test instructions, [PLAN.md](./PLAN.md) for the private-only redesign, and [DEVLOG.md](./DEVLOG.md) for implementation history. Atomic publication is optional; the atcute adapter supports it. No exactly-once delivery guarantee is made.
+Install browser engines with `pnpm --filter private-notes exec playwright install chromium firefox webkit`.
 
 MIT licensed.

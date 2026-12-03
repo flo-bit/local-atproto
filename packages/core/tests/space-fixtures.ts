@@ -2,7 +2,8 @@ import { encode, toBytes } from '@atcute/cbor';
 import { createSync, toString as cidString } from '@atcute/cid';
 import { blake3 } from '@noble/hashes/blake3.js';
 import { sha256 } from '@noble/hashes/sha2.js';
-import { ALICE, SPACE_TYPE } from './personal-helpers.js';
+const ALICE = 'did:plc:alice';
+const SPACE_TYPE = 'com.example.personal';
 
 export const expected = { did: ALICE, space: `at://${ALICE}/space/${SPACE_TYPE}/main` };
 export const REV = '3jzfcijpj2z2a';

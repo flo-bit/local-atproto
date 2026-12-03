@@ -9,13 +9,13 @@
 	},
 	"scripts": {
 		"build:packages": "pnpm --filter local-atproto build && pnpm --filter @svelte-atproto/local build",
-		"build": "pnpm build:packages && pnpm --filter field-notes build",
+		"build": "pnpm build:packages && pnpm --filter private-notes build",
 		"check": "pnpm build:packages && pnpm -r check",
 		"test": "pnpm build:packages && pnpm -r test",
 		"test:run": "pnpm build:packages && pnpm -r test:run",
 		"format": "prettier --write .",
 		"format:check": "prettier --check .",
-		"dev": "pnpm build:packages && pnpm --filter field-notes dev",
+		"dev": "pnpm build:packages && pnpm --filter private-notes dev",
 		"changeset": "changeset",
 		"version-packages": "changeset version"
 	},

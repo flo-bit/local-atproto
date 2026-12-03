@@ -18,7 +18,8 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm format:check
-      - run: pnpm check
-      - run: pnpm --filter field-notes exec playwright install --with-deps chromium firefox webkit
-      - run: pnpm test:run
-      - run: pnpm build
+      - run: pnpm build:packages
+      - run: pnpm -r check
+      - run: pnpm --filter private-notes exec playwright install --with-deps chromium firefox webkit
+      - run: pnpm -r test:run
+      - run: pnpm --filter private-notes build
