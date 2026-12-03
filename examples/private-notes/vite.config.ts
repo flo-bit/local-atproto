@@ -3,11 +3,14 @@ import { defineConfig } from 'vite';
 
 export default defineConfig({
 	plugins: [sveltekit()],
+	// Everything the app and its tests import is listed, so the dev server never discovers a
+	// dependency late and reloads the page in the middle of a sign-in redirect.
 	optimizeDeps: {
 		include: [
 			'local-atproto',
 			'local-atproto/testing',
 			'@svelte-atproto/local',
+			'@svelte-atproto/oauth/browser',
 			'@atcute/client',
 			'@atcute/lexicons/validations',
 			'svelte/store'

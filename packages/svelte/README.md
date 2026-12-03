@@ -41,7 +41,7 @@ import {
 const notes = data.collection(ComExampleNote.mainSchema);
 const all = collectionStore(notes); // every record of the collection, in all spaces
 const inOne = collectionStore(notes, { space: key });
-const one = recordStore(notes, key, 'self');
+const one = recordStore(notes, key, 'self'); // { author } for another writer's record
 const spaces = spacesStore(data); // SpaceInfo[] with pending and error state
 const copies = conflictsStore(data, { space: key }); // conflict copies, all or one space's
 const sync = syncStore(data); // status, pending counts, errors
@@ -58,6 +58,7 @@ A sign-in that could not be restored (offline, expired) keeps the remembered acc
 ```ts
 await flushEditorBuffers(); // yours to do; stay on the page if it fails
 await session.logout(); // hide and close the data, keep it and its pending changes, then OAuth logout
+await session.logout({ erase: true }); // the same, and delete the data from this device (unsynced changes too)
 
 await session.close(); // on teardown: release resources, stay signed in
 ```

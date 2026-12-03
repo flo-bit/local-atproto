@@ -153,15 +153,17 @@
 			? 'Saving…'
 			: dirty
 				? 'Not saved'
-				: $sync.status === 'syncing'
-					? 'Syncing…'
-					: $sync.status === 'local-only' || $sync.status === 'error'
-						? 'Local only'
-						: $sync.errorSpaces
-							? `${$sync.errorSpaces} not synced`
-							: !$sync.pendingCount && $sync.lastSyncedAt
-								? 'Synced'
-								: 'Saved locally'
+				: $sync.loadingSpaces
+					? `Loading ${$sync.spaceCount - $sync.loadingSpaces} of ${$sync.spaceCount}`
+					: $sync.status === 'syncing'
+						? 'Syncing…'
+						: $sync.status === 'local-only' || $sync.status === 'error'
+							? 'Local only'
+							: $sync.errorSpaces
+								? `${$sync.errorSpaces} not synced`
+								: !$sync.pendingCount && $sync.lastSyncedAt
+									? 'Synced'
+									: 'Saved locally'
 	);
 </script>
 
@@ -181,6 +183,13 @@
 				onclick={() => {
 					void act(() => atproto.login(data.did));
 				}}>Reconnect</button
+			>
+		{:else if $sync.error?.code === 'remote-missing'}
+			<button
+				onclick={() => {
+					if (confirm('Your account has no notes any more. Remove them from this browser too?'))
+						void data.sync({ acceptRemoteDeletions: true }).catch(() => {});
+				}}>Notes are gone from your account</button
 			>
 		{:else if $sync.status === 'error' || $sync.errorSpaces}
 			<button

@@ -51,6 +51,12 @@ describe('Svelte stores', () => {
 			})
 		);
 		expect(list.mock.calls.every(([options]) => options?.space === undefined)).toBe(true);
+		// A URI names the same space as its key.
+		const byUri = recordStore(notes, data.spaceUri('two'), 'self', { author: ALICE });
+		const stopUri = byUri.subscribe(() => {});
+		await notes.put('two', 'self', note('third'));
+		await vi.waitFor(() => expect(get(byUri).data).toMatchObject({ value: { text: 'third' } }));
+		stopUri();
 		stops.forEach((stop) => stop());
 	});
 	it('shows conflict copies as they appear', async () => {

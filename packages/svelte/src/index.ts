@@ -1,4 +1,5 @@
 import { readable, type Readable } from 'svelte/store';
+import type { Did } from '@atcute/lexicons';
 import type {
 	CollectionValue,
 	ConflictCopy,
@@ -24,9 +25,10 @@ export function collectionStore<S extends RecordSchema>(
 export function recordStore<S extends RecordSchema>(
 	collection: SpaceCollection<S>,
 	space: string,
-	rkey: string
+	rkey: string,
+	options: { author?: Did } = {}
 ): Readable<AsyncState<Entry<CollectionValue<S>> | undefined>> {
-	return queryStore(collection.data, () => collection.get(space, rkey), undefined, space);
+	return queryStore(collection.data, () => collection.get(space, rkey, options), undefined, space);
 }
 /** Every space of the dataset with its pending and error state. */
 export function spacesStore(data: Spaces): Readable<AsyncState<SpaceInfo[]>> {
@@ -53,8 +55,9 @@ function queryStore<T>(
 	initial: T,
 	space?: string
 ): Readable<AsyncState<T>> {
-	// `space` may be a key or a URI; events carry keys.
-	const key = space?.startsWith('at:') ? space.split('/').pop() : space;
+	// A key names a space the account owns; events name spaces by URI.
+	const uri =
+		space === undefined ? undefined : space.startsWith('at:') ? space : data.spaceUri(space);
 	return readable<AsyncState<T>>({ loading: true, data: initial }, (set) => {
 		set({ loading: true, data: initial });
 		let active = true,
@@ -81,7 +84,7 @@ function queryStore<T>(
 				set({ loading: false, data: initial });
 			} else if (
 				event.type === 'changed' &&
-				(key === undefined || !event.spaces.length || event.spaces.includes(key))
+				(uri === undefined || !event.spaces.length || event.spaces.some((ref) => ref.uri === uri))
 			)
 				void refresh();
 		});

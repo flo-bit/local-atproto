@@ -7,6 +7,8 @@ const port = Number(process.env.E2E_PORT) || 4173;
 export default defineConfig({
 	testDir: './e2e',
 	fullyParallel: false,
+	// Three engines against one dev server: more workers only make it flaky on a busy machine.
+	workers: 2,
 	retries: process.env.CI ? 2 : 0,
 	reporter: process.env.CI ? 'github' : 'list',
 	// Generous: the suite shares this machine with other work.

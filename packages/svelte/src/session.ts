@@ -1,5 +1,11 @@
 import { writable, type Readable } from 'svelte/store';
-import { openSpaces, type OpenSpacesOptions, type Spaces, type SpacesAuth } from 'local-atproto';
+import {
+	eraseSpaces,
+	openSpaces,
+	type OpenSpacesOptions,
+	type Spaces,
+	type SpacesAuth
+} from 'local-atproto';
 import type { AtprotoBrowserAuth, UserState } from '@svelte-atproto/oauth/browser';
 
 export type SpacesSessionState =
@@ -9,8 +15,11 @@ export type SpacesSessionState =
 	| { status: 'error'; error: unknown };
 export interface SpacesSession extends Readable<SpacesSessionState> {
 	init(): Promise<void>;
-	/** Flush editor buffers before calling. Retains the account's IndexedDB cache. */
-	logout(): Promise<void>;
+	/**
+	 * Flush editor buffers before calling. Keeps the account's data in this browser, unless
+	 * `erase` is set: then it is deleted from this device, unsynced changes included.
+	 */
+	logout(options?: { erase?: boolean }): Promise<void>;
 	/** Teardown is not explicit logout; remembered selection remains active. */
 	close(): Promise<void>;
 }
@@ -154,7 +163,10 @@ export function createSpacesSession({
 						channel.onmessage = selectionChanged;
 					}
 					const before = read();
-					const callback = new URLSearchParams(window.location.hash.slice(1)).has('code');
+					// The OAuth SDK answers in the fragment; a query-mode callback counts too.
+					const callback =
+						new URLSearchParams(window.location.hash.slice(1)).has('code') ||
+						new URLSearchParams(window.location.search ?? '').has('code');
 					await apply(before, undefined);
 					if (closed) return;
 					unsubscribe = auth.user.subscribe((user) => {
@@ -201,7 +213,7 @@ export function createSpacesSession({
 				}
 			})());
 		},
-		async logout() {
+		async logout(options = {}) {
 			if (closed) return;
 			loggingOut = true;
 			try {
@@ -212,7 +224,9 @@ export function createSpacesSession({
 				data = undefined;
 				attachedClient = undefined;
 				state.set({ status: 'signed-out' });
-				const draining = previous?.close();
+				const draining = previous
+					?.close()
+					.then(() => (options.erase ? eraseSpaces({ did: previous.did, spaceType }) : undefined));
 				// Queue revocation promptly through OAuth's cross-tab lifecycle lock, not after network drain.
 				try {
 					await auth.logout();

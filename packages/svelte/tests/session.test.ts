@@ -173,6 +173,19 @@ describe('browser OAuth / private-data lifecycle', () => {
 			value: { text: 'retained' }
 		});
 	});
+	it('logout with erase removes the account’s data from this device', async () => {
+		const a = auth(user(ALICE)),
+			s = session(a);
+		await s.init();
+		await write(ready(s), 'one', 'gone after sign-out');
+		await s.logout({ erase: true });
+		expect(get(s)).toEqual({ status: 'signed-out' });
+		(window.location as { hash: string }).hash = '#code=mock-verified-callback';
+		const returned = session(auth(user(ALICE)));
+		await returned.init();
+		expect(await ready(returned).spaces()).toEqual([]);
+		expect(await read(ready(returned), 'one')).toBeUndefined();
+	});
 	it('does not establish an initial account on callback identity mismatch', async () => {
 		window.location.hash = '#code=failed';
 		const a = auth({ ...user(ALICE), authorizationError: 'identity_mismatch' }),

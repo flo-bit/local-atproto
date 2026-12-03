@@ -35,6 +35,7 @@
 		"test:run": "vitest run"
 	},
 	"dependencies": {
+		"@atcute/lexicons": "^2.1.1",
 		"local-atproto": "workspace:^"
 	},
 	"peerDependencies": {
@@ -42,11 +43,10 @@
 		"svelte": "^5.0.0"
 	},
 	"devDependencies": {
-		"@atcute/lexicons": "^2.1.1",
 		"@svelte-atproto/oauth": "^0.6.0",
 		"fake-indexeddb": "^6.2.5",
 		"svelte": "^5.56.8",
-		"tsdown": "^0.22.14"
+		"tsdown": "^0.23.8"
 	},
 	"publishConfig": {
 		"access": "public"

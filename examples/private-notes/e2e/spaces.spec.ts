@@ -154,13 +154,19 @@ test('syncs many spaces with real IndexedDB and the reference archive reader', a
 	}, args);
 	expect(result.first).toEqual({
 		'com.atproto.space.listSpaces': 1,
+		'com.atproto.space.getSpace': 12,
 		'com.atproto.space.getRepo': 12,
 		'com.atproto.space.createSpace': 1,
 		'com.atproto.space.putRecord': 1
 	});
 	expect(result.listed).toBe(13);
 	expect(result.idle).toEqual(['com.atproto.space.listSpaces']);
-	expect(result.changed).toEqual(['com.atproto.space.listSpaces', 'com.atproto.space.getRepo']);
+	// The edited space is asked again right before the write that the pull then makes unnecessary.
+	expect(result.changed).toEqual([
+		'com.atproto.space.listSpaces',
+		'com.atproto.space.getLatestCommit',
+		'com.atproto.space.getRepo'
+	]);
 	expect(result.winner).toBe('Theirs');
 	expect(result.copies).toMatchObject([
 		{ key: 'remote-3', kind: 'update', local: { text: 'Mine' }, remote: { text: 'Theirs' } }
@@ -199,7 +205,13 @@ test('two tabs see each other’s writes and reject stale saves', async ({ page,
 	});
 	await expect
 		.poll(() => other.evaluate(() => (window as any).spacesTest.events))
-		.toEqual([{ type: 'changed', spaces: ['one'], origin: 'tab' }]);
+		.toEqual([
+			{
+				type: 'changed',
+				spaces: [{ uri: `at:space/${did}/${spaceType}/one`, authority: did, key: 'one' }],
+				origin: 'tab'
+			}
+		]);
 	await other.evaluate(async () => {
 		const s = (window as any).spacesTest;
 		s.revision = (await s.notes.get('one', 'self')).revision;
@@ -408,6 +420,8 @@ test('failed editor persistence blocks logout without hiding the unsaved buffer'
 	await mockAuth(context);
 	await page.goto('/');
 	await page.getByRole('button', { name: 'New note' }).click();
+	// The note exists before storage starts failing; only the edit after it must fail.
+	await expect(note(page)).toBeEnabled();
 	await page.evaluate(() => {
 		const original = IDBObjectStore.prototype.put;
 		(window as any).restorePut = () => {
