@@ -28,29 +28,72 @@ type Json = Record<string, any>;
 /** Straight at the PDS from the test runner, on the port the network is published on. */
 async function xrpc(
 	method: string,
-	options: { params?: Record<string, string>; body?: unknown; token?: string } = {}
+	options: {
+		params?: Record<string, string>;
+		body?: unknown;
+		token?: string;
+		blob?: { type: string; bytes: Uint8Array };
+	} = {}
 ) {
 	const url = new URL(`${pds}/xrpc/${method}`);
 	url.port = port;
 	for (const [key, value] of Object.entries(options.params ?? {})) url.searchParams.set(key, value);
+	const post = options.body !== undefined || options.blob !== undefined;
 	const response = await fetch(url, {
-		method: options.body === undefined ? 'GET' : 'POST',
+		method: post ? 'POST' : 'GET',
 		headers: {
-			...(options.body === undefined ? {} : { 'content-type': 'application/json' }),
+			...(options.blob
+				? { 'content-type': options.blob.type }
+				: options.body === undefined
+					? {}
+					: { 'content-type': 'application/json' }),
 			...(options.token ? { authorization: `Bearer ${options.token}` } : {})
 		},
-		body: options.body === undefined ? undefined : JSON.stringify(options.body),
+		body: options.blob
+			? Buffer.from(options.blob.bytes)
+			: options.body === undefined
+				? undefined
+				: JSON.stringify(options.body),
 		signal: AbortSignal.timeout(20_000)
 	});
-	const text = await response.text();
+	const bytes = new Uint8Array(await response.arrayBuffer());
 	let body: Json = {};
 	try {
-		body = JSON.parse(text);
+		body = JSON.parse(new TextDecoder().decode(bytes));
 	} catch {
-		// Not JSON.
+		// Not JSON: an archive or a blob.
 	}
-	return { status: response.status, body };
+	return { status: response.status, body, bytes, type: response.headers.get('content-type') ?? '' };
 }
+/** A request that must succeed. */
+async function ok(method: string, options: Parameters<typeof xrpc>[1]) {
+	const result = await xrpc(method, options);
+	expect(result.status, `${method}: ${JSON.stringify(result.body)}`).toBe(200);
+	return result;
+}
+/** A request that must be refused with exactly this status and error name. */
+async function denied(
+	method: string,
+	options: Parameters<typeof xrpc>[1],
+	status: number,
+	error: string
+) {
+	const result = await xrpc(method, options);
+	expect(result.status, `${method}: ${JSON.stringify(result.body)}`).toBe(status);
+	expect(result.body.error).toBe(error);
+	return result;
+}
+/** Scope strings in one form: parameters sorted, the default authority spelled out. */
+const canonicalScope = (scope: string) => {
+	const [resource, query = ''] = scope.split('?') as [string, string?];
+	const params = new URLSearchParams(query);
+	const pairs = [...params].map(([key, value]) =>
+		key === 'authority' && value === 'self' ? `authority=${alice.did}` : `${key}=${value}`
+	);
+	if (resource.startsWith('space:') && !params.has('authority'))
+		pairs.push(`authority=${alice.did}`);
+	return pairs.length ? `${resource}?${pairs.sort().join('&')}` : resource;
+};
 /** A password session, used only to look at what the server holds. Never given to the app. */
 async function session(account: { did: string; password: string }) {
 	const created = await xrpc('com.atproto.server.createSession', {
@@ -133,6 +176,18 @@ test('private notes on a real PDS: sign-in, one space per note, image, second de
 		const consent = await signIn(one, '01-consent.png');
 		// The consent screen names the space by the title of its published declaration.
 		expect(consent).toContain('Note');
+		// The token grants exactly what the app asked for: the spaceScopes() strings, no more.
+		const scopes = await one.evaluate(async (path) => {
+			const { atproto, SCOPES } = await import(path);
+			return {
+				granted: (await atproto.getPermissions()).grantedScope as string[],
+				requested: SCOPES as string[]
+			};
+		}, '/src/lib/atproto.ts');
+		expect(scopes.requested.some((scope) => scope.startsWith(`space:${SPACE_TYPE}?`))).toBe(true);
+		expect(scopes.granted.map(canonicalScope).sort()).toEqual(
+			scopes.requested.map(canonicalScope).sort()
+		);
 		await one.screenshot({ path: resolve(shots, '02-signed-in-empty.png') });
 
 		// ---- several notes, one space each; an edit; an image ----
@@ -163,6 +218,7 @@ test('private notes on a real PDS: sign-in, one space per note, image, second de
 		expect(listed.status).toBe(200);
 		expect(listed.body.spaces).toHaveLength(3);
 		const texts: string[] = [];
+		const spaceOf = new Map<string, string>();
 		let imageCid = '';
 		for (const { space } of listed.body.spaces as Array<{ space: string }>) {
 			expect(space.startsWith(`at:space/${alice.did}/${SPACE_TYPE}/`)).toBe(true);
@@ -182,6 +238,7 @@ test('private notes on a real PDS: sign-in, one space per note, image, second de
 			expect(records.body.records).toHaveLength(1);
 			expect(records.body.records[0]).toMatchObject({ collection: NOTE, rkey: 'self' });
 			texts.push(records.body.records[0].value.text);
+			spaceOf.set(records.body.records[0].value.title, space);
 			imageCid ||= records.body.records[0].value.image?.ref?.$link ?? '';
 		}
 		expect(texts.sort()).toEqual([
@@ -192,42 +249,72 @@ test('private notes on a real PDS: sign-in, one space per note, image, second de
 		expect(imageCid).toMatch(/^bafkrei/);
 
 		// ---- nothing of it is public, and another account sees nothing ----
-		const first = (listed.body.spaces as Array<{ space: string }>)[0]!.space;
-		const publicRecords = await xrpc('com.atproto.repo.listRecords', {
+		// Each refusal is checked by status and error name, next to the same request answered for
+		// whoever may read: a wrong port, path or parameter cannot make a check pass.
+		const withImage = spaceOf.get('Trip ideas')!;
+		expect(withImage).toBeTruthy();
+		// Positive controls for the public endpoints: a public record with a blob of the same
+		// account, written here by the test (not by the app).
+		const marker = await ok('com.atproto.repo.uploadBlob', {
+			token,
+			blob: { type: 'image/png', bytes: new Uint8Array([1, 2, 3, 4]) }
+		});
+		const MARKER = 'com.example.marker';
+		await ok('com.atproto.repo.putRecord', {
+			token,
+			body: {
+				repo: alice.did,
+				collection: MARKER,
+				rkey: 'self',
+				record: { $type: MARKER, image: marker.body.blob }
+			}
+		});
+		const markerRecords = await ok('com.atproto.repo.listRecords', {
+			params: { repo: alice.did, collection: MARKER }
+		});
+		expect(markerRecords.body.records).toHaveLength(1);
+		const publicRecords = await ok('com.atproto.repo.listRecords', {
 			params: { repo: alice.did, collection: NOTE }
 		});
-		expect(publicRecords.body.records ?? []).toEqual([]);
-		const described = await xrpc('com.atproto.repo.describeRepo', { params: { repo: alice.did } });
-		expect(described.body.collections ?? []).not.toContain(NOTE);
-		expect(
-			(await xrpc('com.atproto.sync.getBlob', { params: { did: alice.did, cid: imageCid } })).status
-		).not.toBe(200);
-		expect(
-			(await xrpc('com.atproto.space.getRepo', { params: { space: first, repo: alice.did } }))
-				.status
-		).not.toBe(200);
-		const other = await session(bob);
-		expect(
-			(
-				await xrpc('com.atproto.space.getRepo', {
-					token: other,
-					params: { space: first, repo: alice.did }
-				})
-			).status
-		).not.toBe(200);
-		expect(
-			(
-				await xrpc('com.atproto.space.getBlob', {
-					token: other,
-					params: { space: first, repo: alice.did, cid: imageCid }
-				})
-			).status
-		).not.toBe(200);
-		const foreign = await xrpc('com.atproto.space.listSpaces', {
-			token: other,
-			params: { spaceDid: alice.did }
+		expect(publicRecords.body.records).toEqual([]);
+		const described = await ok('com.atproto.repo.describeRepo', { params: { repo: alice.did } });
+		expect(described.body.did).toBe(alice.did);
+		expect(described.body.collections).toContain(MARKER);
+		expect(described.body.collections).not.toContain(NOTE);
+		await ok('com.atproto.sync.getBlob', {
+			params: { did: alice.did, cid: marker.body.blob.ref.$link }
 		});
-		expect(foreign.body.spaces ?? []).toEqual([]);
+		await denied(
+			'com.atproto.sync.getBlob',
+			{ params: { did: alice.did, cid: imageCid } },
+			400,
+			'BlobNotFound'
+		);
+		// The private endpoints answer the owner ...
+		const repo = { space: withImage, repo: alice.did };
+		const owned = await ok('com.atproto.space.getRepo', { token, params: repo });
+		expect(owned.type).toContain('application/vnd.dasl.star');
+		expect(owned.bytes.length).toBeGreaterThan(0);
+		const ownBlob = await ok('com.atproto.space.getBlob', {
+			token,
+			params: { ...repo, cid: imageCid }
+		});
+		expect(Buffer.from(ownBlob.bytes).equals(png)).toBe(true);
+		// ... and nobody else: not without credentials, not another account.
+		await denied('com.atproto.space.getRepo', { params: repo }, 401, 'AuthMissing');
+		const other = await session(bob);
+		await denied('com.atproto.space.getRepo', { token: other, params: repo }, 400, 'RepoNotFound');
+		await denied(
+			'com.atproto.space.getBlob',
+			{ token: other, params: { ...repo, cid: imageCid } },
+			400,
+			'RepoNotFound'
+		);
+		const foreign = await ok('com.atproto.space.listSpaces', {
+			token: other,
+			params: { spaceDid: alice.did, spaceType: SPACE_TYPE }
+		});
+		expect(foreign.body.spaces).toEqual([]);
 
 		// ---- sign out keeps nothing visible; signing in again brings the notes back ----
 		await one.getByRole('button', { name: 'Sign out' }).click();
@@ -295,11 +382,77 @@ test('private notes on a real PDS: sign-in, one space per note, image, second de
 		await expect(status(two)).toHaveText('Synced');
 		await one.screenshot({ path: resolve(shots, '06-after-delete.png') });
 
+		// ---- spaces not known to be private get nothing ----
+		// Other software holding the account's grant for this space type: a public space of the
+		// type with a record; "Trip ideas" deleted and made again in public under the same key;
+		// "Groceries" made public in place, which changes no record.
+		const PUBLIC = { $type: 'com.atproto.memberspace.policy', publicRead: true };
+		const serverTexts = async (space: string) =>
+			(
+				(await ok('com.atproto.space.listRecords', { token, params: { space, repo: alice.did } }))
+					.body.records as Array<{ value: { text: string } }>
+			)
+				.map((r) => r.value.text)
+				.sort();
+		const publish = async (skey: string, text: string) => {
+			await ok('com.atproto.space.createSpace', {
+				token,
+				body: { spaceType: SPACE_TYPE, skey, policy: PUBLIC }
+			});
+			const space = `at:space/${alice.did}/${SPACE_TYPE}/${skey}`;
+			await ok('com.atproto.space.putRecord', {
+				token,
+				body: {
+					space,
+					repo: alice.did,
+					collection: NOTE,
+					rkey: 'self',
+					record: { $type: NOTE, title: text.split('\n')[0], text }
+				}
+			});
+			return space;
+		};
+		const elsewhere = await publish('made-public-elsewhere', 'Public elsewhere');
+		await ok('com.atproto.space.deleteSpace', { token, body: { space: withImage } });
+		await publish(withImage.split('/').pop()!, 'Trip ideas\n(made public elsewhere)');
+		const groceries = spaceOf.get('Groceries')!;
+		const groceriesBefore = await serverTexts(groceries);
+		await ok('com.atproto.space.updateSpace', {
+			token,
+			body: { space: groceries, policy: PUBLIC }
+		});
+		// A reload is a new session: it lists, finds two spaces it must not use, and says so
+		// rather than "Loading".
+		await one.reload();
+		await expect(status(one)).toHaveText('2 not synced');
+		await expect(one.getByRole('button', { name: 'Public elsewhere', exact: true })).toHaveCount(0);
+		// The user edits both notes that became public. Nothing is written into either.
+		for (const [title, text] of [
+			['Trip ideas', 'Trip ideas\nSECRET plan'],
+			['Groceries', 'Groceries\nSECRET list']
+		] as const) {
+			await one.getByRole('button', { name: title, exact: true }).click();
+			await expect(note(one)).toBeEnabled();
+			await note(one).fill(text);
+			await expect(status(one)).not.toHaveText(/Saving|Not saved/);
+		}
+		await expect(status(one)).toHaveText('3 not synced');
+		await expect(one.getByRole('button', { name: 'Retry' })).toBeVisible();
+		await one.getByRole('button', { name: 'Retry' }).click();
+		await expect(status(one)).toHaveText('3 not synced');
+		await one.screenshot({ path: resolve(shots, '07-refused-spaces.png') });
+		expect(await serverTexts(withImage)).toEqual(['Trip ideas\n(made public elsewhere)']);
+		expect(await serverTexts(groceries)).toEqual(groceriesBefore);
+		expect(await serverTexts(elsewhere)).toEqual(['Public elsewhere']);
+		// The edits are kept on the device.
+		await one.getByRole('button', { name: 'Groceries', exact: true }).click();
+		await expect(note(one)).toHaveValue('Groceries\nSECRET list');
+
 		// Still nothing public after all of it.
-		const after = await xrpc('com.atproto.repo.listRecords', {
+		const after = await ok('com.atproto.repo.listRecords', {
 			params: { repo: alice.did, collection: NOTE }
 		});
-		expect(after.body.records ?? []).toEqual([]);
+		expect(after.body.records).toEqual([]);
 		console.log(`Origins the browser was refused: ${[...refused].join(', ') || 'none'}`);
 	} finally {
 		await Promise.all(contexts.map((context) => context.close().catch(() => {})));
