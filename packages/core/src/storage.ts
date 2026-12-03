@@ -1,0 +1,708 @@
+import { openDB, type DBSchema, type IDBPDatabase, type IDBPTransaction } from 'idb';
+import type { Did, Nsid } from '@atcute/lexicons';
+import { equalRecords } from './normalize.js';
+import {
+	SpacesError,
+	storageError,
+	type ConflictCopy,
+	type RepoSnapshot,
+	type SpacesErrorInfo,
+	type WriteOptions
+} from './types.js';
+
+export interface Identity {
+	did: Did;
+	spaceType: Nsid;
+}
+export interface SpaceRow {
+	uri: string;
+	authority: Did;
+	key: string;
+	/** Known to exist on the server. */
+	remote: boolean;
+	/** Waiting to be created on the server. */
+	create: boolean;
+	/** Waiting to be deleted on the server. Hidden from every read. */
+	remove: boolean;
+	/** Hex digest of the account's repo in this space as this dataset last had it. Unset = unknown. */
+	digest?: string;
+	error?: SpacesErrorInfo;
+	attempts: number;
+	retryAt?: number;
+	lastSyncedAt?: number;
+	createdAt: number;
+}
+export interface RecordRow {
+	space: string;
+	author: Did;
+	collection: Nsid;
+	rkey: string;
+	revision: number;
+	dirty: 0 | 1;
+	/** A pending delete. */
+	deleted: boolean;
+	value: Record<string, unknown>;
+	/** CID of the server version this row is based on. */
+	cid?: string;
+}
+export interface BlobRow {
+	cid: string;
+	bytes: ArrayBuffer;
+	mimeType: string;
+	/** The server has these bytes attached to a record. */
+	remote: boolean;
+	/** The MIME type the server detected, when it differs from the local one. */
+	remoteMimeType?: string;
+	addedAt: number;
+}
+interface Meta extends Identity {
+	key: 'owner';
+	version: 1;
+	sequence: number;
+	lastSyncedAt?: number;
+	/** The last completed pass that listed the server's spaces, in any tab. */
+	lastFullAt?: number;
+	lease?: { owner: string; expires: number };
+}
+interface Schema extends DBSchema {
+	meta: { key: string; value: Meta };
+	spaces: { key: string; value: SpaceRow };
+	records: {
+		key: [string, string, string, string];
+		value: RecordRow;
+		indexes: { collection: string; space: string; dirty: number };
+	};
+	blobs: { key: string; value: BlobRow };
+	conflicts: { key: string; value: ConflictCopy; indexes: { space: string } };
+}
+type Store = 'meta' | 'spaces' | 'records' | 'blobs' | 'conflicts';
+type Tx = IDBPTransaction<Schema, Store[], 'readwrite'>;
+const ALL: Store[] = ['meta', 'spaces', 'records', 'blobs', 'conflicts'];
+
+/** @internal */
+export type LocalOperation =
+	| { type: 'create-space'; uri: string; authority: Did; key: string }
+	| { type: 'delete-space'; uri: string }
+	| {
+			type: 'write';
+			space: string;
+			author: Did;
+			collection: Nsid;
+			rkey: string;
+			/** `null` deletes. */
+			value: Record<string, unknown> | null;
+			options: WriteOptions;
+			/** Throws to refuse replacing protected (invalid) content. */
+			guard?: (previous: RecordRow) => void;
+	  };
+export interface ListedSpace {
+	/** Hex digest of the account's repo in the space. */
+	digest: string;
+}
+export interface Reconciled {
+	/** Spaces whose rows changed. */
+	changed: string[];
+	conflicts: ConflictCopy[];
+}
+
+export const databaseName = ({ did, spaceType }: Identity) =>
+	`local-atproto:spaces:v1:${JSON.stringify([spaceType, did])}`;
+const recordKey = (row: Pick<RecordRow, 'space' | 'author' | 'collection' | 'rkey'>) =>
+	[row.space, row.author, row.collection, row.rkey] as [string, string, string, string];
+/** An index key, not an IDBKeyRange: no dependency on that global. */
+const spaceRange = (uri: string) => uri;
+
+export class Storage {
+	private constructor(
+		readonly db: IDBPDatabase<Schema>,
+		readonly identity: Identity
+	) {}
+	static async open(
+		identity: Identity,
+		lifecycle: (type: 'storage-blocked' | 'storage-closed') => void
+	) {
+		if (typeof indexedDB === 'undefined')
+			throw new SpacesError(
+				'storage-error',
+				'IndexedDB is unavailable. Open spaces in the browser.'
+			);
+		let storage: Storage | undefined;
+		try {
+			const db = await openDB<Schema>(databaseName(identity), 1, {
+				upgrade(db, _old, _new, tx) {
+					db.createObjectStore('meta', { keyPath: 'key' });
+					db.createObjectStore('spaces', { keyPath: 'uri' });
+					const records = db.createObjectStore('records', {
+						keyPath: ['space', 'author', 'collection', 'rkey']
+					});
+					records.createIndex('collection', 'collection');
+					records.createIndex('space', 'space');
+					records.createIndex('dirty', 'dirty');
+					db.createObjectStore('blobs', { keyPath: 'cid' });
+					db.createObjectStore('conflicts', { keyPath: 'id' }).createIndex('space', 'space');
+					void tx
+						.objectStore('meta')
+						.put({ ...identity, key: 'owner', version: 1, sequence: 0 })
+						.catch(() => {});
+				},
+				blocked: () => lifecycle('storage-blocked'),
+				blocking: () => {
+					db.close();
+					lifecycle('storage-closed');
+				},
+				terminated: () => lifecycle('storage-closed')
+			});
+			storage = new Storage(db, identity);
+			const owner = await db.get('meta', 'owner');
+			if (
+				!owner ||
+				owner.did !== identity.did ||
+				owner.spaceType !== identity.spaceType ||
+				owner.version !== 1
+			)
+				throw new SpacesError(
+					'unsafe-space',
+					'The local database has missing or mismatched owner metadata.'
+				);
+			return storage;
+		} catch (error) {
+			storage?.close();
+			throw storageError(error);
+		}
+	}
+	close() {
+		this.db.close();
+	}
+	async #tx<T>(stores: Store[], run: (tx: Tx) => Promise<T>): Promise<T> {
+		let tx: Tx | undefined;
+		try {
+			tx = this.db.transaction(stores, 'readwrite');
+			const result = await run(tx);
+			await tx.done;
+			return result;
+		} catch (error) {
+			try {
+				tx?.abort();
+			} catch {
+				/* already finished */
+			}
+			await tx?.done.catch(() => {});
+			throw storageError(error);
+		}
+	}
+	async #read<T>(run: () => Promise<T>): Promise<T> {
+		try {
+			return await run();
+		} catch (error) {
+			throw storageError(error);
+		}
+	}
+
+	// ---- reads ----
+	meta() {
+		return this.#read(async () => (await this.db.get('meta', 'owner'))!);
+	}
+	space(uri: string) {
+		return this.#read(() => this.db.get('spaces', uri));
+	}
+	spaces() {
+		return this.#read(() => this.db.getAll('spaces'));
+	}
+	record(space: string, author: Did, collection: Nsid, rkey: string) {
+		return this.#read(() => this.db.get('records', [space, author, collection, rkey]));
+	}
+	recordsByCollection(collection: Nsid) {
+		return this.#read(() => this.db.getAllFromIndex('records', 'collection', collection));
+	}
+	recordsBySpace(space: string) {
+		return this.#read(() => this.db.getAllFromIndex('records', 'space', space));
+	}
+	pending(space?: string) {
+		return this.#read(async () => {
+			const rows = await this.db.getAllFromIndex('records', 'dirty', 1);
+			return space ? rows.filter((row) => row.space === space) : rows;
+		});
+	}
+	/** Space URI → number of pending record writes. One index read. */
+	pendingCounts() {
+		return this.#read(async () => {
+			const counts = new Map<string, number>();
+			for (const key of await this.db.getAllKeysFromIndex('records', 'dirty', 1))
+				counts.set(key[0], (counts.get(key[0]) ?? 0) + 1);
+			return counts;
+		});
+	}
+	conflicts(space?: string) {
+		return this.#read(() =>
+			space ? this.db.getAllFromIndex('conflicts', 'space', space) : this.db.getAll('conflicts')
+		);
+	}
+	conflictCount() {
+		return this.#read(() => this.db.count('conflicts'));
+	}
+	blob(cid: string) {
+		return this.#read(() => this.db.get('blobs', cid));
+	}
+
+	// ---- local writes ----
+	/** Every operation commits, or none does. Returns the written rows and the touched space URIs. */
+	apply(operations: readonly LocalOperation[]) {
+		return this.#tx(['meta', 'spaces', 'records', 'conflicts'], async (tx) => {
+			const meta = (await tx.objectStore('meta').get('owner'))!;
+			const spaces = tx.objectStore('spaces'),
+				records = tx.objectStore('records');
+			const touched = new Set<string>();
+			const rows: Array<RecordRow | undefined> = [];
+			for (const op of operations) {
+				if (op.type === 'create-space') {
+					const existing = await spaces.get(op.uri);
+					if (existing)
+						throw new SpacesError(
+							'exists',
+							existing.remove
+								? 'A deletion of a space with this key is still waiting to sync.'
+								: 'A space with this key already exists.'
+						);
+					await spaces.put({
+						uri: op.uri,
+						authority: op.authority,
+						key: op.key,
+						remote: false,
+						create: true,
+						remove: false,
+						attempts: 0,
+						createdAt: Date.now()
+					});
+					touched.add(op.uri);
+					rows.push(undefined);
+				} else if (op.type === 'delete-space') {
+					const existing = await spaces.get(op.uri);
+					if (!existing || existing.remove)
+						throw new SpacesError('space-missing', 'No such space.');
+					for (const key of await records.index('space').getAllKeys(spaceRange(op.uri)))
+						await records.delete(key);
+					const conflicts = tx.objectStore('conflicts');
+					for (const key of await conflicts.index('space').getAllKeys(spaceRange(op.uri)))
+						await conflicts.delete(key);
+					// Always a tombstone, also for a space not known to be on the server: its creation
+					// may have reached the server without the answer reaching this browser.
+					const { error: _error, retryAt: _retryAt, ...rest } = existing;
+					await spaces.put({ ...rest, create: false, remove: true, attempts: 0 });
+					touched.add(op.uri);
+					rows.push(undefined);
+				} else {
+					const space = await spaces.get(op.space);
+					if (!space || space.remove) throw new SpacesError('space-missing', 'No such space.');
+					// An edit is a reason to try a failing space again without waiting out its backoff.
+					if (space.retryAt !== undefined) {
+						const { retryAt: _retryAt, ...rest } = space;
+						await spaces.put(rest);
+					}
+					const key = recordKey(op);
+					const previous = await records.get(key);
+					const live = previous && !previous.deleted ? previous : undefined;
+					if (
+						op.options.expectedRevision !== undefined &&
+						op.options.expectedRevision !== (live?.revision ?? 0)
+					)
+						throw new SpacesError(
+							'stale-record',
+							'The record changed locally. Reload or merge before saving.'
+						);
+					if (live) op.guard?.(live);
+					// Saving what is already there is not a change.
+					if (op.value !== null && live && equalRecords(live.value, op.value)) {
+						rows.push(live);
+						continue;
+					}
+					if (op.value === null && !previous) {
+						rows.push(undefined);
+						continue;
+					}
+					// A record that never reached the server needs no delete there.
+					if (op.value === null && previous && previous.cid === undefined) {
+						await records.delete(key);
+						touched.add(op.space);
+						rows.push(undefined);
+						continue;
+					}
+					const row: RecordRow = {
+						space: op.space,
+						author: op.author,
+						collection: op.collection,
+						rkey: op.rkey,
+						revision: ++meta.sequence,
+						dirty: 1,
+						deleted: op.value === null,
+						value: op.value ?? {},
+						...(previous?.cid !== undefined ? { cid: previous.cid } : {})
+					};
+					await records.put(row);
+					touched.add(op.space);
+					rows.push(row);
+				}
+			}
+			await tx.objectStore('meta').put(meta);
+			return { rows, touched: [...touched] };
+		});
+	}
+	resolveConflict(id: string) {
+		return this.#tx(['conflicts'], async (tx) => {
+			const copy = await tx.objectStore('conflicts').get(id);
+			if (copy) await tx.objectStore('conflicts').delete(id);
+			return copy;
+		});
+	}
+	async putBlob(cid: string, blob: Blob, remote: boolean) {
+		const bytes = await blob.arrayBuffer();
+		return this.#tx(['blobs'], async (tx) => {
+			const store = tx.objectStore('blobs'),
+				existing = await store.get(cid);
+			if (existing) {
+				if (existing.bytes.byteLength !== bytes.byteLength)
+					throw new SpacesError('invalid-record', 'These bytes are already stored differently.');
+				if (remote && !existing.remote) await store.put({ ...existing, remote: true });
+				return existing;
+			}
+			const row: BlobRow = { cid, bytes, mimeType: blob.type, remote, addedAt: Date.now() };
+			await store.put(row);
+			return row;
+		});
+	}
+	/** Drop cached bytes nothing refers to. `keep` receives every stored record and conflict value. */
+	pruneBlobs(referenced: (value: unknown) => string[], olderThan: number) {
+		return this.#tx(['records', 'conflicts', 'blobs'], async (tx) => {
+			const keep = new Set<string>();
+			for (const row of await tx.objectStore('records').getAll())
+				for (const cid of referenced(row.value)) keep.add(cid);
+			for (const copy of await tx.objectStore('conflicts').getAll())
+				for (const cid of [...referenced(copy.local), ...referenced(copy.remote)]) keep.add(cid);
+			let removed = 0;
+			const blobs = tx.objectStore('blobs');
+			let cursor = await blobs.openCursor();
+			while (cursor) {
+				if (!keep.has(cursor.value.cid) && cursor.value.addedAt < olderThan) {
+					await cursor.delete();
+					removed++;
+				}
+				cursor = await cursor.continue();
+			}
+			return removed;
+		});
+	}
+
+	// ---- sync lease ----
+	lease(owner: string, release = false, renew = false): Promise<boolean> {
+		return this.#tx(['meta'], async (tx) => {
+			const store = tx.objectStore('meta'),
+				meta = (await store.get('owner'))!;
+			if (renew && (!meta.lease || meta.lease.owner !== owner || meta.lease.expires <= Date.now()))
+				return false;
+			if (meta.lease && meta.lease.owner !== owner && meta.lease.expires > Date.now()) return false;
+			if (release) {
+				if (meta.lease?.owner !== owner) return false;
+				delete meta.lease;
+			} else meta.lease = { owner, expires: Date.now() + 30_000 };
+			await store.put(meta);
+			return true;
+		});
+	}
+	async #leased(tx: Tx, owner: string): Promise<Meta> {
+		const meta = await tx.objectStore('meta').get('owner');
+		if (!meta?.lease || meta.lease.owner !== owner || meta.lease.expires <= Date.now())
+			throw new SpacesError('busy', 'The synchronization lease was lost.');
+		return meta;
+	}
+	#copy(
+		space: SpaceRow,
+		row: Pick<RecordRow, 'author' | 'collection' | 'rkey'>,
+		kind: ConflictCopy['kind'],
+		local: Record<string, unknown> | null,
+		remote: Record<string, unknown> | null
+	): ConflictCopy {
+		return {
+			id: crypto.randomUUID(),
+			space: space.uri,
+			key: space.key,
+			authority: space.authority,
+			author: row.author,
+			collection: row.collection,
+			rkey: row.rkey,
+			kind,
+			local,
+			remote,
+			at: Date.now()
+		};
+	}
+
+	// ---- sync writes (all require the lease) ----
+	completed(owner: string, full: boolean) {
+		return this.#tx(['meta'], async (tx) => {
+			const meta = await this.#leased(tx, owner);
+			meta.lastSyncedAt = Date.now();
+			if (full) meta.lastFullAt = meta.lastSyncedAt;
+			await tx.objectStore('meta').put(meta);
+			return meta.lastSyncedAt;
+		});
+	}
+	/**
+	 * Compare the server's listing with the local spaces. Adds spaces first seen, and removes
+	 * spaces the server no longer has (their pending writes become conflict copies).
+	 */
+	reconcile(
+		owner: string,
+		listed: ReadonlyMap<string, ListedSpace>,
+		parse: (uri: string) => { authority: Did; key: string } | undefined,
+		acceptRemoteDeletions: boolean
+	): Promise<Reconciled> {
+		return this.#tx(ALL, async (tx) => {
+			await this.#leased(tx, owner);
+			const spaces = tx.objectStore('spaces'),
+				records = tx.objectStore('records'),
+				conflicts = tx.objectStore('conflicts');
+			const rows = await spaces.getAll();
+			const known = rows.filter((row) => row.remote);
+			const missing = known.filter((row) => !listed.has(row.uri));
+			if (
+				!acceptRemoteDeletions &&
+				listed.size === 0 &&
+				known.filter((row) => !row.remove).length >= 2
+			)
+				throw new SpacesError(
+					'remote-missing',
+					'The server lists no spaces of this type, though several were synced before. Nothing was removed here.'
+				);
+			const result: Reconciled = { changed: [], conflicts: [] };
+			for (const row of missing) {
+				for (const record of await records.index('space').getAll(spaceRange(row.uri))) {
+					if (record.dirty && !record.deleted && !row.remove) {
+						const copy = this.#copy(row, record, 'space-deleted', record.value, null);
+						await conflicts.put(copy);
+						result.conflicts.push(copy);
+					}
+					await records.delete(recordKey(record));
+				}
+				await spaces.delete(row.uri);
+				result.changed.push(row.uri);
+			}
+			const local = new Map(rows.map((row) => [row.uri, row]));
+			for (const [uri] of listed) {
+				const row = local.get(uri);
+				if (row?.remote) continue;
+				if (row) {
+					// Created here and, meanwhile, on another device: adopt the server's space.
+					const { digest: _digest, ...rest } = row;
+					await spaces.put({ ...rest, remote: true, create: false });
+				} else {
+					const parsed = parse(uri);
+					if (!parsed) continue;
+					await spaces.put({
+						uri,
+						...parsed,
+						remote: true,
+						create: false,
+						remove: false,
+						attempts: 0,
+						createdAt: Date.now()
+					});
+				}
+				result.changed.push(uri);
+			}
+			return result;
+		});
+	}
+	spaceCreated(owner: string, uri: string, digest: string | undefined) {
+		return this.#tx(['meta', 'spaces'], async (tx) => {
+			await this.#leased(tx, owner);
+			const row = await tx.objectStore('spaces').get(uri);
+			if (!row) return;
+			const { digest: _digest, ...rest } = row;
+			await tx.objectStore('spaces').put({
+				...rest,
+				remote: true,
+				create: false,
+				...(digest === undefined ? {} : { digest })
+			});
+		});
+	}
+	spaceRemoved(owner: string, uri: string) {
+		return this.#tx(['meta', 'spaces', 'records'], async (tx) => {
+			await this.#leased(tx, owner);
+			const row = await tx.objectStore('spaces').get(uri);
+			if (!row?.remove) return;
+			for (const key of await tx.objectStore('records').index('space').getAllKeys(spaceRange(uri)))
+				await tx.objectStore('records').delete(key);
+			await tx.objectStore('spaces').delete(uri);
+		});
+	}
+	/** The space changed on the server after the local delete was queued: keep it. */
+	cancelRemove(owner: string, uri: string) {
+		return this.#tx(['meta', 'spaces', 'conflicts'], async (tx) => {
+			await this.#leased(tx, owner);
+			const row = await tx.objectStore('spaces').get(uri);
+			if (!row?.remove) return undefined;
+			const { digest: _digest, ...rest } = row;
+			await tx.objectStore('spaces').put({ ...rest, remove: false });
+			const copy = this.#copy(
+				row,
+				{ author: row.authority, collection: '' as Nsid, rkey: '' },
+				'space-delete-cancelled',
+				null,
+				null
+			);
+			await tx.objectStore('conflicts').put(copy);
+			return copy;
+		});
+	}
+	/**
+	 * Replace one author's rows in a space with a verified snapshot. A pending local version
+	 * whose base is no longer what the server has loses: the server version becomes the row
+	 * and the local version is kept as a conflict copy.
+	 */
+	applySnapshot(owner: string, uri: string, author: Did, snapshot: RepoSnapshot) {
+		return this.#tx(['meta', 'spaces', 'records', 'conflicts'], async (tx) => {
+			const meta = await this.#leased(tx, owner);
+			const space = await tx.objectStore('spaces').get(uri);
+			if (!space) return { changed: false, conflicts: [] as ConflictCopy[] };
+			const records = tx.objectStore('records'),
+				conflicts = tx.objectStore('conflicts');
+			const remote = new Map(snapshot.records.map((r) => [`${r.collection}/${r.rkey}`, r]));
+			const created: ConflictCopy[] = [];
+			let changed = false;
+			if (!space.remove) {
+				for (const row of await records.index('space').getAll(spaceRange(uri))) {
+					if (row.author !== author) continue;
+					const path = `${row.collection}/${row.rkey}`,
+						next = remote.get(path);
+					remote.delete(path);
+					if (row.dirty && next?.cid === row.cid) continue; // the server did not move
+					if (row.dirty) {
+						const same = row.deleted ? !next : !!next && equalRecords(next.record, row.value);
+						if (!same) {
+							const copy = this.#copy(
+								space,
+								row,
+								row.deleted ? 'delete' : 'update',
+								row.deleted ? null : row.value,
+								next?.record ?? null
+							);
+							await conflicts.put(copy);
+							created.push(copy);
+						}
+					} else if (next && next.cid === row.cid) continue;
+					changed = true;
+					if (!next) await records.delete(recordKey(row));
+					else
+						await records.put({
+							space: uri,
+							author,
+							collection: row.collection,
+							rkey: row.rkey,
+							value: next.record,
+							cid: next.cid,
+							dirty: 0,
+							deleted: false,
+							revision: ++meta.sequence
+						});
+				}
+				for (const next of remote.values()) {
+					changed = true;
+					await records.put({
+						space: uri,
+						author,
+						collection: next.collection,
+						rkey: next.rkey,
+						value: next.record,
+						cid: next.cid,
+						dirty: 0,
+						deleted: false,
+						revision: ++meta.sequence
+					});
+				}
+			}
+			await tx.objectStore('spaces').put({ ...space, digest: snapshot.digest });
+			await tx.objectStore('meta').put(meta);
+			return { changed, conflicts: created };
+		});
+	}
+	/** The server accepted `sent`. Newer local edits stay pending on top of the new base. */
+	acknowledge(
+		owner: string,
+		sent: RecordRow,
+		cid: string | undefined,
+		value?: Record<string, unknown>
+	) {
+		return this.#tx(['meta', 'records'], async (tx) => {
+			const meta = await this.#leased(tx, owner);
+			const records = tx.objectStore('records'),
+				key = recordKey(sent);
+			const current = await records.get(key);
+			if (!current) return;
+			if (current.revision === sent.revision) {
+				if (sent.deleted) await records.delete(key);
+				else
+					await records.put({
+						...current,
+						value: value ?? current.value,
+						cid: cid!,
+						dirty: 0,
+						revision: ++meta.sequence
+					});
+			} else if (cid === undefined) {
+				const { cid: _cid, ...rest } = current;
+				if (current.deleted) await records.delete(key);
+				else await records.put(rest);
+			} else await records.put({ ...current, cid });
+			await tx.objectStore('meta').put(meta);
+		});
+	}
+	/** Mark uploaded blobs as held by the server once a record that refers to them was accepted. */
+	blobsUploaded(uploaded: ReadonlyMap<string, string>) {
+		return this.#tx(['blobs'], async (tx) => {
+			for (const [cid, mimeType] of uploaded) {
+				const row = await tx.objectStore('blobs').get(cid);
+				if (!row) continue;
+				const { remoteMimeType: _previous, ...rest } = row;
+				await tx.objectStore('blobs').put({
+					...rest,
+					remote: true,
+					...(mimeType !== row.mimeType ? { remoteMimeType: mimeType } : {})
+				});
+			}
+		});
+	}
+	/** After this dataset's own writes: the digest the server must now have. */
+	settle(
+		owner: string,
+		uri: string,
+		author: Did,
+		digestOf: (records: Array<{ collection: Nsid; rkey: string; cid: string }>) => string
+	) {
+		return this.#tx(['meta', 'spaces', 'records'], async (tx) => {
+			await this.#leased(tx, owner);
+			const space = await tx.objectStore('spaces').get(uri);
+			if (!space) return;
+			const rows = await tx.objectStore('records').index('space').getAll(spaceRange(uri));
+			const digest = digestOf(
+				rows
+					.filter((row) => row.author === author && row.cid !== undefined)
+					.map((row) => ({ collection: row.collection, rkey: row.rkey, cid: row.cid! }))
+			);
+			await tx.objectStore('spaces').put({ ...space, digest });
+		});
+	}
+	spaceResult(uri: string, error: SpacesErrorInfo | undefined, retryAt?: number) {
+		return this.#tx(['spaces'], async (tx) => {
+			const row = await tx.objectStore('spaces').get(uri);
+			if (!row) return;
+			const { error: _error, retryAt: _retryAt, ...rest } = row;
+			await tx
+				.objectStore('spaces')
+				.put(
+					error
+						? { ...rest, error, attempts: row.attempts + 1, ...(retryAt ? { retryAt } : {}) }
+						: { ...rest, attempts: 0, lastSyncedAt: Date.now() }
+				);
+		});
+	}
+}

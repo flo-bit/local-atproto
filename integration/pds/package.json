@@ -1,0 +1,17 @@
+{
+	"name": "local-atproto-pds-integration",
+	"private": true,
+	"type": "module",
+	"description": "Runs local-atproto against the released reference PDS in-process. Not part of the workspace.",
+	"scripts": {
+		"test": "node run.mjs"
+	},
+	"dependencies": {
+		"@atcute/client": "^5.1.2",
+		"@atproto/dev-env": "0.7.29",
+		"fake-indexeddb": "^6.2.5",
+		"local-atproto": "link:../../packages/core",
+		"@atcute/lexicons": "^2.1.1"
+	},
+	"packageManager": "pnpm@12.18.0"
+}

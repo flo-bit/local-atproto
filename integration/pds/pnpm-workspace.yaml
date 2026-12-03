@@ -1,0 +1,8 @@
+# A standalone project: the reference PDS brings ~450 packages and native builds
+# that the library workspace should not carry.
+packages: []
+allowBuilds:
+  better-sqlite3: true
+  sharp: true
+  core-js: false
+  protobufjs: false

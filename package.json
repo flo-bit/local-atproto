@@ -29,7 +29,6 @@
 	},
 	"pnpm": {
 		"overrides": {
-			"@atproto/lex-data": "0.0.0-spaces-alpha-20261029171913",
 			"chokidar": "4.0.1",
 			"typescript": "5.9.3"
 		}

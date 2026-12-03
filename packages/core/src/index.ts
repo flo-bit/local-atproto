@@ -1,19 +1,26 @@
-export { openPersonalData } from './personal.js';
-export type { PersonalData, PersonalCollection } from './personal.js';
-export { PersonalDataError } from './personal-types.js';
+export { openSpaces } from './spaces.js';
+export type { Spaces, SpaceCollection } from './spaces.js';
+export { spaceScopes } from './scopes.js';
+export type { SpaceScopeOptions, SpaceManageOperation } from './scopes.js';
+export { SpacesError } from './types.js';
 export type {
+	AtprotoBlob,
+	BatchOperation,
 	CollectionInput,
 	CollectionValue,
+	ConflictCopy,
+	Entry,
 	EntryMetadata,
-	LocalBlobRef,
-	OpenPersonalDataOptions,
-	PersonalAuth,
-	PersonalDataEvent,
-	PersonalDataListener,
-	PersonalEntry,
-	PersonalErrorCode,
-	PersonalRecordSchema,
-	PersonalSyncState,
-	PersonalValue,
-	PersonalWriteOptions
-} from './personal-types.js';
+	Member,
+	OpenSpacesOptions,
+	RecordSchema,
+	SpaceInfo,
+	SpacesAuth,
+	SpacesErrorCode,
+	SpacesErrorInfo,
+	SpacesEvent,
+	SpacesListener,
+	SyncOptions,
+	SyncState,
+	WriteOptions
+} from './types.js';
