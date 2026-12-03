@@ -88,6 +88,18 @@ const reset = () => {
 	log = [];
 	for (const key of Object.keys(counts)) delete counts[key];
 };
+/** The request log with the two reads that go out together before a write in one order. */
+const ordered = (entries) => {
+	const out = [...entries];
+	for (let i = 0; i + 1 < out.length; i++)
+		if (
+			out[i] === 'com.atproto.space.getSpace' &&
+			out[i + 1] === 'com.atproto.space.getLatestCommit'
+		)
+			[out[i], out[i + 1]] = [out[i + 1], out[i]];
+	return out;
+};
+const BEFORE_WRITE = ['com.atproto.space.getLatestCommit', 'com.atproto.space.getSpace'];
 const xrpc = async (user, method, params) => {
 	const res = await user.client.get(method, { params, as: 'json' });
 	return res;
@@ -194,10 +206,10 @@ try {
 		await an.put('page-2', 'self', note('Second, edited'));
 		reset();
 		await a.sync();
-		// The space is asked again right before the write, not taken from the listing.
-		assert.deepEqual(log, [
+		// The space and its policy are read again right before the write, not taken from the listing.
+		assert.deepEqual(ordered(log), [
 			'com.atproto.space.listSpaces',
-			'com.atproto.space.getLatestCommit',
+			...BEFORE_WRITE,
 			'com.atproto.space.putRecord'
 		]);
 		reset();
@@ -402,17 +414,12 @@ try {
 		reset();
 		await notes.put('page-4', 'self', note('first record'));
 		await settled();
-		// An empty space shows no sign of having been made again elsewhere: its policy is read
-		// before the first record goes in.
-		assert.deepEqual(log, [
-			'com.atproto.space.getLatestCommit',
-			'com.atproto.space.getSpace',
-			'com.atproto.space.putRecord'
-		]);
+		// Every write: the space's state and its policy, read together, then the write.
+		assert.deepEqual(ordered(log), [...BEFORE_WRITE, 'com.atproto.space.putRecord']);
 		reset();
 		await notes.put('page-4', 'self', note('second version'));
 		await settled();
-		assert.deepEqual(log, ['com.atproto.space.getLatestCommit', 'com.atproto.space.putRecord']);
+		assert.deepEqual(ordered(log), [...BEFORE_WRITE, 'com.atproto.space.putRecord']);
 		assert.equal(live.getSyncState().errorSpaces, 0);
 		reset();
 		await live.sync();
@@ -428,9 +435,9 @@ try {
 		]);
 		reset();
 		await a.sync();
-		assert.deepEqual(log, [
+		assert.deepEqual(ordered(log), [
 			'com.atproto.space.listSpaces',
-			'com.atproto.space.getLatestCommit',
+			...BEFORE_WRITE,
 			'com.atproto.space.applyWrites'
 		]);
 		await a.batch([an.deleteOp('page-2', 'b1'), an.deleteOp('page-2', 'b2')]);
@@ -552,33 +559,115 @@ try {
 		}
 	);
 
-	await step(
-		'a policy made public with updateSpace is read again by the next session before it writes',
-		async () => {
-			const user = await account('updated');
-			const one = await open('updated-a', user);
-			opened.push(one);
-			const notes = one.collection(schema);
-			await one.batch([{ type: 'create-space', key: 'u' }, notes.putOp('u', 'self', note('v1'))]);
-			await one.sync();
-			const space = one.spaceUri('u');
-			const updated = await post(user, 'com.atproto.space.updateSpace', {
-				space,
+	await step('a policy made public with updateSpace is seen by the next write', async () => {
+		const user = await account('updated');
+		const one = await open('updated-a', user);
+		opened.push(one);
+		const notes = one.collection(schema);
+		await one.batch([{ type: 'create-space', key: 'u' }, notes.putOp('u', 'self', note('v1'))]);
+		await one.sync();
+		const space = one.spaceUri('u');
+		const updated = await post(user, 'com.atproto.space.updateSpace', {
+			space,
+			policy: { $type: MEMBER, publicRead: true }
+		});
+		assert.equal(updated.ok, true);
+		// No record changes: the listing shows nothing, only reading the policy can tell.
+		reset();
+		await one.sync();
+		assert.deepEqual(log, ['com.atproto.space.listSpaces']);
+		// The next write, in the same session and right away.
+		await notes.put('u', 'self', note('SECRET'));
+		reset();
+		await one.sync();
+		assert.equal(counts['com.atproto.space.getSpace'], 1);
+		assert.equal(counts['com.atproto.space.putRecord'] ?? 0, 0);
+		assert.deepEqual(await serverTexts(user, space), ['v1']);
+		assert.equal((await one.getSpace('u')).error?.code, 'unsafe-space');
+	});
+
+	await step('a space made again in public while an image uploads gets nothing', async () => {
+		const user = await account('uploading');
+		let during;
+		const watched = {
+			did: user.did,
+			client: new Client({
+				handler: async (pathname, init) => {
+					const method = pathname.split('?')[0].replace('/xrpc/', '');
+					counts[method] = (counts[method] ?? 0) + 1;
+					log.push(method);
+					const headers = new Headers(init.headers);
+					headers.set('authorization', `Bearer ${user.accessJwt}`);
+					const res = await fetch(new URL(pathname, pds.url), { ...init, headers });
+					if (method === 'com.atproto.repo.uploadBlob' && during) {
+						const run = during;
+						during = undefined;
+						await run();
+					}
+					return res;
+				}
+			})
+		};
+		const one = await open('uploading-a', watched);
+		opened.push(one);
+		const notes = one.collection(schema);
+		const picture = await one.blobs.add(png);
+		await one.batch([
+			{ type: 'create-space', key: 'w' },
+			notes.putOp('w', 'self', { ...note('private with image'), image: picture })
+		]);
+		const space = one.spaceUri('w');
+		// Other software deletes the new space and makes it again, public, during the upload.
+		during = async () => {
+			assert.equal((await post(user, 'com.atproto.space.deleteSpace', { space })).ok, true);
+			const made = await post(user, 'com.atproto.space.createSpace', {
+				spaceType: SPACE_TYPE,
+				skey: 'w',
 				policy: { $type: MEMBER, publicRead: true }
 			});
-			assert.equal(updated.ok, true);
-			// No record changes: the listing shows nothing, only reading the policy can tell.
-			reset();
+			assert.equal(made.ok, true);
+		};
+		reset();
+		await one.sync();
+		assert.equal(counts['com.atproto.space.putRecord'] ?? 0, 0);
+		assert.deepEqual(await serverTexts(user, space), []);
+		assert.equal((await one.getSpace('w')).error?.code, 'unsafe-space');
+	});
+
+	await step(
+		'a synced space deleted and made again empty, with an edit waiting, is not stuck',
+		async () => {
+			const user = await account('remade');
+			const one = await open('remade-a', user);
+			opened.push(one);
+			const notes = one.collection(schema);
+			for (const key of ['e-private', 'e-public'])
+				await one.batch([{ type: 'create-space', key }, notes.putOp(key, 'self', note('v1'))]);
 			await one.sync();
-			assert.deepEqual(log, ['com.atproto.space.listSpaces']);
-			await one.connect(user);
-			await notes.put('u', 'self', note('SECRET'));
-			reset();
+			for (const [key, policy] of [
+				['e-private', { $type: MEMBER }],
+				['e-public', { $type: MEMBER, publicRead: true }]
+			]) {
+				const space = one.spaceUri(key);
+				assert.equal((await post(user, 'com.atproto.space.deleteSpace', { space })).ok, true);
+				const made = await post(user, 'com.atproto.space.createSpace', {
+					spaceType: SPACE_TYPE,
+					skey: key,
+					policy
+				});
+				assert.equal(made.ok, true);
+				await notes.put(key, 'self', note('v2 edited here'));
+			}
 			await one.sync();
-			assert.equal(counts['com.atproto.space.getSpace'], 1);
-			assert.equal(counts['com.atproto.space.putRecord'] ?? 0, 0);
-			assert.deepEqual(await serverTexts(user, space), ['v1']);
-			assert.equal((await one.getSpace('u')).error?.code, 'unsafe-space');
+			await one.sync();
+			assert.equal((await one.getSpace('e-private')).state, 'synced');
+			assert.equal((await one.getSpace('e-public')).error?.code, 'unsafe-space');
+			const copies = await one.conflicts.list();
+			assert.deepEqual(
+				copies.map((c) => [c.key, c.kind, c.local?.text, c.remote]),
+				[['e-private', 'update', 'v2 edited here', null]]
+			);
+			assert.deepEqual(await serverTexts(user, one.spaceUri('e-public')), []);
 		}
 	);
 
