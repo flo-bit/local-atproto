@@ -164,11 +164,11 @@ test('syncs many spaces with real IndexedDB and the reference archive reader', a
 	expect(result.idle).toEqual(['com.atproto.space.listSpaces']);
 	// The edited space is asked again right before the write that the pull then makes
 	// unnecessary; its policy is read along with the changed content.
-	expect(result.changed.slice(0, 2)).toEqual([
-		'com.atproto.space.listSpaces',
-		'com.atproto.space.getLatestCommit'
-	]);
-	expect(result.changed.slice(2).sort()).toEqual([
+	// The state and the policy are read together right before the write; the pull that follows
+	// needs no second reading.
+	expect(result.changed[0]).toBe('com.atproto.space.listSpaces');
+	expect(result.changed.slice(1).sort()).toEqual([
+		'com.atproto.space.getLatestCommit',
 		'com.atproto.space.getRepo',
 		'com.atproto.space.getSpace'
 	]);
@@ -275,6 +275,47 @@ test('each note is its own member-list space on the server', async ({ page, cont
 	await page.getByRole('button', { name: 'Delete note' }).click();
 	await expect(page.getByRole('status')).toHaveText('Synced');
 	await expect.poll(() => page.evaluate(() => (window as any).testSession.pds.spaces.size)).toBe(1);
+});
+
+test('a new device that loses the network while loading says so, not "Loading"', async ({
+	page,
+	context
+}) => {
+	await mockAuth(context, 'mock');
+	await page.goto('/');
+	await expect(page.getByRole('status')).toHaveText('Synced');
+	await page.evaluate(async ({ modulePath, did, spaceType }) => {
+		const { get } = await import(modulePath);
+		const { pds, session } = (window as any).testSession;
+		// Three notes from another device; the network drops right after the listing.
+		for (let i = 0; i < 3; i++) {
+			const space = pds.createSpace(did, spaceType, `remote-${i}`);
+			await pds.put(space, did, 'com.example.note', 'self', {
+				$type: 'com.example.note',
+				title: `Remote ${i}`,
+				text: `Remote ${i}`
+			});
+		}
+		pds.intercept = (method: string) => {
+			if (method === 'com.atproto.space.listSpaces') {
+				pds.intercept = undefined;
+				pds.online = false;
+			}
+			return undefined;
+		};
+		await get(session)
+			.data.sync()
+			.catch(() => {});
+	}, args);
+	await expect(page.getByRole('status')).toHaveText('Local only');
+	await page.evaluate(async ({ modulePath }) => {
+		const { get } = await import(modulePath);
+		const { pds, session } = (window as any).testSession;
+		pds.online = true;
+		await get(session).data.sync();
+	}, args);
+	await expect(page.getByRole('status')).toHaveText('Synced');
+	await expect(page.getByRole('button', { name: 'Remote 2', exact: true })).toBeVisible();
 });
 
 test('an image is stored locally, uploaded before its note, and shown from the cache', async ({

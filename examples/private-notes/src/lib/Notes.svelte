@@ -202,12 +202,13 @@
 			? 'Saving…'
 			: dirty
 				? 'Not saved'
-				: $sync.loadingSpaces
-					? `Loading ${$sync.spaceCount - $sync.loadingSpaces} of ${$sync.spaceCount}`
-					: $sync.status === 'syncing'
-						? 'Syncing…'
-						: $sync.status === 'local-only' || $sync.status === 'error'
-							? 'Local only'
+				: // Offline or signed out is said first: a load that cannot go on is not loading.
+					$sync.status === 'local-only' || $sync.status === 'error'
+					? 'Local only'
+					: $sync.loadingSpaces
+						? `Loading ${$sync.spaceCount - $sync.loadingSpaces} of ${$sync.spaceCount}`
+						: $sync.status === 'syncing'
+							? 'Syncing…'
 							: $sync.errorSpaces
 								? `${$sync.errorSpaces} not synced`
 								: !$sync.pendingCount && $sync.lastSyncedAt
