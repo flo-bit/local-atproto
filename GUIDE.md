@@ -51,7 +51,8 @@ Every space the library creates has the policy `{ $type: 'com.atproto.memberspac
 
 **And read again whenever they may have changed.** Other software with the account's grant for the space type can delete a space and create it again under the same key with another policy, or change a policy in place (which changes no record, so nothing else shows it). So the policy is read again:
 
-- right before every write: the space's state (`getLatestCommit`) and its policy (`getSpace`) are asked together, in parallel, after any uploads and directly before the records go out (and again after an image had to be uploaded a second time);
+- right before every write: the space's state (`getLatestCommit`) and its policy (`getSpace`) are asked together, in parallel, after any uploads and directly before the records go out (and again before each further request of a push longer than one, and after an image had to be uploaded a second time);
+- before a space is deleted on the server: a space that is not private (any more) is left untouched and comes back refused, also when it is empty;
 - with every download of a space whose content changed on the server, in parallel with the download;
 - when the account's repo in a space that had records is missing: the reading tells a space that is gone (`space-missing`) from one deleted and made again empty (synced, or refused if it is public now).
 
@@ -83,7 +84,7 @@ interface SpaceInfo {
 
 `local`: created here, not on the server yet. `loading`: the server lists it, and its records are not downloaded (or its policy not checked) yet. `pending`: on the server, with writes waiting. `error`: the last attempt for this space failed (a refused policy too); the others are not affected. A space in `error` is not `loading`, also when its records were never downloaded. `spaces()` sorts by key, then authority.
 
-Deleting a space removes its records and conflict copies locally at once and deletes it on the server at the next sync (see [Conflicts](#conflicts) for the one case where that is cancelled). A deleted key can be used again once the deletion has synced; until then creating it fails with `exists`.
+Deleting a space removes its records and conflict copies locally at once and deletes it on the server at the next sync (see [Conflicts](#conflicts) for when that is cancelled). Before that, its state and policy are read again; a space whose policy is no longer private is not deleted but comes back refused. A deleted key can be used again once the deletion has synced; until then creating it fails with `exists`.
 
 ## Records
 
