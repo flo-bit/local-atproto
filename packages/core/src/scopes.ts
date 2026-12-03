@@ -50,8 +50,11 @@ export function spaceScopes(options: SpaceScopeOptions): string[] {
 	for (const type of blobs)
 		if (!/^[a-z0-9!#$&^_.+-]+\/(\*|[a-z0-9!#$&^_.+-]+)$/.test(type) && type !== '*/*')
 			throw new TypeError(`Not a MIME type or range: ${type}`);
-	if (blobs.includes('*/*')) scopes.push('blob:*/*');
-	else if (blobs.length === 1) scopes.push(`blob:${blobs[0]}`);
-	else if (blobs.length) scopes.push(`blob?${blobs.map((type) => `accept=${type}`).join('&')}`);
+	// `image/*` already covers `image/png`.
+	const accept = blobs.includes('*/*')
+		? ['*/*']
+		: blobs.filter((type) => type.endsWith('/*') || !blobs.includes(`${type.split('/')[0]}/*`));
+	if (accept.length === 1) scopes.push(`blob:${accept[0]}`);
+	else if (accept.length) scopes.push(`blob?${accept.map((type) => `accept=${type}`).join('&')}`);
 	return scopes;
 }

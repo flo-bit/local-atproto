@@ -36,7 +36,8 @@ const json = (data: unknown, status = 200, headers: Record<string, string> = {})
 		status,
 		headers: { 'content-type': 'application/json', ...headers }
 	});
-const failure = (error: string, status = 400) => json({ error, message: error }, status);
+const failure = (error: string, status = 400, headers: Record<string, string> = {}) =>
+	json({ error, message: error }, status, headers);
 const blobLinks = (value: unknown, into: Array<{ cid: string; mimeType: string }> = []) => {
 	if (value && typeof value === 'object') {
 		const v = value as Record<string, unknown>;
@@ -60,6 +61,8 @@ export class MockPds {
 	authorized = true;
 	/** Answer the next N requests with 429. */
 	rateLimit = 0;
+	/** Blob uploads left before `uploadBlob` answers 429 (the real limit is 1,000 a day). */
+	uploadLimit = Infinity;
 	/** Return a response to answer a request yourself, e.g. to inject one failure. */
 	intercept:
 		| ((
@@ -311,6 +314,52 @@ export class MockPds {
 					validationStatus: 'unknown'
 				});
 			}
+			case 'com.atproto.space.applyWrites': {
+				if (!space) return failure('SpaceNotFound');
+				if (input.repo !== did) return failure('Forbidden', 403);
+				const writes = input.writes as Array<Record<string, unknown>>;
+				if (writes.length > 200) return failure('InvalidRequest');
+				// All or nothing, as one commit: check everything before applying anything.
+				const repo = this.#repo(space, did);
+				const present = new Set(repo.records.keys());
+				for (const write of writes) {
+					const path = `${write.collection as string}/${write.rkey as string}`;
+					const action = String(write.$type).split('#')[1];
+					if (action === 'create' && present.has(path)) return failure('RecordAlreadyExists');
+					if (action !== 'create' && !present.has(path)) return failure('RecordNotFound');
+					if (action === 'delete') present.delete(path);
+					else {
+						present.add(path);
+						for (const link of blobLinks(write.value)) {
+							const stored = this.blobs.get(link.cid);
+							if (!stored) return failure('BlobNotFound');
+							if (stored.mimeType !== link.mimeType) return failure('InvalidMimeType');
+						}
+					}
+				}
+				const results: unknown[] = [];
+				const clock = this.#clock;
+				for (const write of writes) {
+					const collection = write.collection as string,
+						rkey = write.rkey as string;
+					const action = String(write.$type).split('#')[1];
+					if (action === 'delete') {
+						this.remove(uri!, did, collection, rkey);
+						results.push({ $type: 'com.atproto.space.applyWrites#deleteResult' });
+					} else {
+						const cid = await this.put(uri!, did, collection, rkey, write.value as never);
+						results.push({
+							$type: `com.atproto.space.applyWrites#${action}Result`,
+							uri: `${uri}/${did}/${collection}/${rkey}`,
+							cid
+						});
+					}
+				}
+				// One commit, one revision.
+				this.#clock = clock + 1;
+				repo.revision = this.#clock;
+				return json({ results });
+			}
 			case 'com.atproto.space.deleteRecord':
 				if (!space) return failure('SpaceNotFound');
 				this.remove(uri!, did, input.collection as string, input.rkey as string);
@@ -319,6 +368,9 @@ export class MockPds {
 				if (!blob) return failure('InvalidRequest');
 				const bytes = new Uint8Array(await blob.arrayBuffer());
 				const cid = cidString(await createCid(0x55, bytes));
+				if (this.uploadLimit <= 0)
+					return failure('RateLimitExceeded', 429, { 'retry-after': '3600' });
+				this.uploadLimit--;
 				const mimeType = this.detectMimeType?.(blob.type) ?? blob.type;
 				this.blobs.set(cid, { bytes, mimeType });
 				return json({

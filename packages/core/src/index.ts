@@ -1,4 +1,4 @@
-export { openSpaces } from './spaces.js';
+export { openSpaces, eraseSpaces } from './spaces.js';
 export type { Spaces, SpaceCollection } from './spaces.js';
 export { spaceScopes } from './scopes.js';
 export type { SpaceScopeOptions, SpaceManageOperation } from './scopes.js';
@@ -15,6 +15,7 @@ export type {
 	OpenSpacesOptions,
 	RecordSchema,
 	SpaceInfo,
+	SpaceRef,
 	SpacesAuth,
 	SpacesErrorCode,
 	SpacesErrorInfo,

@@ -28,7 +28,12 @@ describe('spaceScopes', () => {
 			const [, space] = spaceScopes(input);
 			expect(SpacePermission.fromString(space!)?.toString()).toBe(space);
 		}
-		for (const blobs of [['image/*'], ['image/png', 'application/json'], ['*/*', 'image/png']]) {
+		for (const blobs of [
+			['image/*'],
+			['image/png', 'application/json'],
+			['*/*', 'image/png'],
+			['image/*', 'image/png', 'video/mp4']
+		]) {
 			const blob = spaceScopes({ ...options, blobs }).at(-1)!;
 			expect(BlobPermission.fromString(blob)?.toString()).toBe(blob);
 		}
@@ -63,6 +68,11 @@ describe('spaceScopes', () => {
 		).toBe(false);
 		expect(permissions.allowsBlob({ mime: 'application/pdf' })).toBe(false);
 		expect(permissions.allowsRepo({ action: 'create', collection: document })).toBe(false);
+	});
+	it('drops a MIME type its range already covers', () => {
+		expect(spaceScopes({ ...options, blobs: ['image/*', 'image/png'] }).at(-1)).toBe(
+			'blob:image/*'
+		);
 	});
 	it('adds member management only when asked', () => {
 		const [, space] = spaceScopes({ ...options, manage: ['create', 'update', 'delete'] });

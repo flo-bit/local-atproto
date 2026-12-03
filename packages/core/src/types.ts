@@ -80,10 +80,11 @@ export interface SpaceInfo {
 	/** The account is the space's authority. Always true until member spaces are implemented. */
 	owned: boolean;
 	/**
-	 * `local`: created here, not on the server yet. `pending`: on the server, with local
-	 * writes waiting. `error`: the last attempt for this space failed (see `error`).
+	 * `local`: created here, not on the server yet. `loading`: listed by the server, its
+	 * records not downloaded yet. `pending`: on the server, with local writes waiting.
+	 * `error`: the last attempt for this space failed (see `error`).
 	 */
-	state: 'local' | 'synced' | 'pending' | 'error';
+	state: 'local' | 'loading' | 'synced' | 'pending' | 'error';
 	/** Record writes waiting in this space. */
 	pendingCount: number;
 	error?: SpacesErrorInfo;
@@ -117,6 +118,11 @@ export interface WriteOptions {
 	replaceInvalid?: boolean;
 }
 
+/**
+ * One step of `data.batch()`. Record operations (`put`, `delete`) must be built with
+ * `collection.putOp()` / `collection.deleteOp()`, which validate them; hand-written ones
+ * are refused.
+ */
 export type BatchOperation =
 	| { type: 'create-space'; key: string }
 	| { type: 'delete-space'; key: string }
@@ -157,6 +163,10 @@ export interface SyncState {
 	/** Record writes plus space creates and deletes waiting. */
 	pendingCount: number;
 	pendingSpaces: number;
+	/** Spaces in the dataset. */
+	spaceCount: number;
+	/** Of those, listed by the server but not downloaded yet. */
+	loadingSpaces: number;
 	/** Spaces whose last attempt failed. */
 	errorSpaces: number;
 	conflictCount: number;
@@ -165,16 +175,22 @@ export interface SyncState {
 	/** Why the whole dataset could not sync (offline, signed out, ...). */
 	error?: SpacesErrorInfo;
 }
+/** Names a space in events. Two authorities may use the same key. */
+export interface SpaceRef {
+	uri: string;
+	authority: Did;
+	key: string;
+}
 export type SpacesEvent =
 	| {
 			type: 'changed';
-			/** Keys of the spaces that changed. Empty means "re-read everything". */
-			spaces: string[];
+			/** The spaces whose records or state changed. Empty means "re-read everything". */
+			spaces: SpaceRef[];
 			/** `local`: a write in this tab. `remote`: a sync here. `tab`: another tab. */
 			origin: 'local' | 'remote' | 'tab';
 	  }
 	| { type: 'sync-changed' }
-	| { type: 'conflict'; id: string; key: string }
+	| { type: 'conflict'; id: string; space: SpaceRef }
 	| { type: 'storage-blocked' | 'storage-closed' };
 export type SpacesListener = (event: SpacesEvent) => void;
 

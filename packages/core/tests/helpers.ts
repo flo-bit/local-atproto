@@ -47,6 +47,7 @@ export async function closeAll() {
 	devices.clear();
 }
 export const uri = (key: string, did: Did = ALICE) => `at:space/${did}/${SPACE_TYPE}/${key}`;
+export const ref = (key: string, did: Did = ALICE) => ({ uri: uri(key, did), authority: did, key });
 export async function until(check: () => boolean | Promise<boolean>, timeout = 3000) {
 	const start = Date.now();
 	while (!(await check())) {

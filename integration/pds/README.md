@@ -17,6 +17,8 @@ This folder is deliberately not part of the workspace, so the library does not c
 - The digests the library computes for its own writes equal the server's, so an idle pass is one `listSpaces` request per 100 spaces.
 - Archives from the real server pass the reference reader; blobs come back byte-identical.
 - Conflict copies, deletes, re-creating a deleted key, and that nothing is readable through public endpoints or by another account.
+- Several writes to one space as one `applyWrites` commit, with a correct locally computed digest.
+- Spaces of the type that are public or have another kind of policy are refused and nothing is written to them; a private one with published copies is accepted.
 - Request counts for 1, 50 and 500 spaces.
 - **Grants:** with the server's token verification replaced (the way the PDS's own tests do it), requests carry exactly the scopes `spaceScopes()` returns, and the server's permission checks accept everything sync does, refuse member changes without `manage=update`, refuse an ungranted blob type, and refuse writes with a read-only grant.
 

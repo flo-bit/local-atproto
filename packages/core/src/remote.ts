@@ -22,6 +22,9 @@ export const MAX_BLOB_BYTES = 32 * 1024 * 1024;
 /** A repo is decoded in memory and applied as a whole. */
 export const MAX_REPO_BYTES = 64 * 1024 * 1024;
 const LIST_LIMIT = 100;
+/** `com.atproto.space.applyWrites` accepts at most this many writes. */
+export const MAX_BATCH_WRITES = 200;
+const DAY = 24 * 60 * 60 * 1000;
 
 const hex = (bytes: Uint8Array) =>
 	Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
@@ -70,8 +73,8 @@ function commitDigest(value: unknown): string {
 }
 /**
  * The size of a record as the server measures it. Uses the reference codec on purpose:
- * Vite 8.2.1's dependency pre-bundling (rolldown 1.2) drops a `return` from the string
- * encoder of `@atcute/cbor` 2.3.8, which then writes every short string twice.
+ * rolldown 1.2.3 (in Vite 8.2.1) drops a `return` from the string encoder of `@atcute/cbor`
+ * 2.3.x in browser builds, which then writes every ASCII string under 1024 characters twice.
  */
 export function encodedSize(record: Record<string, unknown>): number {
 	return encode(jsonToLex(record as never) as LexValue).length;
@@ -192,6 +195,7 @@ export function createRemote(auth: SpacesAuth, spaceType: Nsid) {
 		/** Every space of this type the account is the authority of, with its repo digest. */
 		async listSpaces(signal: AbortSignal): Promise<Map<string, ListedSpace>> {
 			const spaces = new Map<string, ListedSpace>();
+			const seen = new Set<string>();
 			let cursor: string | undefined;
 			do {
 				const page = await get(
@@ -210,13 +214,14 @@ export function createRemote(auth: SpacesAuth, spaceType: Nsid) {
 						digest: view.data === undefined ? EMPTY_DIGEST : commitDigest(view.data)
 					});
 				}
-				const next = typeof page.cursor === 'string' && page.cursor ? page.cursor : undefined;
-				if (next !== undefined && next === cursor) invalid('The space listing does not advance.');
-				cursor = next;
+				cursor = nextCursor(page.cursor, seen);
 			} while (cursor);
 			return spaces;
 		},
-		/** Returns `false` when a space with this key already exists. */
+		/**
+		 * Returns `false` when a space with this key already exists. Such a space is not known
+		 * to be private: check it with `checkPolicy` before using it.
+		 */
 		async createSpace(key: string, signal: AbortSignal): Promise<boolean> {
 			const space = spaceUri(did, spaceType, key);
 			try {
@@ -229,16 +234,26 @@ export function createRemote(auth: SpacesAuth, spaceType: Nsid) {
 				return true;
 			} catch (error) {
 				if (!(error instanceof SpacesError) || error.code !== 'exists') throw error;
+				return false;
 			}
-			// Another device created it first. Use it only if it has the policy this library creates:
-			// changing a policy's type later can discard its members.
+		},
+		/**
+		 * Make sure a space this dataset did not create is one it may hold private records in:
+		 * a member-list policy that is neither publicly readable nor publicly writable.
+		 *
+		 * `allowedApps` (which apps may read), `publishPolicy` and `publishMembers` (copies of
+		 * the policy and member list as records inside the space, readable by its members) do
+		 * not widen who can read the space, and are accepted.
+		 */
+		async checkPolicy(space: string, signal: AbortSignal): Promise<void> {
 			const policy = await getSpace(space, signal);
 			if (policy.$type !== MEMBER_POLICY)
 				throw new SpacesError(
 					'unsafe-space',
-					'A space with this key exists with another policy. It was left untouched.'
+					'This space has another kind of policy than this app uses. It was left untouched.'
 				);
-			return false;
+			if (policy.publicRead === true || policy.publicWrite === true)
+				throw new SpacesError('unsafe-space', 'This space is public. Nothing was written to it.');
 		},
 		async deleteSpace(space: string, signal: AbortSignal): Promise<void> {
 			try {
@@ -306,19 +321,78 @@ export function createRemote(auth: SpacesAuth, spaceType: Nsid) {
 		async deleteRecord(space: string, collection: Nsid, rkey: string, signal: AbortSignal) {
 			await post('com.atproto.space.deleteRecord', { space, repo: did, collection, rkey }, signal);
 		},
+		/**
+		 * Several writes to one space as one commit: all of them are applied, or none.
+		 * Returns the stored CID per write (`undefined` for a delete), in order.
+		 */
+		async applyWrites(
+			space: string,
+			writes: readonly RemoteWrite[],
+			signal: AbortSignal
+		): Promise<Array<string | undefined>> {
+			const input = {
+				space,
+				repo: did,
+				writes: writes.map((write) =>
+					write.action === 'delete'
+						? {
+								$type: 'com.atproto.space.applyWrites#delete',
+								collection: write.collection,
+								rkey: write.rkey
+							}
+						: {
+								$type: `com.atproto.space.applyWrites#${write.action}`,
+								collection: write.collection,
+								rkey: write.rkey,
+								value: write.value
+							}
+				)
+			};
+			const output = await post('com.atproto.space.applyWrites', input, signal);
+			const results = output.results;
+			if (!Array.isArray(results) || results.length !== writes.length)
+				invalid('The server answered a batch of writes with another number of results.');
+			return writes.map((write, index) => {
+				if (write.action === 'delete') return undefined;
+				const result = object((results as unknown[])[index]);
+				if (
+					result.uri !== `${space}/${did}/${write.collection}/${write.rkey}` ||
+					!isCid(result.cid)
+				)
+					invalid('The server returned an unexpected record URI or CID.');
+				return result.cid as string;
+			});
+		},
 		/** Blobs are uploaded to the account, then attached by the record that refers to them. */
 		async uploadBlob(blob: Blob, signal: AbortSignal): Promise<AtprotoBlob> {
-			const data = await call(
-				() =>
-					client.post('com.atproto.repo.uploadBlob', {
-						as: 'json',
-						input: blob,
-						headers: { 'content-type': blob.type },
-						signal
-					}),
-				signal
-			);
-			return object(data).blob as AtprotoBlob;
+			let data: unknown;
+			try {
+				data = await call(
+					() =>
+						client.post('com.atproto.repo.uploadBlob', {
+							as: 'json',
+							input: blob,
+							headers: { 'content-type': blob.type },
+							signal
+						}),
+					signal
+				);
+			} catch (error) {
+				// Uploads have a limit of their own (1,000 a day on the reference server). It must
+				// not stop records that need no upload.
+				if (error instanceof SpacesError && error.code === 'rate-limited')
+					throw new BlobRateLimited(error.retryAt);
+				throw error;
+			}
+			const result = object(object(data).blob) as unknown as AtprotoBlob;
+			if (
+				typeof result.ref?.$link !== 'string' ||
+				typeof result.mimeType !== 'string' ||
+				!result.mimeType ||
+				!Number.isSafeInteger(result.size)
+			)
+				invalid('The server answered an upload with a malformed blob reference.');
+			return result;
 		},
 		async getBlob(space: string, author: Did, blob: AtprotoBlob, signal: AbortSignal) {
 			if (author !== did)
@@ -341,6 +415,7 @@ export function createRemote(auth: SpacesAuth, spaceType: Nsid) {
 		},
 		async listMembers(space: string, signal: AbortSignal): Promise<Member[]> {
 			const members: Member[] = [];
+			const seen = new Set<string>();
 			let cursor: string | undefined;
 			do {
 				const page = await get(
@@ -354,9 +429,7 @@ export function createRemote(auth: SpacesAuth, spaceType: Nsid) {
 					if (!isDid(member.did)) invalid('Malformed member listing.');
 					members.push({ did: member.did as Did, read: !!member.read, write: !!member.write });
 				}
-				const next = typeof page.cursor === 'string' && page.cursor ? page.cursor : undefined;
-				if (next !== undefined && next === cursor) invalid('The member listing does not advance.');
-				cursor = next;
+				cursor = nextCursor(page.cursor, seen);
 			} while (cursor);
 			return members;
 		},
@@ -381,16 +454,41 @@ export function createRemote(auth: SpacesAuth, spaceType: Nsid) {
 	};
 }
 
+export type RemoteWrite =
+	| { action: 'create' | 'update'; collection: Nsid; rkey: string; value: Record<string, unknown> }
+	| { action: 'delete'; collection: Nsid; rkey: string };
+function nextCursor(value: unknown, seen: Set<string>): string | undefined {
+	if (typeof value !== 'string' || !value) return undefined;
+	if (seen.has(value)) invalid('The server returned the same page twice.');
+	seen.add(value);
+	return value;
+}
 /** The account has no repo in the space: never written to, or the space is gone. */
 export class RepoMissing extends SpacesError {
 	constructor() {
 		super('space-missing', 'The repo is missing on the server.');
 	}
 }
-/** A record refers to a blob the server does not hold. */
+/** A record refers to a blob the server does not hold, or holds with other metadata. */
 export class BlobMissing extends SpacesError {
 	constructor() {
 		super('missing-blob', 'The server does not have a blob this record refers to.');
+	}
+}
+/** The server's limit for blob uploads is reached. Records without new blobs still sync. */
+export class BlobRateLimited extends SpacesError {
+	constructor(retryAt?: number) {
+		super(
+			'rate-limited',
+			'The server’s upload limit is reached. Images are sent later; everything else still syncs.',
+			retryAt
+		);
+	}
+}
+/** A batch assumed a record exists (or does not) and the server disagrees: it changed there. */
+export class WriteConflict extends SpacesError {
+	constructor() {
+		super('invalid-record', 'The space changed on the server while a change was being sent.');
 	}
 }
 const internal = (code: SpacesError['code'], message: string, retryAt?: number) =>
@@ -417,18 +515,21 @@ function rpcError(response: FailedClientResponse): SpacesError {
 	const { status } = response;
 	// Server messages and headers are never copied into state or logs.
 	if (status === 429) {
-		const reset = Number(response.headers?.get('ratelimit-reset'));
+		// Prefer the relative header; for the absolute one, measure against the server's own
+		// clock when it sent one. Never wait longer than a day on the word of one response.
 		const after = Number(response.headers?.get('retry-after'));
-		const retryAt =
-			Number.isFinite(reset) && reset > 0
-				? reset * 1000
-				: Number.isFinite(after) && after > 0
-					? Date.now() + after * 1000
+		const reset = Number(response.headers?.get('ratelimit-reset'));
+		const served = Date.parse(response.headers?.get('date') ?? '');
+		const wait =
+			Number.isFinite(after) && after > 0
+				? after * 1000
+				: Number.isFinite(reset) && reset > 0
+					? reset * 1000 - (Number.isFinite(served) ? served : Date.now())
 					: undefined;
 		return internal(
 			'rate-limited',
 			'The server asked to slow down. Local changes are kept.',
-			retryAt
+			wait === undefined ? undefined : Date.now() + Math.min(Math.max(wait, 1000), DAY)
 		);
 	}
 	if (
@@ -447,7 +548,9 @@ function rpcError(response: FailedClientResponse): SpacesError {
 	)
 		return internal('auth-required', 'Sign in again to sync. Local changes are kept.');
 	if (name === 'RepoNotFound') return new RepoMissing();
-	if (name === 'BlobNotFound') return new BlobMissing();
+	if (name === 'BlobNotFound' || name === 'InvalidMimeType' || name === 'InvalidSize')
+		return new BlobMissing();
+	if (name === 'RecordNotFound' || name === 'RecordAlreadyExists') return new WriteConflict();
 	if (name === 'SpaceNotFound' || name === 'SpaceDeleted')
 		return internal('space-missing', 'The space does not exist on the server.');
 	if (name === 'SpaceAlreadyExists') return internal('exists', 'The space already exists.');

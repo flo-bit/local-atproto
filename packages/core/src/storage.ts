@@ -26,6 +26,11 @@ export interface SpaceRow {
 	remove: boolean;
 	/** Hex digest of the account's repo in this space as this dataset last had it. Unset = unknown. */
 	digest?: string;
+	/**
+	 * When this browser made sure the space has a private member-list policy: by creating it,
+	 * or by reading its policy. Unset = not checked; nothing is read from or written to it.
+	 */
+	policyCheckedAt?: number;
 	error?: SpacesErrorInfo;
 	attempts: number;
 	retryAt?: number;
@@ -103,6 +108,14 @@ export interface Reconciled {
 	/** Spaces whose rows changed. */
 	changed: string[];
 	conflicts: ConflictCopy[];
+}
+/** @internal What the server answered for one sent record. */
+export interface Acknowledgement {
+	sent: RecordRow;
+	/** The stored record's CID. Absent for a delete. */
+	cid?: string;
+	/** The value as sent, when it differs from the local one (a blob's MIME type). */
+	value?: Record<string, unknown>;
 }
 
 export const databaseName = ({ did, spaceType }: Identity) =>
@@ -253,6 +266,7 @@ export class Storage {
 				records = tx.objectStore('records');
 			const touched = new Set<string>();
 			const rows: Array<RecordRow | undefined> = [];
+			const created: SpaceRow[] = [];
 			for (const op of operations) {
 				if (op.type === 'create-space') {
 					const existing = await spaces.get(op.uri);
@@ -263,7 +277,7 @@ export class Storage {
 								? 'A deletion of a space with this key is still waiting to sync.'
 								: 'A space with this key already exists.'
 						);
-					await spaces.put({
+					const row: SpaceRow = {
 						uri: op.uri,
 						authority: op.authority,
 						key: op.key,
@@ -272,7 +286,9 @@ export class Storage {
 						remove: false,
 						attempts: 0,
 						createdAt: Date.now()
-					});
+					};
+					await spaces.put(row);
+					created.push(row);
 					touched.add(op.uri);
 					rows.push(undefined);
 				} else if (op.type === 'delete-space') {
@@ -343,7 +359,7 @@ export class Storage {
 				}
 			}
 			await tx.objectStore('meta').put(meta);
-			return { rows, touched: [...touched] };
+			return { rows, created, touched: [...touched] };
 		});
 	}
 	resolveConflict(id: string) {
@@ -409,10 +425,16 @@ export class Storage {
 			return true;
 		});
 	}
+	/**
+	 * Every write of a pass goes through here and extends the lease, so a pass that keeps
+	 * making progress keeps it even when the tab's timers are throttled in the background.
+	 */
 	async #leased(tx: Tx, owner: string): Promise<Meta> {
 		const meta = await tx.objectStore('meta').get('owner');
 		if (!meta?.lease || meta.lease.owner !== owner || meta.lease.expires <= Date.now())
 			throw new SpacesError('busy', 'The synchronization lease was lost.');
+		meta.lease = { owner, expires: Date.now() + 30_000 };
+		await tx.objectStore('meta').put(meta);
 		return meta;
 	}
 	#copy(
@@ -492,8 +514,9 @@ export class Storage {
 				const row = local.get(uri);
 				if (row?.remote) continue;
 				if (row) {
-					// Created here and, meanwhile, on another device: adopt the server's space.
-					const { digest: _digest, ...rest } = row;
+					// Created here and, meanwhile, on another device: adopt the server's space,
+					// unchecked. A pending local delete of it stays pending.
+					const { digest: _digest, policyCheckedAt: _checked, ...rest } = row;
 					await spaces.put({ ...rest, remote: true, create: false });
 				} else {
 					const parsed = parse(uri);
@@ -513,18 +536,29 @@ export class Storage {
 			return result;
 		});
 	}
-	spaceCreated(owner: string, uri: string, digest: string | undefined) {
+	/**
+	 * The space is on the server now. `created`: this pass created it, so it is empty and has
+	 * the policy this library sets. Otherwise it already existed there and is unchecked.
+	 */
+	spaceCreated(owner: string, uri: string, created: boolean, emptyDigest: string) {
 		return this.#tx(['meta', 'spaces'], async (tx) => {
 			await this.#leased(tx, owner);
 			const row = await tx.objectStore('spaces').get(uri);
 			if (!row) return;
-			const { digest: _digest, ...rest } = row;
+			const { digest: _digest, policyCheckedAt: _checked, ...rest } = row;
 			await tx.objectStore('spaces').put({
 				...rest,
 				remote: true,
 				create: false,
-				...(digest === undefined ? {} : { digest })
+				...(created ? { digest: emptyDigest, policyCheckedAt: Date.now() } : {})
 			});
+		});
+	}
+	policyChecked(owner: string, uri: string) {
+		return this.#tx(['meta', 'spaces'], async (tx) => {
+			await this.#leased(tx, owner);
+			const row = await tx.objectStore('spaces').get(uri);
+			if (row) await tx.objectStore('spaces').put({ ...row, policyCheckedAt: Date.now() });
 		});
 	}
 	spaceRemoved(owner: string, uri: string) {
@@ -537,14 +571,17 @@ export class Storage {
 			await tx.objectStore('spaces').delete(uri);
 		});
 	}
-	/** The space changed on the server after the local delete was queued: keep it. */
-	cancelRemove(owner: string, uri: string) {
-		return this.#tx(['meta', 'spaces', 'conflicts'], async (tx) => {
-			await this.#leased(tx, owner);
+	/**
+	 * The space changed on the server after the local delete was queued: keep it. The delete
+	 * is dropped, the copy that says so is stored and the server's content is applied in one
+	 * transaction, so a failure cannot leave an empty space behind.
+	 */
+	cancelRemove(owner: string, uri: string, author: Did, snapshot: RepoSnapshot) {
+		return this.#tx(['meta', 'spaces', 'records', 'conflicts'], async (tx) => {
+			const meta = await this.#leased(tx, owner);
 			const row = await tx.objectStore('spaces').get(uri);
-			if (!row?.remove) return undefined;
-			const { digest: _digest, ...rest } = row;
-			await tx.objectStore('spaces').put({ ...rest, remove: false });
+			if (!row?.remove) return { changed: false, conflicts: [] as ConflictCopy[] };
+			const space: SpaceRow = { ...row, remove: false };
 			const copy = this.#copy(
 				row,
 				{ author: row.authority, collection: '' as Nsid, rkey: '' },
@@ -553,7 +590,8 @@ export class Storage {
 				null
 			);
 			await tx.objectStore('conflicts').put(copy);
-			return copy;
+			const result = await this.#snapshot(tx, meta, space, author, snapshot);
+			return { changed: true, conflicts: [copy, ...result.conflicts] };
 		});
 	}
 	/**
@@ -565,100 +603,123 @@ export class Storage {
 		return this.#tx(['meta', 'spaces', 'records', 'conflicts'], async (tx) => {
 			const meta = await this.#leased(tx, owner);
 			const space = await tx.objectStore('spaces').get(uri);
-			if (!space) return { changed: false, conflicts: [] as ConflictCopy[] };
-			const records = tx.objectStore('records'),
-				conflicts = tx.objectStore('conflicts');
-			const remote = new Map(snapshot.records.map((r) => [`${r.collection}/${r.rkey}`, r]));
-			const created: ConflictCopy[] = [];
-			let changed = false;
-			if (!space.remove) {
-				for (const row of await records.index('space').getAll(spaceRange(uri))) {
-					if (row.author !== author) continue;
-					const path = `${row.collection}/${row.rkey}`,
-						next = remote.get(path);
-					remote.delete(path);
-					if (row.dirty && next?.cid === row.cid) continue; // the server did not move
-					if (row.dirty) {
-						const same = row.deleted ? !next : !!next && equalRecords(next.record, row.value);
-						if (!same) {
-							const copy = this.#copy(
-								space,
-								row,
-								row.deleted ? 'delete' : 'update',
-								row.deleted ? null : row.value,
-								next?.record ?? null
-							);
-							await conflicts.put(copy);
-							created.push(copy);
-						}
-					} else if (next && next.cid === row.cid) continue;
-					changed = true;
-					if (!next) await records.delete(recordKey(row));
-					else
-						await records.put({
-							space: uri,
-							author,
-							collection: row.collection,
-							rkey: row.rkey,
-							value: next.record,
-							cid: next.cid,
-							dirty: 0,
-							deleted: false,
-							revision: ++meta.sequence
-						});
-				}
-				for (const next of remote.values()) {
-					changed = true;
-					await records.put({
-						space: uri,
-						author,
-						collection: next.collection,
-						rkey: next.rkey,
-						value: next.record,
-						cid: next.cid,
-						dirty: 0,
-						deleted: false,
-						revision: ++meta.sequence
-					});
-				}
-			}
-			await tx.objectStore('spaces').put({ ...space, digest: snapshot.digest });
-			await tx.objectStore('meta').put(meta);
-			return { changed, conflicts: created };
+			// A space deleted here meanwhile keeps the digest it was deleted at: that is what
+			// "did it change on the server since?" is asked against before it is deleted there.
+			if (!space || space.remove) return { changed: false, conflicts: [] as ConflictCopy[] };
+			return this.#snapshot(tx, meta, space, author, snapshot);
 		});
 	}
-	/** The server accepted `sent`. Newer local edits stay pending on top of the new base. */
-	acknowledge(
-		owner: string,
-		sent: RecordRow,
-		cid: string | undefined,
-		value?: Record<string, unknown>
-	) {
-		return this.#tx(['meta', 'records'], async (tx) => {
-			const meta = await this.#leased(tx, owner);
-			const records = tx.objectStore('records'),
-				key = recordKey(sent);
-			const current = await records.get(key);
-			if (!current) return;
-			if (current.revision === sent.revision) {
-				if (sent.deleted) await records.delete(key);
-				else {
-					// The revision is the editor's compare-and-set token: it moves only when the
-					// value does (here: when the server stored a blob under another MIME type).
-					const changed = value !== undefined && !equalRecords(value, current.value);
-					await records.put({
-						...current,
-						value: value ?? current.value,
-						cid: cid!,
-						dirty: 0,
-						revision: changed ? ++meta.sequence : current.revision
-					});
+	async #snapshot(tx: Tx, meta: Meta, space: SpaceRow, author: Did, snapshot: RepoSnapshot) {
+		const uri = space.uri;
+		const records = tx.objectStore('records'),
+			conflicts = tx.objectStore('conflicts');
+		const remote = new Map(snapshot.records.map((r) => [`${r.collection}/${r.rkey}`, r]));
+		const created: ConflictCopy[] = [];
+		let changed = false;
+		for (const row of await records.index('space').getAll(spaceRange(uri))) {
+			if (row.author !== author) continue;
+			const path = `${row.collection}/${row.rkey}`,
+				next = remote.get(path);
+			remote.delete(path);
+			if (row.dirty && next?.cid === row.cid) continue; // the server did not move
+			let same = false;
+			if (row.dirty) {
+				same = row.deleted ? !next : !!next && equalRecords(next.record, row.value);
+				if (!same) {
+					const copy = this.#copy(
+						space,
+						row,
+						row.deleted ? 'delete' : 'update',
+						row.deleted ? null : row.value,
+						next?.record ?? null
+					);
+					await conflicts.put(copy);
+					created.push(copy);
 				}
-			} else if (cid === undefined) {
-				const { cid: _cid, ...rest } = current;
-				if (current.deleted) await records.delete(key);
-				else await records.put(rest);
-			} else await records.put({ ...current, cid });
+			} else if (next && next.cid === row.cid) continue;
+			changed = true;
+			if (!next) await records.delete(recordKey(row));
+			else
+				await records.put({
+					space: uri,
+					author,
+					collection: row.collection,
+					rkey: row.rkey,
+					value: next.record,
+					cid: next.cid,
+					dirty: 0,
+					deleted: false,
+					// The value an editor holds did not change: neither does its revision.
+					revision: same ? row.revision : ++meta.sequence
+				});
+		}
+		for (const next of remote.values()) {
+			changed = true;
+			await records.put({
+				space: uri,
+				author,
+				collection: next.collection,
+				rkey: next.rkey,
+				value: next.record,
+				cid: next.cid,
+				dirty: 0,
+				deleted: false,
+				revision: ++meta.sequence
+			});
+		}
+		await tx.objectStore('spaces').put({ ...space, digest: snapshot.digest });
+		await tx.objectStore('meta').put(meta);
+		return { changed, conflicts: created };
+	}
+	/**
+	 * The server accepted these writes, and its repo in the space now has `digest`. Newer
+	 * local edits stay pending on top of the new base.
+	 */
+	acknowledge(owner: string, uri: string, acks: readonly Acknowledgement[], digest: string) {
+		return this.#tx(['meta', 'spaces', 'records'], async (tx) => {
+			const meta = await this.#leased(tx, owner);
+			const records = tx.objectStore('records');
+			const space = await tx.objectStore('spaces').get(uri);
+			for (const { sent, cid, value } of acks) {
+				const key = recordKey(sent);
+				const current = await records.get(key);
+				if (!current) {
+					// Deleted here while the write was on its way: the server has it now, so the
+					// delete has to be sent too. Not for a space that is being deleted as a whole.
+					if (cid !== undefined && space && !space.remove)
+						await records.put({
+							space: sent.space,
+							author: sent.author,
+							collection: sent.collection,
+							rkey: sent.rkey,
+							revision: ++meta.sequence,
+							dirty: 1,
+							deleted: true,
+							value: {},
+							cid
+						});
+				} else if (current.revision === sent.revision) {
+					if (sent.deleted) await records.delete(key);
+					else {
+						// The revision is the editor's compare-and-set token: it moves only when the
+						// value does (here: when the server stored a blob under another MIME type).
+						const changed = value !== undefined && !equalRecords(value, current.value);
+						await records.put({
+							...current,
+							value: value ?? current.value,
+							cid: cid!,
+							dirty: 0,
+							revision: changed ? ++meta.sequence : current.revision
+						});
+					}
+				} else if (cid === undefined) {
+					const { cid: _cid, ...rest } = current;
+					if (current.deleted) await records.delete(key);
+					else await records.put(rest);
+				} else await records.put({ ...current, cid });
+			}
+			// Also for a space deleted here meanwhile: its delete is checked against this digest.
+			if (space) await tx.objectStore('spaces').put({ ...space, digest });
 			await tx.objectStore('meta').put(meta);
 		});
 	}
@@ -675,26 +736,6 @@ export class Storage {
 					...(mimeType !== row.mimeType ? { remoteMimeType: mimeType } : {})
 				});
 			}
-		});
-	}
-	/** After this dataset's own writes: the digest the server must now have. */
-	settle(
-		owner: string,
-		uri: string,
-		author: Did,
-		digestOf: (records: Array<{ collection: Nsid; rkey: string; cid: string }>) => string
-	) {
-		return this.#tx(['meta', 'spaces', 'records'], async (tx) => {
-			await this.#leased(tx, owner);
-			const space = await tx.objectStore('spaces').get(uri);
-			if (!space) return;
-			const rows = await tx.objectStore('records').index('space').getAll(spaceRange(uri));
-			const digest = digestOf(
-				rows
-					.filter((row) => row.author === author && row.cid !== undefined)
-					.map((row) => ({ collection: row.collection, rkey: row.rkey, cid: row.cid! }))
-			);
-			await tx.objectStore('spaces').put({ ...space, digest });
 		});
 	}
 	spaceResult(uri: string, error: SpacesErrorInfo | undefined, retryAt?: number) {

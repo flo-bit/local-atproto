@@ -162,8 +162,10 @@ try {
 			b = await open('b', alice);
 			opened.push(b);
 			bn = b.collection(schema);
+			// A new device checks each space's policy once; page-3 has nothing to download.
 			assert.deepEqual(counts, {
 				'com.atproto.space.listSpaces': 1,
+				'com.atproto.space.getSpace': 3,
 				'com.atproto.space.getRepo': 2
 			});
 			assert.deepEqual(
@@ -192,7 +194,12 @@ try {
 		await an.put('page-2', 'self', note('Second, edited'));
 		reset();
 		await a.sync();
-		assert.deepEqual(log, ['com.atproto.space.listSpaces', 'com.atproto.space.putRecord']);
+		// The space is asked again right before the write, not taken from the listing.
+		assert.deepEqual(log, [
+			'com.atproto.space.listSpaces',
+			'com.atproto.space.getLatestCommit',
+			'com.atproto.space.putRecord'
+		]);
 		reset();
 		await b.sync();
 		assert.deepEqual(log, ['com.atproto.space.listSpaces', 'com.atproto.space.getRepo']);
@@ -323,6 +330,86 @@ try {
 		assert.deepEqual(log, ['com.atproto.space.listSpaces']);
 		await live.close();
 	});
+
+	await step('several pending writes in one space are one applyWrites commit', async () => {
+		await a.batch([
+			an.putOp('page-2', 'b1', note('batch 1')),
+			an.putOp('page-2', 'b2', note('batch 2')),
+			an.putOp('page-2', 'self', note('Second, edited again'))
+		]);
+		reset();
+		await a.sync();
+		assert.deepEqual(log, [
+			'com.atproto.space.listSpaces',
+			'com.atproto.space.getLatestCommit',
+			'com.atproto.space.applyWrites'
+		]);
+		await a.batch([an.deleteOp('page-2', 'b1'), an.deleteOp('page-2', 'b2')]);
+		await a.sync();
+		// The digest computed for the batch equals the server's.
+		reset();
+		await a.sync();
+		assert.deepEqual(log, ['com.atproto.space.listSpaces']);
+		await b.sync();
+		assert.deepEqual(
+			(await bn.list({ space: 'page-2' })).map((e) => [e.rkey, e.value.text]),
+			[['self', 'Second, edited again']]
+		);
+	});
+
+	await step(
+		'a public or non-member-list space of the type is refused, never written to',
+		async () => {
+			const user = await account('careful');
+			const create = (skey, policy) =>
+				user.client.post('com.atproto.space.createSpace', {
+					input: { spaceType: SPACE_TYPE, skey, policy },
+					as: 'json'
+				});
+			for (const [key, policy] of [
+				['public-read', { $type: 'com.atproto.memberspace.policy', publicRead: true }],
+				['public-write', { $type: 'com.atproto.memberspace.policy', publicWrite: true }],
+				['personal', { $type: 'com.atproto.personalspace.policy' }],
+				['private', { $type: 'com.atproto.memberspace.policy', publishPolicy: true }]
+			])
+				assert.equal((await create(key, policy)).ok, true, key);
+			globalThis.indexedDB = new IDBFactory();
+			const one = await openSpaces({
+				did: user.did,
+				spaceType: SPACE_TYPE,
+				syncDelay: 3_600_000,
+				syncInterval: 3_600_000
+			});
+			opened.push(one);
+			const notes = one.collection(schema);
+			// Created offline with the same keys, each with a private note.
+			await one.batch(
+				['public-read', 'public-write', 'personal', 'private'].flatMap((key) => [
+					{ type: 'create-space', key },
+					notes.putOp(key, 'self', note(`private in ${key}`))
+				])
+			);
+			await one.connect(user);
+			await one.sync();
+			assert.deepEqual(
+				(await one.spaces()).map((s) => [s.key, s.state, s.error?.code]),
+				[
+					['personal', 'error', 'unsafe-space'],
+					['private', 'synced', undefined],
+					['public-read', 'error', 'unsafe-space'],
+					['public-write', 'error', 'unsafe-space']
+				]
+			);
+			for (const key of ['public-read', 'public-write', 'personal']) {
+				const records = await user.client.get('com.atproto.space.listRecords', {
+					params: { space: one.spaceUri(key), repo: user.did },
+					as: 'json'
+				});
+				assert.deepEqual(records.ok ? records.data.records : [], [], key);
+			}
+			assert.equal(one.getSyncState().pendingCount, 3);
+		}
+	);
 
 	// ---- grants ----
 	const verifier = pds.ctx.authVerifier.oauthVerifier;

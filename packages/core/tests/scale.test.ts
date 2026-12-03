@@ -33,7 +33,13 @@ describe.each([1, 50, 500])('%i spaces', (n) => {
 
 		pds.reset();
 		const b = await connected('b', pds);
-		expect(pds.requests).toEqual({ [LIST]: pages, 'com.atproto.space.getRepo': n });
+		// A new device checks each space's policy once, then downloads it.
+		expect(pds.requests).toEqual({
+			[LIST]: pages,
+			'com.atproto.space.getSpace': n,
+			'com.atproto.space.getRepo': n
+		});
+		expect(b.getSyncState()).toMatchObject({ spaceCount: n, loadingSpaces: 0 });
 		const started = performance.now();
 		expect((await b.collection(schema).list()).length).toBe(n);
 		expect(performance.now() - started).toBeLessThan(500);
@@ -46,6 +52,11 @@ describe.each([1, 50, 500])('%i spaces', (n) => {
 		await b.collection(schema).put(keys.at(-1)!, 'self', note('edited'));
 		pds.reset();
 		await b.sync();
-		expect(pds.requests).toEqual({ [LIST]: pages, 'com.atproto.space.putRecord': 1 });
+		// Before a write the space's state is asked again, not taken from the listing.
+		expect(pds.requests).toEqual({
+			[LIST]: pages,
+			'com.atproto.space.getLatestCommit': 1,
+			'com.atproto.space.putRecord': 1
+		});
 	}, 60_000);
 });
