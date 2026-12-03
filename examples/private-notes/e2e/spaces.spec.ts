@@ -272,6 +272,46 @@ test('each note is its own member-list space on the server', async ({ page, cont
 	await expect.poll(() => page.evaluate(() => (window as any).testSession.pds.spaces.size)).toBe(1);
 });
 
+test('an image is stored locally, uploaded before its note, and shown from the cache', async ({
+	page,
+	context
+}) => {
+	await mockAuth(context, 'mock');
+	await page.goto('/');
+	await page.getByRole('button', { name: 'New note' }).click();
+	await note(page).fill('With a picture');
+	// A 1×1 PNG.
+	const png = Buffer.from(
+		'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+		'base64'
+	);
+	await page
+		.getByLabel('Add image')
+		.setInputFiles({ name: 'dot.png', mimeType: 'image/png', buffer: png });
+	await expect(page.getByRole('img', { name: 'Attached to this note' })).toBeVisible();
+	await expect(page.getByRole('status')).toHaveText('Synced');
+	const server = await page.evaluate(() => {
+		const { pds } = (window as any).testSession;
+		const [uri] = [...pds.spaces.keys()];
+		const record = pds.get(uri, 'did:plc:alice', 'com.example.note', 'self');
+		return {
+			image: record.image,
+			stored: pds.blobs.get(record.image.ref.$link)?.bytes.length,
+			order: pds.log.filter((m: string) => /uploadBlob|putRecord/.test(m)).slice(-2)
+		};
+	});
+	expect(server.image).toMatchObject({ $type: 'blob', mimeType: 'image/png', size: png.length });
+	expect(server.stored).toBe(png.length);
+	expect(server.order).toEqual(['com.atproto.repo.uploadBlob', 'com.atproto.space.putRecord']);
+	// Another note has no image; coming back shows it again, from the local cache.
+	await page.getByRole('button', { name: 'New note' }).click();
+	await note(page).fill('Plain');
+	await expect(page.getByRole('img', { name: 'Attached to this note' })).toHaveCount(0);
+	await page.getByRole('button', { name: 'With a picture', exact: true }).click();
+	await expect(page.getByRole('img', { name: 'Attached to this note' })).toBeVisible();
+	await expect(page.getByLabel('Replace image')).toBeAttached();
+});
+
 test('a note changed on another device wins, and the local version can be taken back', async ({
 	page,
 	context
@@ -341,10 +381,7 @@ test('editor retains pending notes on logout and isolates the next user', async 
 	expect(pending).toBe(2);
 });
 
-test('minimal text editor switches and deletes notes without attachment UI', async ({
-	page,
-	context
-}) => {
+test('editor switches between notes and deletes them', async ({ page, context }) => {
 	await mockAuth(context);
 	await page.goto('/');
 	await page.getByRole('button', { name: 'New note' }).click();
@@ -354,8 +391,6 @@ test('minimal text editor switches and deletes notes without attachment UI', asy
 	await page.getByRole('button', { name: 'First note', exact: true }).click();
 	await expect(note(page)).toHaveValue('First note');
 	await expect(page.getByRole('status')).toHaveCount(1);
-	await expect(page.locator('input[type=file]')).toHaveCount(0);
-	await expect(page.getByRole('button', { name: /attach|download/i })).toHaveCount(0);
 	await page.getByRole('button', { name: 'Delete note' }).click();
 	await expect(page.getByRole('button', { name: 'First note', exact: true })).toHaveCount(0);
 	await expect(note(page)).toHaveValue('Second note');
@@ -453,7 +488,8 @@ test('client metadata declares exactly the grants for the app’s space type', a
 	const metadata = await response.json();
 	expect(metadata.scope.split(' ')).toEqual([
 		'atproto',
-		`space:${spaceType}?collection=com.example.note&action=read_self&action=create&action=update&action=delete&manage=create&manage=delete`
+		`space:${spaceType}?collection=com.example.note&action=read_self&action=create&action=update&action=delete&manage=create&manage=delete`,
+		'blob:image/*'
 	]);
 	expect(metadata.dpop_bound_access_tokens).toBe(true);
 });

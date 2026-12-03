@@ -1,6 +1,12 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
-	import { SpacesError, type CollectionValue, type Entry, type Spaces } from 'local-atproto';
+	import {
+		SpacesError,
+		type AtprotoBlob,
+		type CollectionValue,
+		type Entry,
+		type Spaces
+	} from 'local-atproto';
 	import { collectionStore, conflictsStore, syncStore } from '@svelte-atproto/local';
 	import { ComExampleNote } from './lexicons/index.js';
 	import { atproto, session } from './atproto.js';
@@ -16,6 +22,8 @@
 	let selected = $state(''),
 		text = $state(''),
 		error = $state('');
+	let image = $state<AtprotoBlob>(),
+		imageUrl = $state('');
 	let dirty = $state(false),
 		busy = $state(false),
 		stale = $state(false),
@@ -34,6 +42,7 @@
 		if (!entry.valid) return;
 		selected = entry.key;
 		text = entry.value.text;
+		image = entry.value.image as AtprotoBlob | undefined;
 		baseline = entry;
 		dirty = stale = false;
 		error = '';
@@ -42,7 +51,42 @@
 		error = cause instanceof Error ? cause.message : 'Could not save locally.';
 		stale = cause instanceof SpacesError && cause.code === 'stale-record';
 	}
-	const value = (body: string) => ({ text: body, title: body.split('\n')[0]!.slice(0, 100) });
+	// `picture`: omitted = the image of the note being edited; null = none.
+	const value = (body: string, picture: AtprotoBlob | null | undefined = image ?? null) => ({
+		text: body,
+		title: body.split('\n')[0]!.slice(0, 100),
+		...(picture ? { image: $state.snapshot(picture) } : {})
+	});
+	async function attach(file: File | undefined) {
+		if (!file) return;
+		try {
+			// Stored in this browser at once; uploaded before the note that refers to it.
+			image = await data.blobs.add(file);
+			save();
+		} catch (cause) {
+			failed(cause);
+		}
+	}
+	$effect(() => {
+		const ref = image,
+			space = selected;
+		let url = '';
+		let current = true;
+		if (ref && space)
+			void data.blobs
+				.get($state.snapshot(ref), { space })
+				.then((blob) => {
+					if (!current || !blob) return;
+					url = URL.createObjectURL(blob);
+					imageUrl = url;
+				})
+				.catch(() => {});
+		return () => {
+			current = false;
+			imageUrl = '';
+			if (url) URL.revokeObjectURL(url);
+		};
+	});
 	function save() {
 		const key = selected,
 			next = value(text),
@@ -90,14 +134,14 @@
 	async function create(body = '') {
 		const key = crypto.randomUUID();
 		// The space and its record are saved together: no empty note can be left behind.
-		await data.batch([{ type: 'create-space', key }, notes.putOp(key, RKEY, value(body))]);
+		await data.batch([{ type: 'create-space', key }, notes.putOp(key, RKEY, value(body, null))]);
 		load((await notes.get(key, RKEY))!);
 	}
 	async function remove() {
 		await act(async () => {
 			await data.deleteSpace(selected);
 			selected = text = '';
-			baseline = undefined;
+			baseline = image = undefined;
 		});
 	}
 	async function reload() {
@@ -122,7 +166,12 @@
 		await act(async () => {
 			if (local)
 				load(
-					await notes.put(selected, RKEY, value(String(local.text ?? '')), { replaceInvalid: true })
+					await notes.put(
+						selected,
+						RKEY,
+						value(String(local.text ?? ''), (local.image as AtprotoBlob | undefined) ?? null),
+						{ replaceInvalid: true }
+					)
 				);
 			await data.conflicts.resolve(id);
 		});
@@ -175,6 +224,17 @@
 					void remove();
 				}}
 				aria-label="Delete note">Delete</button
+			>
+			<label class="file"
+				>{image ? 'Replace image' : 'Add image'}<input
+					type="file"
+					accept="image/*"
+					disabled={busy}
+					onchange={(event) => {
+						void attach(event.currentTarget.files?.[0]);
+						event.currentTarget.value = '';
+					}}
+				/></label
 			>{/if}
 		<span class="status" title={$sync.error?.message} role="status">{status}</span>
 		{#if reconnect}
@@ -279,6 +339,7 @@
 			{/each}
 		</nav>
 		<main class="editor">
+			{#if selected && imageUrl}<img src={imageUrl} alt="Attached to this note" />{/if}
 			{#if selected}<textarea
 					aria-label="Note"
 					placeholder="Write a note…"

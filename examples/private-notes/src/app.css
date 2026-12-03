@@ -124,7 +124,36 @@ nav .active {
 }
 .editor {
 	display: flex;
+	flex-direction: column;
 	min-width: 0;
+}
+.editor img {
+	align-self: flex-start;
+	max-width: min(100%, 420px);
+	max-height: 40vh;
+	margin: 1.25rem 1.25rem 0;
+	border-radius: 4px;
+}
+.editor textarea {
+	flex: 1;
+}
+.file {
+	border-radius: 4px;
+	padding: 0.4rem 0.6rem;
+	cursor: pointer;
+}
+.file:hover {
+	background: #f4f4f5;
+}
+.file:focus-within {
+	outline: 2px solid #2563eb;
+	outline-offset: -2px;
+}
+.file input {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	opacity: 0;
 }
 textarea {
 	border: 0;

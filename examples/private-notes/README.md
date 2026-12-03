@@ -1,6 +1,6 @@
 # Private Notes
 
-A text-only example for `local-atproto`: a list of notes, an autosaving editor, new, delete, sign-out and one status. **Each note is its own space** (`com.example.notes.page`, member-list policy, no members) holding one `com.example.note` record with the key `self`.
+A small example for `local-atproto`: a list of notes, an autosaving editor with one optional image per note, new, delete, sign-out and one status. **Each note is its own space** (`com.example.notes.page`, member-list policy, no members) holding one `com.example.note` record with the key `self`.
 
 **Signing in for real needs published lexicons.** The `com.example.*` names are placeholders nobody can publish. A server answers `invalid_scope: Unable to retrieve space declarations` before the password screen, also in local development. See "What an app must publish" in the [guide](../../GUIDE.md).
 
@@ -22,7 +22,7 @@ Notes stay editable offline after the first sign-in. Sign-out keeps the data and
 
 ## Deployment
 
-Replace the names with ones under a domain you control, publish the record lexicon and the space declaration, set `VITE_PUBLIC_ORIGIN` to the HTTPS origin, and serve the generated `/oauth-client-metadata.json`. The app requests identity and its own space type only: no blobs, nothing in the public repository.
+Replace the names with ones under a domain you control, publish the record lexicon and the space declaration, set `VITE_PUBLIC_ORIGIN` to the HTTPS origin, and serve the generated `/oauth-client-metadata.json`. The app requests identity, its own space type and image uploads: nothing in the public repository.
 
 ## Tests
 

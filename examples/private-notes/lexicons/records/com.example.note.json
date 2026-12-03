@@ -9,8 +9,18 @@
 				"type": "object",
 				"required": ["title", "text"],
 				"properties": {
-					"title": { "type": "string", "maxLength": 300 },
-					"text": { "type": "string" }
+					"title": {
+						"type": "string",
+						"maxLength": 300
+					},
+					"text": {
+						"type": "string"
+					},
+					"image": {
+						"type": "blob",
+						"accept": ["image/*"],
+						"maxSize": 5000000
+					}
 				}
 			}
 		}

@@ -7,6 +7,17 @@ const _mainSchema = /*#__PURE__*/ v.record(
 	/*#__PURE__*/ v.object(
 		{
 			"$type": /*#__PURE__*/ v.literal("com.example.note"),
+			/**
+			 * @accept image/*
+			 * @maxSize 5000000
+			 */
+			"image": /*#__PURE__*/ v.optional(/*#__PURE__*/ v.constrain(
+				/*#__PURE__*/ v.blob(),
+				[
+					/*#__PURE__*/ v.blobSize(5000000),
+					/*#__PURE__*/ v.blobAccept(["image/*"])
+				]
+			)),
 			"text": /*#__PURE__*/ v.string(),
 			/**
 			 * @maxLength 300
