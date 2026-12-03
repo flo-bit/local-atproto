@@ -316,6 +316,35 @@ test('private notes on a real PDS: sign-in, one space per note, image, second de
 		});
 		expect(foreign.body.spaces).toEqual([]);
 
+		// ---- a token refresh at the authorization server; sync goes on with the new token ----
+		const refresh = await one.evaluate(async (path) => {
+			const { atproto } = await import(path);
+			const token = () => {
+				let user: { agent: { session: { token: { access: string; expires_at?: number } } } };
+				atproto.user.subscribe((value: typeof user) => (user = value))();
+				return user!.agent.session.token;
+			};
+			const before = token();
+			// Skips the stored token: a refresh-token grant with DPoP at the real server.
+			await atproto.getPermissions({ refresh: true });
+			const after = token();
+			return {
+				changed: after.access !== before.access,
+				later: (after.expires_at ?? 0) >= (before.expires_at ?? 0)
+			};
+		}, '/src/lib/atproto.ts');
+		expect(refresh).toEqual({ changed: true, later: true });
+		await one.getByRole('button', { name: 'Reading list', exact: true }).click();
+		await expect(note(one)).toHaveValue('Reading list');
+		await note(one).fill('Reading list\nafter a token refresh');
+		await expect(status(one)).toHaveText('Synced');
+		const readingList = spaceOf.get('Reading list')!;
+		const afterRefresh = await ok('com.atproto.space.listRecords', {
+			token,
+			params: { space: readingList, repo: alice.did }
+		});
+		expect(afterRefresh.body.records[0].value.text).toBe('Reading list\nafter a token refresh');
+
 		// ---- sign out keeps nothing visible; signing in again brings the notes back ----
 		await one.getByRole('button', { name: 'Sign out' }).click();
 		await expect(one.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible();
@@ -363,7 +392,7 @@ test('private notes on a real PDS: sign-in, one space per note, image, second de
 
 		// ---- deleting a note deletes its space, here and on the other device ----
 		await one.getByRole('button', { name: 'Reading list', exact: true }).click();
-		await expect(note(one)).toHaveValue('Reading list');
+		await expect(note(one)).toHaveValue('Reading list\nafter a token refresh');
 		await one.getByRole('button', { name: 'Delete note' }).click();
 		await expect(one.getByRole('button', { name: 'Reading list', exact: true })).toHaveCount(0);
 		await expect(status(one)).toHaveText('Synced');
@@ -381,6 +410,27 @@ test('private notes on a real PDS: sign-in, one space per note, image, second de
 		await expect(two.getByRole('button', { name: 'Reading list', exact: true })).toHaveCount(0);
 		await expect(status(two)).toHaveText('Synced');
 		await one.screenshot({ path: resolve(shots, '06-after-delete.png') });
+
+		// ---- sign out and remove the notes from this device: the database is gone ----
+		const datasets = () =>
+			one.evaluate(async () =>
+				(await indexedDB.databases())
+					.map((database) => database.name ?? '')
+					.filter((name) => name.startsWith('local-atproto:spaces:'))
+			);
+		expect(await datasets()).toHaveLength(1);
+		await one.evaluate(async (path) => {
+			const { session } = await import(path);
+			await session.logout({ erase: true });
+		}, '/src/lib/atproto.ts');
+		await expect(one.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible();
+		expect(await datasets()).toEqual([]);
+		// Signing in again downloads the notes from the server into a new database.
+		await signIn(one);
+		await expect(one.getByRole('button', { name: 'Groceries', exact: true })).toBeVisible();
+		await expect(one.getByRole('button', { name: 'Trip ideas', exact: true })).toBeVisible();
+		await expect(status(one)).toHaveText('Synced');
+		expect(await datasets()).toHaveLength(1);
 
 		// ---- spaces not known to be private get nothing ----
 		// Other software holding the account's grant for this space type: a public space of the
