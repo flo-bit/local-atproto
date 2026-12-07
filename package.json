@@ -17,7 +17,8 @@
 		"format:check": "prettier --check .",
 		"dev": "pnpm build:packages && pnpm --filter private-notes dev",
 		"changeset": "changeset",
-		"version-packages": "changeset version"
+		"version-packages": "changeset version",
+		"release": "pnpm build:packages && changeset publish"
 	},
 	"devDependencies": {
 		"@changesets/cli": "^2.31.1",

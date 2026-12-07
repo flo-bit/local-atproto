@@ -10,7 +10,9 @@
 		"directory": "packages/svelte"
 	},
 	"homepage": "https://github.com/flo-bit/local-atproto/tree/main/packages/svelte#readme",
-	"bugs": "https://github.com/flo-bit/local-atproto/issues",
+	"bugs": {
+		"url": "https://github.com/flo-bit/local-atproto/issues"
+	},
 	"description": "Svelte stores and browser OAuth lifecycle for local-first private ATProto spaces",
 	"keywords": [
 		"atproto",
@@ -20,7 +22,8 @@
 		"spaces"
 	],
 	"files": [
-		"dist"
+		"dist",
+		"CHANGELOG.md"
 	],
 	"exports": {
 		".": {

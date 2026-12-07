@@ -9,8 +9,10 @@
 		"url": "git+https://github.com/flo-bit/local-atproto.git",
 		"directory": "packages/core"
 	},
-	"homepage": "https://github.com/flo-bit/local-atproto#readme",
-	"bugs": "https://github.com/flo-bit/local-atproto/issues",
+	"homepage": "https://github.com/flo-bit/local-atproto/tree/main/packages/core#readme",
+	"bugs": {
+		"url": "https://github.com/flo-bit/local-atproto/issues"
+	},
 	"description": "Local-first private ATProto records in many member-list spaces per account",
 	"keywords": [
 		"atproto",
@@ -20,7 +22,8 @@
 		"spaces"
 	],
 	"files": [
-		"dist"
+		"dist",
+		"CHANGELOG.md"
 	],
 	"exports": {
 		".": {
