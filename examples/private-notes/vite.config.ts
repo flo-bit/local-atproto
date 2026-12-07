@@ -7,8 +7,8 @@ export default defineConfig({
 	// dependency late and reloads the page in the middle of a sign-in redirect.
 	optimizeDeps: {
 		include: [
-			'local-atproto',
-			'local-atproto/testing',
+			'@atmo-dev/local-atproto',
+			'@atmo-dev/local-atproto/testing',
 			'@svelte-atproto/local',
 			'@svelte-atproto/oauth/browser',
 			'@atcute/client',

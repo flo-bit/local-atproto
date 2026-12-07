@@ -6,7 +6,7 @@
 		type CollectionValue,
 		type Entry,
 		type Spaces
-	} from 'local-atproto';
+	} from '@atmo-dev/local-atproto';
 	import { collectionStore, conflictsStore, syncStore } from '@svelte-atproto/local';
 	import { ComExampleNote } from './lexicons/index.js';
 	import { atproto, session } from './atproto.js';

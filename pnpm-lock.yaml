@@ -39,15 +39,15 @@ importers:
       '@atcute/lexicons':
         specifier: ^2.1.1
         version: 2.1.1
+      '@atmo-dev/local-atproto':
+        specifier: workspace:^
+        version: link:../../packages/core
       '@svelte-atproto/local':
         specifier: workspace:^
         version: link:../../packages/svelte
       '@svelte-atproto/oauth':
         specifier: ^0.6.0
         version: 0.6.0(@atcute/identity@2.0.2(@atcute/lexicons@2.1.1)(typescript@5.9.3))(@sveltejs/kit@2.70.2(@sveltejs/vite-plugin-svelte@7.2.0(svelte@5.56.8)(vite@8.4.1(@types/node@24.13.3)))(svelte@5.56.8)(typescript@5.9.3)(vite@8.4.1(@types/node@24.13.3)))(svelte@5.56.8)(typescript@5.9.3)
-      local-atproto:
-        specifier: workspace:^
-        version: link:../../packages/core
     devDependencies:
       '@atcute/lex-cli':
         specifier: ^3.3.0
@@ -128,7 +128,7 @@ importers:
       '@atcute/lexicons':
         specifier: ^2.1.1
         version: 2.1.1
-      local-atproto:
+      '@atmo-dev/local-atproto':
         specifier: workspace:^
         version: link:../core
     devDependencies:

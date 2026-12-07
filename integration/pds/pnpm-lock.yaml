@@ -172,6 +172,9 @@ importers:
       '@atcute/lexicons':
         specifier: ^2.1.1
         version: 2.1.1
+      '@atmo-dev/local-atproto':
+        specifier: link:../../packages/core
+        version: link:../../packages/core
       '@atproto/dev-env':
         specifier: 0.7.29
         version: 0.7.29(@opentelemetry/api@1.10.0)(debug@4.4.3)
@@ -181,9 +184,6 @@ importers:
       fake-indexeddb:
         specifier: ^6.2.5
         version: 6.2.8
-      local-atproto:
-        specifier: link:../../packages/core
-        version: link:../../packages/core
 
 packages:
 

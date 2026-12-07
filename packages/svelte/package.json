@@ -36,7 +36,7 @@
 	},
 	"dependencies": {
 		"@atcute/lexicons": "^2.1.1",
-		"local-atproto": "workspace:^"
+		"@atmo-dev/local-atproto": "workspace:^"
 	},
 	"peerDependencies": {
 		"@svelte-atproto/oauth": "^0.6.0",

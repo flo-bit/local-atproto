@@ -5,7 +5,7 @@ import {
 	type OpenSpacesOptions,
 	type Spaces,
 	type SpacesAuth
-} from 'local-atproto';
+} from '@atmo-dev/local-atproto';
 import type { AtprotoBrowserAuth, UserState } from '@svelte-atproto/oauth/browser';
 
 export type SpacesSessionState =

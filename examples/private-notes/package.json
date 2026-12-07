@@ -18,7 +18,7 @@
 		"@atcute/lexicons": "^2.1.1",
 		"@svelte-atproto/local": "workspace:^",
 		"@svelte-atproto/oauth": "^0.6.0",
-		"local-atproto": "workspace:^"
+		"@atmo-dev/local-atproto": "workspace:^"
 	},
 	"devDependencies": {
 		"@atcute/lex-cli": "^3.3.0",

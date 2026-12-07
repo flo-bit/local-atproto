@@ -1,5 +1,5 @@
 {
-	"name": "local-atproto",
+	"name": "@atmo-dev/local-atproto",
 	"version": "0.1.0",
 	"type": "module",
 	"license": "MIT",

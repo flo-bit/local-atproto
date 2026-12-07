@@ -1,4 +1,4 @@
-// Runs local-atproto against the released reference PDS (@atproto/pds via @atproto/dev-env),
+// Runs @atmo-dev/local-atproto against the released reference PDS (@atproto/pds via @atproto/dev-env),
 // in this process, on free local ports, with throwaway accounts. Nothing leaves the machine.
 //
 // Evidence this gives: the real server's com.atproto.space.* handlers, STAR archives, commit
@@ -15,7 +15,7 @@ import { Client } from '@atcute/client';
 import * as v from '@atcute/lexicons/validations';
 import { TestNetworkNoAppView } from '@atproto/dev-env';
 import { SpacePermission } from '@atproto/oauth-scopes';
-import { openSpaces, spaceScopes } from 'local-atproto';
+import { openSpaces, spaceScopes } from '@atmo-dev/local-atproto';
 
 const SPACE_TYPE = 'com.example.page';
 const NOTE = 'com.example.note';

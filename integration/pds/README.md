@@ -1,6 +1,6 @@
 # Run against the reference PDS
 
-Runs `local-atproto` against the released reference server (`@atproto/pds` 0.6.1, through `@atproto/dev-env` 0.7.29) in one Node process: a PLC directory and a PDS on free local ports, SQLite in a temporary directory, throwaway accounts. Nothing leaves the machine and nothing is left running.
+Runs `@atmo-dev/local-atproto` against the released reference server (`@atproto/pds` 0.6.1, through `@atproto/dev-env` 0.7.29) in one Node process: a PLC directory and a PDS on free local ports, SQLite in a temporary directory, throwaway accounts. Nothing leaves the machine and nothing is left running.
 
 ```sh
 pnpm build:packages            # in the repository root: the script uses packages/core/dist

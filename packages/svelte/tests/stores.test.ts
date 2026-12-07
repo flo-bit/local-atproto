@@ -1,7 +1,7 @@
 import 'fake-indexeddb/auto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { get } from 'svelte/store';
-import { MockPds } from 'local-atproto/testing';
+import { MockPds } from '@atmo-dev/local-atproto/testing';
 import { ALICE, closeAll, note, open, schema } from './helpers.js';
 import {
 	collectionStore,

@@ -1,5 +1,5 @@
 ---
-'local-atproto': minor
+'@atmo-dev/local-atproto': minor
 '@svelte-atproto/local': minor
 ---
 

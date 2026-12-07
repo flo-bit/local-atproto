@@ -1,6 +1,6 @@
 import { IDBFactory } from 'fake-indexeddb';
 import type { Did, Nsid } from '@atcute/lexicons';
-import { openSpaces, type Spaces } from 'local-atproto';
+import { openSpaces, type Spaces } from '@atmo-dev/local-atproto';
 import { ComExampleNote } from '../../core/tests/fixtures/generated/index.js';
 
 export const SPACE_TYPE = 'com.example.page' as Nsid;

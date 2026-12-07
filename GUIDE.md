@@ -1,6 +1,6 @@
 # local-atproto guide
 
-`local-atproto` is a browser database for private ATProto records. One dataset belongs to one account and one application space type, and holds any number of spaces of that type. Everything is written to IndexedDB first and synced to the account's server in the background. Importing the package is SSR-safe; opening a dataset needs IndexedDB.
+`@atmo-dev/local-atproto` is a browser database for private ATProto records. One dataset belongs to one account and one application space type, and holds any number of spaces of that type. Everything is written to IndexedDB first and synced to the account's server in the background. Importing the package is SSR-safe; opening a dataset needs IndexedDB.
 
 Contents: [Installation](#installation) · [Open and connect](#open-and-connect) · [Spaces](#spaces) · [Records](#records) · [Batches](#batches) · [Blobs](#blobs) · [Sync](#sync) · [Conflicts](#conflicts) · [Status, events, errors](#status-events-and-errors) · [Scopes](#scopes) · [What an app must publish](#what-an-app-must-publish) · [Sharing](#sharing-what-is-and-is-not-implemented) · [Svelte and OAuth](#svelte-and-oauth) · [Privacy and limits](#privacy-and-limits) · [Protocol version](#protocol-version) · [Testing](#testing) · [Verification against a real server](#verification-against-a-real-server)
 
@@ -11,23 +11,23 @@ Not on npm yet. Use the workspace, or packed tarballs (`pnpm pack` in `packages/
 ```json
 {
 	"dependencies": {
-		"local-atproto": "file:../tarballs/local-atproto-0.1.0.tgz",
+		"@atmo-dev/local-atproto": "file:../tarballs/local-atproto-0.1.0.tgz",
 		"@svelte-atproto/local": "file:../tarballs/svelte-atproto-local-0.1.0.tgz"
 	},
 	"pnpm": {
-		"overrides": { "local-atproto": "file:../tarballs/local-atproto-0.1.0.tgz" }
+		"overrides": { "@atmo-dev/local-atproto": "file:../tarballs/local-atproto-0.1.0.tgz" }
 	}
 }
 ```
 
-The override is only needed while installing from tarballs: the Svelte package depends on `local-atproto@^0.1.0`, which the registry does not have. pnpm 11 and later no longer read `pnpm.overrides` from `package.json`; put it in `pnpm-workspace.yaml` instead (`overrides:` with the same entry). No other overrides are needed; the `@atproto/lex-data` override of the alpha is gone.
+The override is only needed while installing from tarballs: the Svelte package depends on `@atmo-dev/local-atproto@^0.1.0`, which the registry does not have. pnpm 11 and later no longer read `pnpm.overrides` from `package.json`; put it in `pnpm-workspace.yaml` instead (`overrides:` with the same entry). No other overrides are needed; the `@atproto/lex-data` override of the alpha is gone.
 
 Peer requirements of `@svelte-atproto/local`: Svelte 5 and `@svelte-atproto/oauth` 0.6.
 
 ## Open and connect
 
 ```ts
-import { openSpaces } from 'local-atproto';
+import { openSpaces } from '@atmo-dev/local-atproto';
 
 const data = await openSpaces({ did, spaceType: 'com.example.notes.page' }); // no network
 await data.connect({ did, client }); // the account's authenticated atcute client
@@ -301,7 +301,7 @@ Server messages are never copied into errors or state.
 ## Scopes
 
 ```ts
-import { spaceScopes } from 'local-atproto';
+import { spaceScopes } from '@atmo-dev/local-atproto';
 
 spaceScopes({
 	spaceType: 'com.example.notes.page',
@@ -414,10 +414,10 @@ One thing found on the way: `rolldown` 1.2.3 (the bundler inside Vite 8.2.1) mis
 
 ## Testing
 
-`local-atproto/testing` exports `MockPds`, an in-memory server for the Spaces methods the library uses. It writes archives and digests with the reference code, counts requests, and can be made to fail:
+`@atmo-dev/local-atproto/testing` exports `MockPds`, an in-memory server for the Spaces methods the library uses. It writes archives and digests with the reference code, counts requests, and can be made to fail:
 
 ```ts
-import { MockPds } from 'local-atproto/testing';
+import { MockPds } from '@atmo-dev/local-atproto/testing';
 
 const pds = new MockPds();
 await data.connect({ did, client: pds.client(did) });

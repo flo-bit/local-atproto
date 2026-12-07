@@ -6,12 +6,12 @@ The shape it is built for: **one space per document** (a page, a note, a board).
 
 ## Packages
 
-- [`local-atproto`](./packages/core/README.md): framework-neutral dataset, typed records, blobs, conflict copies, sync, and the OAuth scope helper.
+- [`@atmo-dev/local-atproto`](./packages/core/README.md): framework-neutral dataset, typed records, blobs, conflict copies, sync, and the OAuth scope helper.
 - [`@svelte-atproto/local`](./packages/svelte/README.md): Svelte stores and a small integration with `@svelte-atproto/oauth/browser`.
 - [`Private Notes`](./examples/private-notes/README.md): a text-only SvelteKit example, one space per note.
 
 ```ts
-import { openSpaces, spaceScopes } from 'local-atproto';
+import { openSpaces, spaceScopes } from '@atmo-dev/local-atproto';
 import { ComExampleNote } from './lexicons';
 
 const data = await openSpaces({ did: user.did, spaceType: 'com.example.notes.page' });

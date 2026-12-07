@@ -1,10 +1,10 @@
 import 'fake-indexeddb/auto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { writable, get } from 'svelte/store';
-import * as core from 'local-atproto';
+import * as core from '@atmo-dev/local-atproto';
 import type { UserState } from '@svelte-atproto/oauth/browser';
 import { createSpacesSession, type SpacesSession } from '../src/index.js';
-import { MockPds } from 'local-atproto/testing';
+import { MockPds } from '@atmo-dev/local-atproto/testing';
 import { ALICE, BOB, NOTE, SPACE_TYPE, note, schema, uri, useDevice } from './helpers.js';
 
 function gate() {

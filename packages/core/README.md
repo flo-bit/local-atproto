@@ -3,7 +3,7 @@
 Local-first private ATProto records in the browser: any number of spaces of one app-defined type per account, each with a member-list policy, saved in IndexedDB first and synced to the account's server.
 
 ```ts
-import { openSpaces, spaceScopes } from 'local-atproto';
+import { openSpaces, spaceScopes } from '@atmo-dev/local-atproto';
 import { ComExampleNote } from './lexicons';
 
 const data = await openSpaces({ did, spaceType: 'com.example.notes.page' });
@@ -32,7 +32,7 @@ spaceScopes({ spaceType: 'com.example.notes.page', collections: ['com.example.no
 - Last server write wins per record; the local loser is kept as a conflict copy.
 - Content-addressed blob cache with final CIDs before upload.
 - Owner-only for now. Member lists can be read and changed; reading other members' writes is not implemented.
-- `local-atproto/testing` exports an in-memory server for tests.
+- `@atmo-dev/local-atproto/testing` exports an in-memory server for tests.
 
 The core never performs OAuth or stores credentials. Use `@svelte-atproto/local` for Svelte stores and the browser sign-in lifecycle.
 

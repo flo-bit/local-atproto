@@ -1,5 +1,5 @@
 // Browser-test entry: the same public packages and generated schema the editor uses.
-export { openSpaces, spaceScopes } from 'local-atproto';
+export { openSpaces, spaceScopes } from '@atmo-dev/local-atproto';
 export {
 	createSpacesSession,
 	collectionStore,
@@ -11,4 +11,4 @@ export {
 export { Client } from '@atcute/client';
 export { writable, get } from 'svelte/store';
 export { ComExampleNote } from './lexicons/index.js';
-export { MockPds } from 'local-atproto/testing';
+export { MockPds } from '@atmo-dev/local-atproto/testing';

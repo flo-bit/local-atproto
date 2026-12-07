@@ -1,7 +1,7 @@
 import { browser } from '$app/environment';
 import { createAtprotoBrowserAuth } from '@svelte-atproto/oauth/browser';
 import { createSpacesSession } from '@svelte-atproto/local';
-import { spaceScopes } from 'local-atproto';
+import { spaceScopes } from '@atmo-dev/local-atproto';
 
 export const SPACE_TYPE = 'com.example.notes.page';
 export const SCOPES = spaceScopes({

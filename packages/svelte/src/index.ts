@@ -9,7 +9,7 @@ import type {
 	SpaceInfo,
 	Spaces,
 	SyncState
-} from 'local-atproto';
+} from '@atmo-dev/local-atproto';
 export { createSpacesSession } from './session.js';
 export type { SpacesSession, SpacesSessionState } from './session.js';
 export type AsyncState<T> = { loading: boolean; data: T; error?: unknown };
