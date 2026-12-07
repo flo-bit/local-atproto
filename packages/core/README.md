@@ -1,6 +1,10 @@
-# local-atproto
+# @atmo-dev/local-atproto
 
 Local-first private ATProto records in the browser: any number of spaces of one app-defined type per account, each with a member-list policy, saved in IndexedDB first and synced to the account's server.
+
+```sh
+pnpm add @atmo-dev/local-atproto
+```
 
 ```ts
 import { openSpaces, spaceScopes } from '@atmo-dev/local-atproto';
@@ -36,6 +40,6 @@ spaceScopes({ spaceType: 'com.example.notes.page', collections: ['com.example.no
 
 The core never performs OAuth or stores credentials. Use `@svelte-atproto/local` for Svelte stores and the browser sign-in lifecycle.
 
-Built on `@atproto/space` 0.1.0. Pre-1.0 and not published yet. Tested against mocks in three browser engines, against the reference PDS in-process, and with real sign-in against a PDS in Docker; not yet against a production PDS.
+Built on `@atproto/space` 0.1.0. Pre-1.0. Local data is unencrypted, and sign-out is not erasure.
 
-See the [guide](https://github.com/flo-bit/local-atproto/blob/main/GUIDE.md) for the API, the sync and conflict model, what an app must publish, and the limits. Local data is unencrypted, and sign-out is not erasure.
+See the [guide](https://github.com/flo-bit/local-atproto/blob/main/GUIDE.md) for the API, the sync and conflict model, what an app must publish, and the limits.

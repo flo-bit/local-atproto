@@ -2,27 +2,14 @@
 
 `@atmo-dev/local-atproto` is a browser database for private ATProto records. One dataset belongs to one account and one application space type, and holds any number of spaces of that type. Everything is written to IndexedDB first and synced to the account's server in the background. Importing the package is SSR-safe; opening a dataset needs IndexedDB.
 
-Contents: [Installation](#installation) · [Open and connect](#open-and-connect) · [Spaces](#spaces) · [Records](#records) · [Batches](#batches) · [Blobs](#blobs) · [Sync](#sync) · [Conflicts](#conflicts) · [Status, events, errors](#status-events-and-errors) · [Scopes](#scopes) · [What an app must publish](#what-an-app-must-publish) · [Sharing](#sharing-what-is-and-is-not-implemented) · [Svelte and OAuth](#svelte-and-oauth) · [Privacy and limits](#privacy-and-limits) · [Protocol version](#protocol-version) · [Testing](#testing) · [Verification against a real server](#verification-against-a-real-server)
+Contents: [Installation](#installation) · [Open and connect](#open-and-connect) · [Spaces](#spaces) · [Records](#records) · [Batches](#batches) · [Blobs](#blobs) · [Sync](#sync) · [Conflicts](#conflicts) · [Status, events, errors](#status-events-and-errors) · [Scopes](#scopes) · [What an app must publish](#what-an-app-must-publish) · [Sharing](#sharing-what-is-and-is-not-implemented) · [Svelte and OAuth](#svelte-and-oauth) · [Privacy and limits](#privacy-and-limits) · [Protocol version](#protocol-version) · [Testing](#testing)
 
 ## Installation
 
-Not on npm yet. Use the workspace, or packed tarballs (`pnpm pack` in `packages/core` and `packages/svelte`):
-
-```json
-{
-	"dependencies": {
-		"@atmo-dev/local-atproto": "file:../tarballs/local-atproto-0.1.0.tgz",
-		"@svelte-atproto/local": "file:../tarballs/svelte-atproto-local-0.1.0.tgz"
-	},
-	"pnpm": {
-		"overrides": { "@atmo-dev/local-atproto": "file:../tarballs/local-atproto-0.1.0.tgz" }
-	}
-}
+```sh
+pnpm add @atmo-dev/local-atproto
+pnpm add @svelte-atproto/local   # optional, needs Svelte 5 and @svelte-atproto/oauth 0.6
 ```
-
-The override is only needed while installing from tarballs: the Svelte package depends on `@atmo-dev/local-atproto@^0.1.0`, which the registry does not have. pnpm 11 and later no longer read `pnpm.overrides` from `package.json`; put it in `pnpm-workspace.yaml` instead (`overrides:` with the same entry). No other overrides are needed; the `@atproto/lex-data` override of the alpha is gone.
-
-Peer requirements of `@svelte-atproto/local`: Svelte 5 and `@svelte-atproto/oauth` 0.6.
 
 ## Open and connect
 
@@ -378,9 +365,72 @@ Adding a member lets that account read and write the space through its own serve
 
 ## Svelte and OAuth
 
-See [`@svelte-atproto/local`](./packages/svelte/README.md): `createSpacesSession` ties a `@svelte-atproto/oauth/browser` instance to the signed-in account's dataset, and `collectionStore`, `recordStore`, `spacesStore`, `conflictsStore` and `syncStore` are readable stores over it.
+`@svelte-atproto/local` ties a `@svelte-atproto/oauth/browser` instance to the signed-in account's dataset and has readable stores over it. Needs Svelte 5 and `@svelte-atproto/oauth` 0.6.
 
-OAuth itself (login, callback, refresh, DPoP, logout) stays in the auth package. A signed-in client is not proof of a grant; the server enforces permissions and the dataset reports `permission-required` when one is missing. The dataset never starts a redirect.
+```ts
+import { createAtprotoBrowserAuth } from '@svelte-atproto/oauth/browser';
+import { createSpacesSession } from '@svelte-atproto/local';
+import { spaceScopes } from '@atmo-dev/local-atproto';
+
+const spaceType = 'com.example.notes.page';
+export const auth = createAtprotoBrowserAuth({
+	origin: 'https://notes.example',
+	scope: spaceScopes({ spaceType, collections: ['com.example.note'] })
+});
+export const session = createSpacesSession({ auth, spaceType });
+```
+
+Call `session.init()` on mount. It owns `auth.init()`; do not initialize auth separately. Creating the session is SSR-safe, and `init()` is idempotent in the browser. `syncDelay` and `syncInterval` are passed on to `openSpaces`.
+
+Browser OAuth needs a secure context and Web Locks. To typecheck the OAuth SDK's declarations without `skipLibCheck`, include ES2024 library types alongside DOM.
+
+The session is a readable store:
+
+- `signed-out`: no data is open. `error` is set when remote sign-out failed after the local one.
+- `opening`: the account's dataset is being opened; show nothing from the previous one.
+- `ready`: `data` is the account's `Spaces` instance. It works locally also without a valid sign-in.
+- `error`: opening failed.
+- `closed`: the session was torn down.
+
+Render the app inside `{#key $session.data}` and create stores against that instance:
+
+```ts
+import {
+	collectionStore,
+	recordStore,
+	spacesStore,
+	conflictsStore,
+	syncStore
+} from '@svelte-atproto/local';
+
+const notes = data.collection(ComExampleNote.mainSchema);
+const all = collectionStore(notes); // every record of the collection, in all spaces
+const inOne = collectionStore(notes, { space: key });
+const one = recordStore(notes, key, 'self'); // { author } for another writer's record
+const spaces = spacesStore(data); // SpaceInfo[] with pending and error state
+const copies = conflictsStore(data, { space: key }); // conflict copies, all or one space's
+const sync = syncStore(data); // status, pending counts, errors
+```
+
+The query stores hold `{ loading, data, error? }`. They reload when a space they cover changes, in this tab, another tab, or through sync; a store scoped to one space ignores the others. They empty themselves when the dataset closes and drop late results.
+
+### Sign-in, offline, sign-out
+
+The session remembers only the account's DID and whether it is signed in, in its own localStorage entry per app and space type. It never reads the OAuth SDK's storage and holds no tokens. No dataset is opened before the first successful sign-in.
+
+A sign-in that could not be restored (offline, expired) keeps the remembered account's data open and editable; `isLoggedIn === false` is not treated as sign-out. Another account signing in closes the previous dataset and opens its own. Both propagate to other tabs.
+
+```ts
+await flushEditorBuffers(); // yours to do; stay on the page if it fails
+await session.logout(); // hide and close the data, keep it and its pending changes, then OAuth logout
+await session.logout({ erase: true }); // the same, and delete the data from this device (unsynced changes too)
+
+await session.close(); // on teardown: release resources, stay signed in
+```
+
+Use `session.logout()` for every sign-out, not `auth.logout()`. After it, a reload does not reopen the data even if an old OAuth session is still around; a fresh sign-in does. A failed remote revocation does not undo the local sign-out.
+
+OAuth itself (login, callback, refresh, DPoP, revocation) stays in `@svelte-atproto/oauth`. The session uses the active account only; it is not an account switcher. A signed-in client is not proof of a grant; the server enforces permissions and the dataset reports `permission-required` when one is missing. The dataset never starts a redirect.
 
 ## Privacy and limits
 
@@ -394,21 +444,6 @@ OAuth itself (login, callback, refresh, DPoP, logout) stays in the auth package.
 ## Protocol version
 
 Built on `@atproto/space` **0.1.0** with `@atproto/lex-cbor`, `@atproto/lex-data` and `@atproto/lex-json` 0.1.11, as published; no overrides. atcute provides the HTTP client, record schemas and syntax checks.
-
-Coming from the October 29 alpha, this is what changed on the wire:
-
-|                                                | October 29 alpha                                                      | 0.1.0                                                                          |
-| ---------------------------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
-| Space URI                                      | `at://{did}/space/{type}/{key}`                                       | `at:space/{did}/{type}/{key}`                                                  |
-| Record URI                                     | `at://{did}/space/{type}/{key}/{author}/{collection}/{rkey}`          | `at:space/{did}/{type}/{key}/{author}/{collection}/{rkey}`                     |
-| `createSpace` / `getSpace` output              | `{ uri }`                                                             | `{ space }`                                                                    |
-| `listSpaces`                                   | not used                                                              | per space `repoRev`, `data` (commit digest), `spaceRev` for the authority      |
-| Repo archive                                   | STAR with the alpha's framing                                         | STAR as `application/vnd.dasl.star`; read with `readRepoStar`, limits built in |
-| Member methods                                 | `putMember` / `removeMember`                                          | `putMembers` / `removeMembers` (batches of 100)                                |
-| Response authentication for credential readers | `Atproto-Space-Mac` headers                                           | HTTP Message Signatures (`Accept-Signature`); not needed for own-account reads |
-| Dependencies                                   | exact alpha pins and an application-root `@atproto/lex-data` override | released ranges, no override                                                   |
-
-**What 0.1.0 changed beyond the November 24 alpha.** The `@atproto/space` code did not change: the published 0.1.0 and `0.0.0-spaces-alpha-20261124235736` tarballs have identical `dist` contents, and differ only in the version, a changelog, and dependencies that are now caret ranges on released packages (`@atproto/crypto` ^0.5.9, `@atproto/lex-schema` ^0.4.0, `@atproto/syntax` ^0.8.0, `@atproto/star` ^0.1.0) in place of exact alpha pins. Around it, between the reference checkout's `permissioned-data` branch (November 25) and the release on `main`: the Lexicons gained only a description (`data` is the SHA-256 digest of the repo's LtHash state); `@atproto/oauth-scopes` 0.6.0 was released with `space:` scopes (its `SpacePermission` constructor takes the authority first, and `listSpacePermissions` is new), with unchanged scope syntax; and the PDS leaves policy and member records out of an imported repo and republishes them, rate-limits `notifyCredentialsRevoked`, and holds back notifications while an authority is taken down or deactivated. None of that changes what this library sends.
 
 One thing found on the way: `rolldown` 1.2.3 (the bundler inside Vite 8.2.1) miscompiles the string encoder of `@atcute/cbor` 2.3.x for browsers: it drops a `return`, so every ASCII string of 1 to 1023 characters is written twice. That happens in the dev server's dependency pre-bundling and in production builds alike; Node is not affected, and rolldown 1.2.4 and later are correct. This repository is now on Vite 8.4 (rolldown 1.3). The library uses the reference CBOR codec regardless and does not depend on `@atcute/cbor`. To check an app: `encode('a').length` must be 2 in the built bundle.
 
@@ -428,36 +463,4 @@ pds.requests; // { 'com.atproto.space.listSpaces': 1, ... }
 
 It has no OAuth, no scope checks and no lexicons. It is test tooling, not a development server.
 
-What the suites cover:
-
-- `packages/core/tests` (Node, fake IndexedDB): local transactions and revisions, batches, account isolation, sync round trips between two devices, request counts for 1, 50 and 500 spaces, every row of the conflict table, failures per dataset and per space, backoff, the safety stop, corrupted archives, blobs, the member pass-through, and the scope strings against `@atproto/oauth-scopes`. Also the policy check against the real listing and when it is read again (a space deleted and made again in public, also while its images upload; a policy made public in place, in a full and a push pass; an empty space; a refusal from another request; another tab), a space deleted and made again empty with an edit waiting, refused spaces not counted as loading, errors that resolved themselves, results of a pass that lost its lease, and the races between a local change and a running pass: a space deleted during a download or an upload, a record deleted during its first upload, answers lost on the way back with edits made meanwhile, sends refused or lost before reaching the server, a policy reading that outlasts a failed download, a change arriving during a blob upload or after the listing, a batch redone twice, the upload limit, clock jumps, and a long pass without its heartbeat.
-- `packages/svelte/tests`: the stores and the session lifecycle (first sign-in, offline reopening, expiry, sign-out across tabs, account switches).
-- `examples/private-notes/e2e` (Chromium, Firefox, WebKit): real IndexedDB, BroadcastChannel and Web Locks; the reference archive reader in each engine; the editor creating one member-list space per note; a conflict taken back in the UI; and a round trip of the real browser OAuth SDK against scripted HTTP.
-- `integration/pds`: the same library against the released reference PDS in-process, including the server's permission checks. See its [README](./integration/pds/README.md).
-- `integration/snowglobe`: the example app against a real PDS in Docker with real sign-in and consent. See its [README](./integration/snowglobe/README.md).
-
-## Verification against a real server
-
-**A. Locally, with real sign-in: done** ([`integration/snowglobe`](./integration/snowglobe/README.md), December 3, 2026). The example app, unmodified, against the released PDS image (`@atproto/pds` 0.6.0, `@atproto/space` 0.1.0) on a disposable local network, driven through the PDS's own password and consent pages in Chrome:
-
-- sign-in, with the scope the issued token carries compared to the `spaceScopes()` strings; the consent page shows the space declaration's title with "Read own data", "Write" and "Manage";
-- three notes as three member-list spaces without members, an edit, an image;
-- nothing readable through public repository endpoints, without credentials, or by a second account, each checked by status code and error name next to the same request answered for the owner (and, for the public endpoints, a public record and blob the test writes);
-- sign-out and sign-in again, a reload;
-- a second browser context as a second device, an edit on both sides with the conflict copy taken back, and a deleted note disappearing on both;
-- a token refresh forced at the authorization server (a refresh-token grant with DPoP), after which the dataset reconnects and an edit reaches the server;
-- `logout({ erase: true })`: the session is revoked and the dataset's IndexedDB database is gone; signing in again downloads the notes into a new one;
-- spaces of the type that are not private: one made public elsewhere, a note's space deleted and made again in public under the same key, and a note's policy made public in place. Edits to those notes are not written, the app says "3 not synced" and not "Loading".
-
-It does not cover: a production PDS and whatever sits in front of it, an authorization server separate from the PDS, a refresh triggered by an access token's actual expiry (the run forces one instead), sign-in by handle, Firefox or Safari against a real server, or lexicon resolution through real DNS.
-
-**B. A production PDS: not run.** It needs a real account and Florian's approval for each step, because steps 2, 3 and 5 publish things others can see.
-
-1. A dedicated test account on a PDS that runs the beta (not a personal account), and a namespace: either the notes app's real one (space type `works.atmo.notes.page`, collection `works.atmo.notes.document`) or a throwaway one under a domain Florian controls, so the app's names are not published early.
-2. Publish the record lexicon and the space declaration as `com.atproto.lexicon.schema` records in the repository of the DID that is the namespace's authority.
-3. Add the DNS TXT record `_lexicon.<authority domain>` (for the notes app `_lexicon.notes.atmo.works`) with `did=<that DID>`. Without it the consent screen fails with `invalid_scope` before the password page.
-4. An OAuth client the authorization server accepts: the app's `oauth-client-metadata.json` at an HTTPS origin with the `spaceScopes()` scopes, or, if that server allows it, the loopback development client from `127.0.0.1`.
-5. Then the steps of A against it, sign-in done by hand or with the test account's password. The refusal steps write a public space with a record; on a real server that is public data and needs its own approval (or is left out). Also: Firefox and Safari, a session longer than an access token's life (a refresh on expiry), the `getRepo` STAR response and CORS through whatever sits in front of the PDS, and the rate-limit headers during a bulk import of a few hundred notes.
-6. Afterwards: delete the test spaces, keep or remove the lexicon records as decided, and record what was run against which server in `../SPACES.md`.
-
-**Publishing the packages**: choose the npm names' owners, add a git remote, run `pnpm changeset version`, and `pnpm -r publish`. The tarball override in [Installation](#installation) then goes away. Not done, and not to be done without approval.
+What the test suites cover and what has been verified against real servers: [docs/development.md](./docs/development.md).

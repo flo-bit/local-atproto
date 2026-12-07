@@ -1,6 +1,6 @@
 # Development log
 
-This file records implementation decisions and progress so work can resume safely after context compaction.
+Implementation decisions and progress, newest last. Documents it mentions (`PLAN.md`, `PUBLICATION_SEMANTICS.md`, `docs/history/`) were removed; they are in the git history at commit `ffdfb36`.
 
 ## 2026-08-07 — project start
 
@@ -234,3 +234,9 @@ Third review of `339b89b..054e4f9` (`~/0-agents/handoffs/2026-12-03-atmo-notes/r
 ## 2026-12-03: focused review polish
 
 Focused review of `054e4f9..8503675` (`rereview3-local-atproto-findings.md`): no blockers. Fixed its four small items, each with a test that fails on `8503675`: deleting a space reads its state and policy first, so a space that is not private (any more) is left untouched, also when empty (R1); a recheck after any upload attempt into a space the pass created, and before every further request of a push over 200 records (R2); no requests for spaces whose waiting records are all held back by the upload limit (R3); `sent` cleared at once after a `BlobMissing` refusal (R4). A space delete now costs `getLatestCommit` and `getSpace` in parallel, then `deleteSpace`. Verification: 88 core, 20 Svelte, 54 browser tests, 25/25 against the reference PDS. Snowglobe was not rerun for this (not requested).
+
+## 2026-12-07: release preparation
+
+- The core package is now `@atmo-dev/local-atproto` (subpath `@atmo-dev/local-atproto/testing`). The IndexedDB and localStorage key prefixes (`local-atproto:…`) are unchanged.
+- Docs: a short README; the Svelte API moved into the guide; tests, verification, release and history into `docs/development.md`. `docs/history/` was deleted.
+- The pending changesets were folded into the initial 0.1.0 changelogs. CI and a release workflow with npm trusted publishing were added; the release job is skipped while the repository is private.
