@@ -38,7 +38,7 @@ spaceScopes({ spaceType: 'com.example.notes.page', collections: ['com.example.no
 - Owner-only for now. Member lists can be read and changed; reading other members' writes is not implemented.
 - `@atmo-dev/local-atproto/testing` exports an in-memory server for tests.
 
-The core never performs OAuth or stores credentials. Use `@svelte-atproto/local` for Svelte stores and the browser sign-in lifecycle.
+The core never performs OAuth or stores credentials. Use [`@svelte-atproto/local`](https://www.npmjs.com/package/@svelte-atproto/local) for Svelte stores and the browser sign-in lifecycle.
 
 Built on `@atproto/space` 0.1.0. Pre-1.0. Local data is unencrypted, and sign-out is not erasure.
 
