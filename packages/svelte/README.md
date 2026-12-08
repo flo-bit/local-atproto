@@ -1,6 +1,6 @@
 # @svelte-atproto/local
 
-Svelte stores and a browser sign-in lifecycle for [`@atmo-dev/local-atproto`](https://github.com/flo-bit/local-atproto) datasets. Needs Svelte 5 and `@svelte-atproto/oauth` 0.6.
+Svelte stores and a browser sign-in lifecycle for [`@atmo-dev/local-atproto`](https://github.com/flo-bit/local-atproto) datasets. Needs Svelte 5 and [`@svelte-atproto/oauth`](https://www.npmjs.com/package/@svelte-atproto/oauth) 0.6.
 
 ```sh
 pnpm add @atmo-dev/local-atproto @svelte-atproto/local
