@@ -88,7 +88,6 @@ interface Schema extends DBSchema {
 }
 type Store = 'meta' | 'spaces' | 'records' | 'blobs' | 'conflicts';
 type Tx = IDBPTransaction<Schema, Store[], 'readwrite'>;
-const ALL: Store[] = ['meta', 'spaces', 'records', 'blobs', 'conflicts'];
 
 /** @internal */
 export type LocalOperation =
@@ -109,11 +108,6 @@ export type LocalOperation =
 export interface ListedSpace {
 	/** Hex digest of the account's repo in the space. */
 	digest: string;
-}
-export interface Reconciled {
-	/** Spaces whose rows changed. */
-	changed: string[];
-	conflicts: ConflictCopy[];
 }
 /** @internal What the server answered for one sent record. */
 export interface Acknowledgement {
@@ -483,45 +477,28 @@ export class Storage {
 		});
 	}
 	/**
-	 * Compare the server's listing with the local spaces. Adds spaces first seen, and removes
-	 * spaces the server no longer has (their pending writes become conflict copies).
+	 * Add newly listed spaces. An omission is not proof of deletion; sync checks it separately.
 	 */
 	reconcile(
 		owner: string,
 		listed: ReadonlyMap<string, ListedSpace>,
 		parse: (uri: string) => { authority: Did; key: string } | undefined,
 		acceptRemoteDeletions: boolean
-	): Promise<Reconciled> {
-		return this.#tx(ALL, async (tx) => {
+	): Promise<string[]> {
+		return this.#tx(['meta', 'spaces'], async (tx) => {
 			await this.#leased(tx, owner);
-			const spaces = tx.objectStore('spaces'),
-				records = tx.objectStore('records'),
-				conflicts = tx.objectStore('conflicts');
+			const spaces = tx.objectStore('spaces');
 			const rows = await spaces.getAll();
-			const known = rows.filter((row) => row.remote);
-			const missing = known.filter((row) => !listed.has(row.uri));
 			if (
 				!acceptRemoteDeletions &&
 				listed.size === 0 &&
-				known.filter((row) => !row.remove).length >= 2
+				rows.filter((row) => row.remote && !row.remove).length >= 2
 			)
 				throw new SpacesError(
 					'remote-missing',
 					'The server lists no spaces of this type, though several were synced before. Nothing was removed here.'
 				);
-			const result: Reconciled = { changed: [], conflicts: [] };
-			for (const row of missing) {
-				for (const record of await records.index('space').getAll(spaceRange(row.uri))) {
-					if (record.dirty && !record.deleted && !row.remove) {
-						const copy = this.#copy(row, record, 'space-deleted', record.value, null);
-						await conflicts.put(copy);
-						result.conflicts.push(copy);
-					}
-					await records.delete(recordKey(record));
-				}
-				await spaces.delete(row.uri);
-				result.changed.push(row.uri);
-			}
+			const changed: string[] = [];
 			const local = new Map(rows.map((row) => [row.uri, row]));
 			for (const [uri] of listed) {
 				const row = local.get(uri);
@@ -544,9 +521,9 @@ export class Storage {
 						createdAt: Date.now()
 					});
 				}
-				result.changed.push(uri);
+				changed.push(uri);
 			}
-			return result;
+			return changed;
 		});
 	}
 	/**
@@ -607,14 +584,24 @@ export class Storage {
 			return present;
 		});
 	}
-	spaceRemoved(owner: string, uri: string) {
-		return this.#tx(['meta', 'spaces', 'records'], async (tx) => {
+	/** A confirmed deletion. Preserve edits if another device deleted the space. */
+	spaceRemoved(owner: string, uri: string, origin: 'local' | 'remote') {
+		return this.#tx(['meta', 'spaces', 'records', 'conflicts'], async (tx) => {
 			await this.#leased(tx, owner);
 			const row = await tx.objectStore('spaces').get(uri);
-			if (!row?.remove) return;
-			for (const key of await tx.objectStore('records').index('space').getAllKeys(spaceRange(uri)))
-				await tx.objectStore('records').delete(key);
+			const copies: ConflictCopy[] = [];
+			if (!row || row.remove !== (origin === 'local')) return copies;
+			const records = tx.objectStore('records');
+			for (const record of await records.index('space').getAll(spaceRange(uri))) {
+				if (record.dirty && !record.deleted && !row.remove) {
+					const copy = this.#copy(row, record, 'space-deleted', record.value, null);
+					await tx.objectStore('conflicts').put(copy);
+					copies.push(copy);
+				}
+				await records.delete(recordKey(record));
+			}
 			await tx.objectStore('spaces').delete(uri);
+			return copies;
 		});
 	}
 	/**

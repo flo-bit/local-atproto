@@ -336,6 +336,98 @@ describe('sync', () => {
 		expect((await b.spaces()).map((s) => s.key)).toEqual(['p']);
 		expect((await b.collection(schema).list()).map((e) => e.rkey)).toEqual(['two']);
 	});
+	it.each(['empty', 'truncated'])(
+		'still sends pending deletes when the listing is %s',
+		async (kind) => {
+			const pds = new MockPds(),
+				a = await connected('a', pds);
+			await a.createSpace({ key: 'gone' });
+			await a.collection(schema).put('gone', 'self', note('delete me'));
+			if (kind === 'truncated') await a.createSpace({ key: 'keep' });
+			await a.sync();
+			await a.deleteSpace('gone');
+			pds.reset();
+			pds.intercept = (method) =>
+				method.endsWith('.listSpaces')
+					? Response.json({ spaces: kind === 'empty' ? [] : [{ space: uri('keep') }] })
+					: undefined;
+			await a.sync();
+			expect(pds.requests['com.atproto.space.deleteSpace']).toBe(1);
+			expect(pds.spaces.has(uri('gone'))).toBe(false);
+			expect(a.getSyncState()).toMatchObject({ pendingCount: 0, errorSpaces: 0 });
+			pds.intercept = undefined;
+			await a.sync();
+			expect(await a.getSpace('gone')).toBeUndefined();
+		}
+	);
+	it('preserves clean and edited records omitted from a nonempty listing until confirmed gone', async () => {
+		const pds = new MockPds(),
+			a = await connected('a', pds);
+		const notes = a.collection(schema);
+		await a.createSpace({ key: 'keep' });
+		await a.createSpace({ key: 'omitted' });
+		await notes.put('omitted', 'one', note('clean'));
+		await notes.put('omitted', 'two', note('base'));
+		await a.sync();
+		await notes.put('omitted', 'two', note('pending'));
+		pds.intercept = (method) =>
+			method.endsWith('.listSpaces')
+				? Response.json({ spaces: [{ space: uri('keep') }] })
+				: undefined;
+		await a.sync({ acceptRemoteDeletions: true });
+		expect(await notes.get('omitted', 'one')).toMatchObject({ value: { text: 'clean' } });
+		expect(await notes.get('omitted', 'two')).toMatchObject({
+			value: { text: 'pending' },
+			pending: true
+		});
+		expect(await a.getSpace('omitted')).toMatchObject({ error: { code: 'invalid-snapshot' } });
+		expect(await a.conflicts.list()).toEqual([]);
+		pds.intercept = undefined;
+		pds.deleteSpace(uri('omitted'));
+		await a.sync();
+		expect(await a.getSpace('omitted')).toBeUndefined();
+		expect(await a.conflicts.list()).toMatchObject([
+			{ kind: 'space-deleted', local: { text: 'pending' } }
+		]);
+	});
+	it('keeps the only synced space when an empty listing contradicts its direct lookup', async () => {
+		const pds = new MockPds(),
+			a = await connected('a', pds);
+		await a.createSpace({ key: 'library' });
+		await a.collection(schema).put('library', 'self', note('saved'));
+		await a.sync();
+		pds.intercept = (method) =>
+			method.endsWith('.listSpaces') ? Response.json({ spaces: [] }) : undefined;
+		await a.sync();
+		expect(await a.collection(schema).get('library', 'self')).toMatchObject({
+			value: { text: 'saved' }
+		});
+		expect(a.getSyncState().errorSpaces).toBe(1);
+		pds.intercept = undefined;
+		await a.sync();
+		expect(a.getSyncState().errorSpaces).toBe(0);
+		pds.deleteSpace(uri('library'));
+		await a.sync();
+		expect(await a.spaces()).toEqual([]);
+	});
+	it('keeps an omitted tombstone pending when its direct check fails', async () => {
+		const pds = new MockPds(),
+			a = await connected('a', pds);
+		await a.createSpace({ key: 'p' });
+		await a.sync();
+		await a.deleteSpace('p');
+		pds.intercept = (method) => {
+			if (method.endsWith('.listSpaces')) return Response.json({ spaces: [] });
+			if (method === GET_SPACE) return Response.json({ error: 'InvalidRequest' }, { status: 400 });
+		};
+		await a.sync();
+		expect(a.getSyncState()).toMatchObject({ pendingCount: 1, failedDeletions: [{ key: 'p' }] });
+		expect(pds.spaces.has(uri('p'))).toBe(true);
+		pds.intercept = undefined;
+		await a.sync();
+		expect(pds.spaces.has(uri('p'))).toBe(false);
+		expect(a.getSyncState().pendingCount).toBe(0);
+	});
 	it('removes spaces deleted elsewhere, but not on an empty listing', async () => {
 		const pds = new MockPds();
 		const a = await connected('a', pds);

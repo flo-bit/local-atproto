@@ -345,6 +345,21 @@ describe('browser OAuth / private-data lifecycle', () => {
 		expect(ready(s)).toBe(data);
 		expect(a.logout).not.toHaveBeenCalled();
 	});
+	it('rejects erase when teardown has already started instead of claiming success', async () => {
+		const a = auth(user(ALICE)),
+			s = session(a);
+		await s.init();
+		await write(ready(s), 'p', 'retained');
+		const closing = s.close();
+		await expect(s.logout({ erase: true })).rejects.toThrow('closed');
+		await closing;
+		await expect(s.logout({ erase: true })).rejects.toThrow('closed');
+		await s.logout();
+		expect(a.logout).not.toHaveBeenCalled();
+		const reopened = session(auth());
+		await reopened.init();
+		expect(await read(ready(reopened), 'p')).toMatchObject({ value: { text: 'retained' } });
+	});
 	it('teardown retains selection and cannot be undone by late auth callbacks', async () => {
 		const a = auth(user(ALICE)),
 			s = session(a);

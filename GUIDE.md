@@ -150,7 +150,7 @@ await data.blobs.prune(); // drop cached bytes nothing refers to, older than a d
 
 1. `com.atproto.space.listSpaces` filtered to this account and space type, 100 per page. Each entry carries the commit digest of the account's repo in that space.
 2. The digest is compared with the one the dataset holds for the server state it last saw. Equal: no request for that space. Different: the space's repo is fetched (`getRepo`) and verified, and its policy read alongside (`getSpace`). A space seen for the first time has its policy checked first, before anything is fetched.
-3. Spaces created here are created on the server; spaces deleted here are deleted there; spaces the server no longer lists are removed here.
+3. Spaces created here are created on the server; spaces deleted here are deleted there; spaces missing from the listing are removed here only after `getSpace` confirms they are gone.
 4. For spaces with pending writes: blobs are uploaded; then the space's current state and its policy are asked again, together (`getLatestCommit` and `getSpace` in parallel), and the space is pulled if it moved; then the writes go out, one record as `putRecord` / `deleteRecord`, several as one `com.atproto.space.applyWrites` commit (up to 200 per request). Before each request the CID of what it carries is noted on the record, computed locally with the server's codec; see [Conflicts](#conflicts) for why.
 
 Spaces are worked on four at a time.
@@ -193,7 +193,7 @@ One tab syncs at a time: a lease in IndexedDB (30 s, renewed every 5 s and by ev
 
 ### Safety stop
 
-If the server lists no spaces of the type while the dataset has two or more it synced before, nothing is removed and the pass fails with `remote-missing` (a reset, moved or wrong account must not empty the browser copy). `sync({ acceptRemoteDeletions: true })` goes ahead. Spaces that disappear one by one are removed normally.
+If the server lists no spaces of the type while the dataset has two or more it synced before, nothing is removed and the pass fails with `remote-missing` (a reset, moved or wrong account must not empty the browser copy). `sync({ acceptRemoteDeletions: true })` bypasses this stop, not the individual checks. Even on a nonempty listing, each missing space gets a direct `getSpace` lookup. If it still exists, local records stay in place and the space reports `invalid-snapshot` or a policy error. Pending local deletes still check the space’s state and policy and attempt deletion when safe; a listing alone never clears them.
 
 ## Conflicts
 
@@ -435,7 +435,7 @@ OAuth itself (login, callback, refresh, DPoP, revocation) stays in `@svelte-atpr
 ## Privacy and limits
 
 - Access-controlled, not end-to-end encrypted: the server operator can read the data.
-- IndexedDB is unencrypted and readable by any script of the same origin. Sign-out through the Svelte session hides the data and keeps it; that is not erasure. `eraseSpaces()` (or `session.logout({ erase: true })`) deletes the dataset from the browser; it cannot undo what backups or the server hold. Erasing during session opening targets the account this tab is opening. Await logout and handle rejection: without a selected account it cannot erase a dataset.
+- IndexedDB is unencrypted and readable by any script of the same origin. Sign-out through the Svelte session hides the data and keeps it; that is not erasure. `eraseSpaces()` (or `session.logout({ erase: true })`) deletes the dataset from the browser; it cannot undo what backups or the server hold. Erasing during session opening targets the account this tab is opening. Await logout before calling `close()` and handle rejection: a closed session or one without a selected account cannot erase a dataset.
 - The browser may evict site data, and with it unsynced work.
 - No service worker: no sync after the tab closes, and no offline app shell.
 - A repo is downloaded and decoded in memory as a whole, up to 64 MiB per space.

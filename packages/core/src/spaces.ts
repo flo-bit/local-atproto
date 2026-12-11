@@ -894,7 +894,7 @@ export class Spaces {
 				const listing = await remote.listSpaces(signal);
 				listed = listing;
 				active();
-				const result = await this.#storage.reconcile(
+				const added = await this.#storage.reconcile(
 					owner,
 					listing,
 					(uri) => {
@@ -903,8 +903,7 @@ export class Spaces {
 					},
 					options.acceptRemoteDeletions ?? false
 				);
-				for (const uri of result.changed) this.#note(uri);
-				if (result.conflicts.length) this.#note(result.conflicts[0]!.space, result.conflicts);
+				for (const uri of added) this.#note(uri);
 			}
 			const [rows, counts] = await Promise.all([
 				this.#storage.spaces(),
@@ -918,8 +917,9 @@ export class Spaces {
 					row.remove ||
 					counts.has(row.uri) ||
 					(row.remote &&
-						digest !== undefined &&
-						(digest !== row.digest ||
+						listed !== undefined &&
+						(digest === undefined ||
+							digest !== row.digest ||
 							row.policyCheckedAt === undefined ||
 							// What failed may have resolved itself (the server went back, the
 							// record that needed an upload was deleted): a space in sync clears it.
@@ -946,7 +946,7 @@ export class Spaces {
 							fatal ??= error;
 							return;
 						}
-						// Only a listing tells whether the space is really gone.
+						// Confirm a disappearance in a full pass.
 						if (error.code === 'space-missing' && kind === 'push') this.#want = 'full';
 						const delay = Math.min(30_000 * 2 ** row.attempts, 60 * 60 * 1000);
 						// A refusal from any request, not only a policy reading, makes the space
@@ -1041,12 +1041,24 @@ export class Spaces {
 			}
 		};
 
-		if (row.remove) {
-			if (listed && !listed.has(uri)) {
-				// The listing shows it never reached the server, or is gone already.
-				await this.#storage.spaceRemoved(owner, uri);
+		// A successful listing can still be incomplete. Never discard local records on
+		// that evidence alone, and always take pending deletes through the normal checks.
+		if (row.remote && !row.remove && listed && !listed.has(uri)) {
+			try {
+				await readPolicy();
+			} catch (error) {
+				if (!(error instanceof SpacesError) || error.code !== 'space-missing') throw error;
+				const copies = await this.#storage.spaceRemoved(owner, uri, 'remote');
+				this.#note(uri, copies);
 				return;
 			}
+			throw new SpacesError(
+				'invalid-snapshot',
+				'The server omitted an existing space from its listing.'
+			);
+		}
+
+		if (row.remove) {
 			// What this browser last saw of it. Never seen = it must still be empty.
 			const seen = row.digest ?? EMPTY_DIGEST;
 			// Its state and its policy, together: a space that is not private (any more) is left
@@ -1068,7 +1080,7 @@ export class Spaces {
 			);
 			// Deleted already, or never created there: what was asked for.
 			if (gone) {
-				await this.#storage.spaceRemoved(owner, uri);
+				await this.#storage.spaceRemoved(owner, uri, 'local');
 				return;
 			}
 			// No repo of the account in it: never written to, or emptied. Nothing unseen is lost.
@@ -1088,7 +1100,7 @@ export class Spaces {
 				return;
 			}
 			await remote.deleteSpace(uri, signal);
-			await this.#storage.spaceRemoved(owner, uri);
+			await this.#storage.spaceRemoved(owner, uri, 'local');
 			return;
 		}
 

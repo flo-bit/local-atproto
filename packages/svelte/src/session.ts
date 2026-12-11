@@ -217,7 +217,10 @@ export function createSpacesSession({
 			})());
 		},
 		async logout(options = {}) {
-			if (closed) return;
+			if (closed) {
+				if (options.erase) throw new Error('Cannot erase data from a closed Spaces session.');
+				return;
+			}
 			loggingOut = true;
 			try {
 				// Persist before hiding anything: a failed selection write must not pretend sign-out succeeded.
