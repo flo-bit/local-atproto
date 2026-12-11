@@ -1,5 +1,5 @@
 import 'fake-indexeddb/auto';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ALICE, MockPds, NOTE, closeAll, connected, note, schema, uri } from './helpers.js';
 
 afterEach(closeAll);
@@ -19,7 +19,17 @@ describe.each([1, 50, 500])('%i spaces', (n) => {
 			])
 		);
 		pds.reset();
-		await a.sync();
+		// Network counts alone miss quadratic work cloning every dirty value for each space.
+		const reads = vi.spyOn(IDBIndex.prototype, 'getAll');
+		try {
+			await a.sync();
+			expect(
+				reads.mock.contexts.filter((index) => index instanceof IDBIndex && index.name === 'dirty')
+					.length
+			).toBeLessThanOrEqual(1);
+		} finally {
+			reads.mockRestore();
+		}
 		expect(pds.requests).toEqual({
 			[LIST]: 1,
 			'com.atproto.space.createSpace': n,

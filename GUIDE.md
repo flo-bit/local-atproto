@@ -23,7 +23,7 @@ await data.connect({ did, client }); // the account's authenticated atcute clien
 - `openSpaces({ did, spaceType, syncDelay?, syncInterval? })` opens the dataset for that account and type. The database name is derived from both; a different account or type is a different database. It neither authenticates nor touches the network, so a remembered account can open its data offline.
 - `connect({ did, client })` attaches a client and starts syncing. A client for another DID is refused. The core never sees tokens.
 - `disconnect()` stops syncing; the dataset stays open and editable.
-- `sync(options?)` runs one full pass now and waits for it. It is also the retry button: it ignores backoff.
+- `sync(options?)` runs one full pass now and waits for it. It is also the retry button: it ignores per-space and dataset backoff. An interrupted pass rejects with `disconnected` or `closed`. A completed pass can still have per-space errors; inspect `getSyncState()`.
 - `close()` ends the instance. Data and pending work stay in IndexedDB.
 - `eraseSpaces({ did, spaceType, timeout? })` (a separate export) deletes the dataset from this browser, unsynced changes included, and closes open instances of it in every tab. Nothing on the server is touched. This is what "sign out and remove my data from this device" calls. A tab that holds the data and does not let go (an old build of the app) cannot hang it: after `timeout` (5 s) it rejects with `busy`, and the deletion stays queued until that tab is closed.
 - `data.did`, `data.spaceType`, `data.spaceUri(key)` → `at:space/{did}/{spaceType}/{key}`.
@@ -123,7 +123,7 @@ await data.batch([
 ]);
 ```
 
-Record operations must be built with `putOp` / `deleteOp`: they carry the schema validation, and a hand-written `{ type: 'put', … }` is refused with `invalid-record`. The operations they return are frozen, value included, so what was validated is what is written; changing one throws a `TypeError`. All operations commit in one IndexedDB transaction, or none does. Use it to create a document (space plus first record) without a moment in which an empty space exists, to import many documents, and to delete many spaces. It emits one `changed` event. On the server, the writes of one space go out as one commit (below); different spaces are separate requests. A batch is atomic locally, not across spaces remotely.
+Record operations must be built with `putOp` / `deleteOp` on the same open dataset that receives the batch. Drop queued operations on account changes or reopening; operations from another instance fail with `invalid-record`. These builders are required: they carry the schema validation, and a hand-written `{ type: 'put', … }` is refused with `invalid-record`. The operations they return are frozen, value included, so what was validated is what is written; changing one throws a `TypeError`. All operations commit in one IndexedDB transaction, or none does. Use it to create a document (space plus first record) without a moment in which an empty space exists, to import many documents, and to delete many spaces. It emits one `changed` event. Atomicity is local. Different spaces use separate requests. Even in one space, size limits, the 200-write limit or a throttled blob upload can split a batch into several commits. Other devices can see a partial result until the remaining writes succeed.
 
 ## Blobs
 
@@ -235,7 +235,7 @@ interface ConflictCopy {
 
 Copies are kept until resolved, survive reloads, and keep their blobs cached. To take a losing version back, write `copy.local` with `put` and resolve the copy.
 
-Limits: the server has no compare-and-swap for space records, so one request's round trip remains between the last check and the write, in which another device's write is overwritten without a copy anywhere. Uploads, the rest of the pass and the other records of the space are outside that window: uploads come first, the check is made per space right before its write or deletion, and a space's pending records are one commit. A batch additionally fails as a whole, and is redone against the new state, when it creates a record that appeared in that moment or updates one that vanished. If the redo meets another such change, the space shows `error.code: 'conflict'` and is tried again at its next retry (an edit in it, or `sync()`, retries at once). Writes are retried until acknowledged, so a write may be applied twice. An answer lost on the way back (a dropped connection, a proxy error, a reload) is not mistaken for another device's change: each record notes the CID of what it sent, and a pull that finds exactly that on the server counts as the acknowledgement. No field merging, no CRDT, no history.
+Limits: the server has no compare-and-swap for space records, so one request's round trip remains between the last check and the write, in which another device's write is overwritten without a copy anywhere. Uploads, the rest of the pass and the other records of the space are outside that window: uploads come first, the check is made per space right before its write or deletion, and each `applyWrites` request is one commit. That request fails as a whole, and is redone against the new state, when it creates a record that appeared in that moment or updates one that vanished. If the redo meets another such change, the space shows `error.code: 'conflict'` and is tried again at its next retry (an edit in it, or `sync()`, retries at once). Writes are retried until acknowledged, so a write may be applied twice. An answer lost on the way back (a dropped connection, a proxy error, a reload) is not mistaken for another device's change: each record notes the CID of what it sent, and a pull that finds exactly that on the server counts as the acknowledgement. No field merging, no CRDT, no history.
 
 The "changed on the server" check for deleting a space looks at the account's own records in it. Once a space has members, what they wrote is not seen, and deleting the space deletes it for them. That belongs to reading other writers ([Sharing](#sharing-what-is-and-is-not-implemented)).
 
@@ -245,7 +245,7 @@ The "changed on the server" check for deleting a space looks at the account's ow
 data.getSyncState(); // {
 //   status: 'local-only' | 'idle' | 'syncing' | 'error' | 'closed',
 //   pendingCount,      record writes + space creates and deletes waiting
-//   pendingSpaces, errorSpaces, conflictCount,
+//   pendingSpaces, errorSpaces, failedDeletions, conflictCount,
 //   spaceCount, loadingSpaces,   spaces in the dataset, and how many are not downloaded yet (errors not counted)
 //   lastSyncedAt?,     last pass that completed
 //   error?             why the whole dataset could not sync
@@ -259,7 +259,7 @@ const off = data.subscribe((event) => {
 });
 ```
 
-`changed.spaces` names the spaces whose records or state changed, so an app can re-read only those. Spaces are named by URI and authority as well as key, because two authorities can use the same key once shared spaces exist. `storage-closed` is delivered when the database is closed under the instance (deleted by `eraseSpaces`, upgraded by another tab, or closed by the browser); the instance is closed after it. Changes from a sync pass are reported together, not one event per space. Say "synced" only when `status` is `idle`, `pendingCount` is 0 and `lastSyncedAt` is set; a connected client alone proves nothing.
+`changed.spaces` names the spaces whose records or state changed, so an app can re-read only those. Spaces are named by URI and authority as well as key, because two authorities can use the same key once shared spaces exist. `storage-closed` is delivered when the database is closed under the instance (deleted by `eraseSpaces`, upgraded by another tab, or closed by the browser); the instance is closed after it. Changes from a sync pass are reported together, not one event per space. Say "synced" only when `status` is `idle`, `pendingCount`, `errorSpaces` and `loadingSpaces` are all zero and `lastSyncedAt` is set. `errorSpaces` includes failed deletions, even though deleted spaces stay hidden from `spaces()` and `getSpace()`. `failedDeletions` identifies each by URI, authority and key, with its `error`; call `sync()` to retry.
 
 `SpacesError.code`:
 
@@ -435,7 +435,7 @@ OAuth itself (login, callback, refresh, DPoP, revocation) stays in `@svelte-atpr
 ## Privacy and limits
 
 - Access-controlled, not end-to-end encrypted: the server operator can read the data.
-- IndexedDB is unencrypted and readable by any script of the same origin. Sign-out through the Svelte session hides the data and keeps it; that is not erasure. `eraseSpaces()` (or `session.logout({ erase: true })`) deletes the dataset from the browser; it cannot undo what backups or the server hold.
+- IndexedDB is unencrypted and readable by any script of the same origin. Sign-out through the Svelte session hides the data and keeps it; that is not erasure. `eraseSpaces()` (or `session.logout({ erase: true })`) deletes the dataset from the browser; it cannot undo what backups or the server hold. Erasing during session opening targets the account this tab is opening. Await logout and handle rejection: without a selected account it cannot erase a dataset.
 - The browser may evict site data, and with it unsynced work.
 - No service worker: no sync after the tab closes, and no offline app shell.
 - A repo is downloaded and decoded in memory as a whole, up to 64 MiB per space.

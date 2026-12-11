@@ -43,6 +43,8 @@ export function createSpacesSession({
 	const state = writable<SpacesSessionState>({ status: 'signed-out' });
 	const key = `local-atproto:selection:v1:${JSON.stringify([auth.metadata.client_id, spaceType])}`;
 	let data: Spaces | undefined, latest: UserState | undefined;
+	// The account this tab is showing or opening, not a newer selection in another tab.
+	let selectedDid: Selection['did'] = null;
 	let channel: BroadcastChannel | undefined, unsubscribe: (() => void) | undefined;
 	let request = 0,
 		closed = false,
@@ -82,6 +84,7 @@ export function createSpacesSession({
 		const run = async () => {
 			try {
 				if (!current(selection, token)) return;
+				selectedDid = selection?.did ?? null;
 				if (data?.did !== selection?.did || !selection?.did) {
 					const previous = data;
 					data = undefined;
@@ -220,21 +223,28 @@ export function createSpacesSession({
 				// Persist before hiding anything: a failed selection write must not pretend sign-out succeeded.
 				const selection = write(null),
 					token = ++request;
-				const previous = data;
+				const previous = data,
+					did = selectedDid;
+				selectedDid = null;
 				data = undefined;
 				attachedClient = undefined;
 				state.set({ status: 'signed-out' });
-				const draining = previous
-					?.close()
-					.then(() => (options.erase ? eraseSpaces({ did: previous.did, spaceType }) : undefined));
-				// Queue revocation promptly through OAuth's cross-tab lifecycle lock, not after network drain.
-				try {
-					await auth.logout();
-				} catch (error) {
-					if (current(selection, token)) state.set({ status: 'signed-out', error });
-					throw error;
-				} finally {
-					await draining;
+				const drain = async () => {
+					await previous?.close();
+					if (!options.erase) return;
+					await Promise.all([...operations]);
+					if (!did) throw new Error('No account selected to erase.');
+					await eraseSpaces({ did, spaceType });
+				};
+				// Revoke promptly, but wait for both tasks and report local erasure errors first.
+				const results = await Promise.allSettled([
+					drain(),
+					Promise.resolve().then(() => auth.logout())
+				]);
+				for (const result of results) {
+					if (result.status === 'fulfilled') continue;
+					if (current(selection, token)) state.set({ status: 'signed-out', error: result.reason });
+					throw result.reason;
 				}
 			} finally {
 				loggingOut = false;

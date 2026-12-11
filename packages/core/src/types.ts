@@ -168,8 +168,10 @@ export interface SyncState {
 	spaceCount: number;
 	/** Of those, listed by the server but not downloaded yet. */
 	loadingSpaces: number;
-	/** Spaces whose last attempt failed. */
+	/** Spaces whose last attempt failed, including hidden pending deletions. */
 	errorSpaces: number;
+	/** Failed deletions are hidden from spaces(). Retry with sync(). */
+	failedDeletions?: Array<SpaceRef & { error: SpacesErrorInfo }>;
 	conflictCount: number;
 	/** The last pass that completed. */
 	lastSyncedAt?: number;

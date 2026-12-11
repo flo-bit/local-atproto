@@ -173,6 +173,51 @@ describe('browser OAuth / private-data lifecycle', () => {
 			value: { text: 'retained' }
 		});
 	});
+	it('erases the remembered account even while its database is reopening', async () => {
+		const first = session(auth(user(ALICE)));
+		await first.init();
+		await write(ready(first), 'p', 'private');
+		await first.close();
+		const next = session(auth(user(ALICE)));
+		const opening = next.init();
+		expect(get(next).status).toBe('opening');
+		await next.logout({ erase: true });
+		await opening;
+		expect(get(next).status).toBe('signed-out');
+		const reopened = await core.openSpaces({ did: ALICE, spaceType: SPACE_TYPE });
+		try {
+			expect(await read(reopened, 'p')).toBeUndefined();
+		} finally {
+			await reopened.close();
+		}
+	});
+	it('erasing during an account switch removes only the newly selected account', async () => {
+		const bob = await core.openSpaces({ did: BOB, spaceType: SPACE_TYPE });
+		await write(bob, 'p', 'Bob');
+		await bob.close();
+		const a = auth(user(ALICE)),
+			s = session(a);
+		await s.init();
+		await write(ready(s), 'p', 'Alice');
+		a.user.set(user(BOB));
+		expect(get(s).status).toBe('opening');
+		await s.logout({ erase: true });
+		for (const did of [ALICE, BOB]) {
+			const data = await core.openSpaces({ did, spaceType: SPACE_TYPE });
+			try {
+				const entry = await read(data, 'p');
+				if (did === ALICE) expect(entry).toMatchObject({ value: { text: 'Alice' } });
+				else expect(entry).toBeUndefined();
+			} finally {
+				await data.close();
+			}
+		}
+	});
+	it('rejects an erase request without a selected account', async () => {
+		const s = session(auth());
+		await s.init();
+		await expect(s.logout({ erase: true })).rejects.toThrow('No account selected');
+	});
 	it('logout with erase removes the account’s data from this device', async () => {
 		const a = auth(user(ALICE)),
 			s = session(a);

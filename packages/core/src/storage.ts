@@ -241,10 +241,10 @@ export class Storage {
 		return this.#read(() => this.db.getAllFromIndex('records', 'space', space));
 	}
 	pending(space?: string) {
-		return this.#read(async () => {
-			const rows = await this.db.getAllFromIndex('records', 'dirty', 1);
-			return space ? rows.filter((row) => row.space === space) : rows;
-		});
+		// A pass visits each space twice. Never clone the entire dataset's outbox per visit.
+		if (space !== undefined)
+			return this.recordsBySpace(space).then((rows) => rows.filter((row) => row.dirty));
+		return this.#read(() => this.db.getAllFromIndex('records', 'dirty', 1));
 	}
 	/** Space URI → number of pending record writes. One index read. */
 	pendingCounts() {

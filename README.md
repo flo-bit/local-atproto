@@ -26,7 +26,8 @@ await notes.list(); // every note in every space, one local read
 - [Guide](./GUIDE.md): the API, sync and conflicts, scopes, what an app must publish, limits.
 - [`@atmo-dev/local-atproto`](./packages/core/README.md): the framework-neutral core.
 - [`@svelte-atproto/local`](./packages/svelte/README.md): Svelte stores and `@svelte-atproto/oauth` integration.
-- [Private Notes](./examples/private-notes/README.md): an example app, one space per note.
+- [atmo notes](https://notes.atmo.works): a real app using the core, one space per page.
+- [Private Notes](./examples/private-notes/README.md): a small test fixture for browser and local PDS tests.
 - [Development](./docs/development.md): building, tests, and what has been verified.
 
 Pre-1.0. MIT licensed.

@@ -331,9 +331,21 @@ test('an image is stored locally, uploaded before its note, and shown from the c
 		'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
 		'base64'
 	);
+	await page.evaluate(() => {
+		const original = File.prototype.arrayBuffer;
+		File.prototype.arrayBuffer = async function () {
+			File.prototype.arrayBuffer = original;
+			await new Promise<void>((resolve) => ((window as any).releaseImage = resolve));
+			return original.call(this);
+		};
+	});
 	await page
 		.getByLabel('Add image')
 		.setInputFiles({ name: 'dot.png', mimeType: 'image/png', buffer: png });
+	await page.waitForFunction(() => !!(window as any).releaseImage);
+	await expect(page.getByRole('button', { name: 'New note' })).toBeDisabled();
+	await expect(page.getByRole('button', { name: 'Sign out' })).toBeDisabled();
+	await page.evaluate(() => (window as any).releaseImage());
 	await expect(page.getByRole('img', { name: 'Attached to this note' })).toBeVisible();
 	await expect(page.getByRole('status')).toHaveText('Synced');
 	const server = await page.evaluate(() => {

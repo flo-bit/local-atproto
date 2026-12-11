@@ -292,6 +292,7 @@ export class Spaces {
 			this.#storage.meta()
 		]);
 		if (this.#closed || request !== this.#refreshRequest) return;
+		const failedDeletions: NonNullable<SyncState['failedDeletions']> = [];
 		let pendingCount = 0,
 			pendingSpaces = 0,
 			spaceCount = 0,
@@ -302,10 +303,19 @@ export class Spaces {
 			const own = writes + (row.create || row.remove ? 1 : 0);
 			pendingCount += own;
 			if (own) pendingSpaces++;
-			if (row.remove) continue;
+			if (row.error) errorSpaces++;
+			if (row.remove) {
+				if (row.error)
+					failedDeletions.push({
+						uri: row.uri,
+						key: row.key,
+						authority: row.authority,
+						error: row.error
+					});
+				continue;
+			}
 			spaceCount++;
 			if (isLoading(row)) loadingSpaces++;
-			if (row.error) errorSpaces++;
 		}
 		const next: SyncState = {
 			...this.#state,
@@ -314,6 +324,7 @@ export class Spaces {
 			spaceCount,
 			loadingSpaces,
 			errorSpaces,
+			failedDeletions,
 			conflictCount,
 			...(meta.lastSyncedAt ? { lastSyncedAt: meta.lastSyncedAt } : {})
 		};
@@ -440,8 +451,8 @@ export class Spaces {
 	}
 	/**
 	 * Apply several changes in one local transaction: all of them are saved, or none.
-	 * Record operations must come from `collection.putOp()` / `collection.deleteOp()`, which
-	 * validate them against the schema; hand-written ones are refused.
+	 * Build record operations with this instance's collection.putOp() / collection.deleteOp().
+	 * Remote commits can split even within one space due to size or upload limits.
 	 */
 	async batch(operations: readonly BatchOperation[]): Promise<void> {
 		await this.#apply(operations);
@@ -461,10 +472,10 @@ export class Spaces {
 					throw new SpacesError('not-implemented', 'Only the owner can delete a space.');
 				return { type: 'delete-space', uri };
 			}
-			if (!built.has(op))
+			if (built.get(op) !== this)
 				throw new SpacesError(
 					'invalid-record',
-					'Build record operations with collection.putOp() or collection.deleteOp().'
+					'Build record operations with putOp() or deleteOp() on this open dataset.'
 				);
 			const { uri } = this.#resolve(op.space);
 			return {
@@ -960,10 +971,17 @@ export class Spaces {
 			this.#retryAt = 0;
 			await this.#flush();
 			await this.refresh();
+			active();
 			this.#setStatus('idle');
 		} catch (cause) {
-			if (connection.controller.signal.aborted || this.#closed || this.#connection !== connection)
+			if (connection.controller.signal.aborted || this.#closed || this.#connection !== connection) {
+				if (explicit)
+					throw new SpacesError(
+						this.#closed ? 'closed' : 'disconnected',
+						'The sync was interrupted.'
+					);
 				return; // disconnect() and close() set the status themselves
+			}
 			const error = leaseLost
 				? new SpacesError('busy', 'The synchronization lease was lost.')
 				: toError(cause);
@@ -1230,7 +1248,7 @@ export class Spaces {
 	}
 	/**
 	 * Send a space's pending records. One record is one `putRecord` / `deleteRecord`; several
-	 * are one `applyWrites`, a single commit on the server.
+	 * are grouped into `applyWrites` requests, one commit per request.
 	 */
 	async #push(
 		uri: string,
@@ -1299,6 +1317,7 @@ export class Spaces {
 			}
 			// Each record notes what goes out for it before the request does. If the answer is
 			// lost, the next pull tells this browser's own write from another device's.
+			const announced = new Map<number, string | null>();
 			const announce = async () => {
 				const sends = await Promise.all(
 					chunk.map(async (record) => ({
@@ -1306,6 +1325,7 @@ export class Spaces {
 						sent: record.deleted ? null : await recordCid(prepared.get(record.revision)!.value)
 					}))
 				);
+				for (const { record, sent } of sends) announced.set(record.revision, sent);
 				chunk = await this.#storage.sending(owner, sends);
 			};
 			await announce();
@@ -1358,6 +1378,11 @@ export class Spaces {
 			await settle(
 				chunk.map((sent, index) => {
 					const cid = cids[index];
+					if ((cid ?? null) !== announced.get(sent.revision))
+						throw new SpacesError(
+							'invalid-snapshot',
+							'The server returned a different record CID.'
+						);
 					if (cid === undefined) return { sent };
 					return { sent, cid, value: prepared.get(sent.revision)!.value };
 				})
@@ -1450,7 +1475,7 @@ export class SpaceCollection<S extends RecordSchema> {
 			...operation,
 			...(operation.options ? { options: { ...operation.options } } : {})
 		});
-		built.add(frozen);
+		built.set(frozen, this.data);
 		if (!frozen.options?.replaceInvalid)
 			guards.set(frozen, (previous) => {
 				if (!isValid(this.schema, previous.value))
@@ -1485,7 +1510,7 @@ export class SpaceCollection<S extends RecordSchema> {
 }
 
 /** Record operations a collection built, and so validated. `batch()` takes no others. */
-const built = new WeakSet<BatchOperation>();
+const built = new WeakMap<BatchOperation, Spaces>();
 /**
  * Known to the server, but not safe to show as complete: not downloaded or not checked yet.
  * A space whose last attempt failed (a refused policy, a bad archive) is an error, not loading.

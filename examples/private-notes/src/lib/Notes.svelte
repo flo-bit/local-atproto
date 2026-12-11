@@ -59,13 +59,15 @@
 	});
 	async function attach(file: File | undefined) {
 		if (!file) return;
-		try {
-			// Stored in this browser at once; uploaded before the note that refers to it.
-			image = await data.blobs.add(file);
+		const target = data,
+			key = selected;
+		await act(async () => {
+			const picture = await target.blobs.add(file);
+			if (target !== data || key !== selected) return;
+			image = picture;
 			save();
-		} catch (cause) {
-			failed(cause);
-		}
+			await chain;
+		});
 	}
 	$effect(() => {
 		const ref = image,
@@ -131,10 +133,10 @@
 			if (entry) load(entry);
 		});
 	}
-	async function create(body = '') {
+	async function create(body = '', picture: AtprotoBlob | null = null) {
 		const key = crypto.randomUUID();
 		// The space and its record are saved together: no empty note can be left behind.
-		await data.batch([{ type: 'create-space', key }, notes.putOp(key, RKEY, value(body, null))]);
+		await data.batch([{ type: 'create-space', key }, notes.putOp(key, RKEY, value(body, picture))]);
 		load((await notes.get(key, RKEY))!);
 	}
 	async function remove() {
@@ -297,6 +299,14 @@
 			>
 		</p>
 	{/if}
+	{#each $copies.data.filter((c) => c.kind === 'space-delete-cancelled') as cancelled (cancelled.id)}
+		<p class="message" role="alert">
+			A note changed on the server and wasn’t deleted.
+			<button disabled={busy} onclick={() => void data.conflicts.resolve(cancelled.id)}
+				>Dismiss</button
+			>
+		</p>
+	{/each}
 	{#each orphans as orphan (orphan.id)}
 		<p class="message" role="alert">
 			A note you edited was deleted on another device: “{String(orphan.local?.text ?? '').slice(
@@ -307,7 +317,17 @@
 				disabled={busy}
 				onclick={() => {
 					void act(async () => {
-						await create(String(orphan.local?.text ?? ''));
+						let picture = (orphan.local?.image as AtprotoBlob | undefined) ?? null;
+						if (picture && !(await data.blobs.get(picture, { cachedOnly: true }))) {
+							if (
+								!confirm(
+									'The image is not on this device. Keep just the text and discard the original?'
+								)
+							)
+								return;
+							picture = null;
+						}
+						await create(String(orphan.local?.text ?? ''), picture);
 						await data.conflicts.resolve(orphan.id);
 					});
 				}}>Keep as a new note</button

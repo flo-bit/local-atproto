@@ -117,6 +117,23 @@ describe('local dataset', () => {
 			{ type: 'changed', spaces: [ref('new'), ref('old')], origin: 'local' }
 		]);
 	});
+	it('rejects prepared operations from another account or a previous opening', async () => {
+		const alice = await open('a');
+		const notes = alice.collection(schema);
+		const edits = [
+			notes.putOp('p', 'self', note('private')),
+			notes.deleteOp('p', 'self'),
+			notes.putOp(uri('p', BOB), 'self', note('private'))
+		];
+		await alice.close();
+		const bob = await open('a', { did: BOB });
+		for (const edit of edits) {
+			await rejects(bob.batch([{ type: 'create-space', key: 'p' }, edit]), 'invalid-record');
+			expect(await bob.spaces()).toEqual([]);
+		}
+		const again = await open('a');
+		await rejects(again.batch([{ type: 'create-space', key: 'p' }, edits[0]!]), 'invalid-record');
+	});
 	it('keeps accounts apart and survives reopening', async () => {
 		const alice = await open('a');
 		await alice.batch([
@@ -1653,6 +1670,73 @@ describe('state, events and housekeeping', () => {
 			storage.close();
 		}
 	});
+	it('reports hidden failed deletions until a retry succeeds', async () => {
+		const pds = new MockPds(),
+			a = await connected('a', pds);
+		await a.createSpace({ key: 'p' });
+		await a.sync();
+		await a.deleteSpace('p');
+		pds.intercept = (method) =>
+			method.endsWith('.deleteSpace')
+				? Response.json({ error: 'InvalidRequest' }, { status: 400 })
+				: undefined;
+		await a.sync();
+		expect(await a.spaces()).toEqual([]);
+		expect(a.getSyncState()).toMatchObject({
+			pendingCount: 1,
+			errorSpaces: 1,
+			failedDeletions: [{ ...ref('p'), error: { code: 'invalid-record' } }]
+		});
+		pds.intercept = undefined;
+		await a.sync();
+		expect(a.getSyncState()).toMatchObject({
+			pendingCount: 0,
+			errorSpaces: 0,
+			failedDeletions: []
+		});
+	});
+	it.each([1, 2])('keeps all %i writes pending when one returned CID disagrees', async (count) => {
+		const pds = new MockPds(),
+			a = await connected('a', pds);
+		const notes = a.collection(schema);
+		await a.createSpace({ key: 'p' });
+		await notes.put('p', 'first', note('old'));
+		await a.sync();
+		const old = await notes.get('p', 'first');
+		await notes.put('p', 'first', note('new'));
+		if (count === 2) await notes.put('p', 'second', note('second'));
+		const result = (key: string) => ({ uri: `${uri('p')}/${ALICE}/${NOTE}/${key}`, cid: old!.cid });
+		pds.intercept = (method) => {
+			if (method.endsWith('.putRecord')) return Response.json(result('first'));
+			if (method.endsWith('.applyWrites'))
+				return Response.json({ results: [result('first'), result('second')] });
+		};
+		await a.sync();
+		expect(await a.getSpace('p')).toMatchObject({
+			pendingCount: count,
+			error: { code: 'invalid-snapshot' }
+		});
+		pds.intercept = undefined;
+		await a.sync();
+		expect(a.getSyncState().pendingCount).toBe(0);
+		const b = await connected('b', pds);
+		expect(await b.collection(schema).get('p', 'first')).toMatchObject({ value: { text: 'new' } });
+	});
+	it.each(['close', 'disconnect'] as const)(
+		'rejects explicit sync interrupted by %s',
+		async (action) => {
+			const pds = new MockPds(),
+				a = await connected('a', pds);
+			let stopping: Promise<void> | undefined;
+			pds.intercept = (method) => {
+				if (method.endsWith('.listSpaces')) stopping = a[action]();
+				return undefined;
+			};
+			await rejects(a.sync(), action === 'close' ? 'closed' : 'disconnected');
+			await stopping;
+			expect(a.getSyncState().status).toBe(action === 'close' ? 'closed' : 'local-only');
+		}
+	);
 	it('a refused space counts as an error, not as loading', async () => {
 		const pds = new MockPds();
 		for (const [key, policy] of [
