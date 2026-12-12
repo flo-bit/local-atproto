@@ -8,3 +8,5 @@ allowBuilds:
   workerd: false
 patchedDependencies:
   '@saeris/terrarium@0.15.0': patches/@saeris__terrarium@0.15.0.patch
+minimumReleaseAgeExclude:
+  - '@atmo-dev/contrail-spaces@0.5.0'

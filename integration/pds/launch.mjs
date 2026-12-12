@@ -4,8 +4,8 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const [, , engine, suite = 'run'] = process.argv;
-if (!['cirrus', 'reference'].includes(engine) || !['run', 'grants'].includes(suite))
-	throw new Error('Expected cirrus|reference [grants]');
+if (!['cirrus', 'reference'].includes(engine) || !['run', 'grants', 'shared'].includes(suite))
+	throw new Error('Expected cirrus|reference [grants|shared]');
 
 // Resolve the installed browser before isolating HOME. Do not inherit credentials,
 // proxy settings, Node preloads, or a persistent sandbox directory.
@@ -15,7 +15,7 @@ const cache =
 		: (process.env.XDG_CACHE_HOME ?? join(homedir(), '.cache'));
 const dir = mkdtempSync(join(tmpdir(), 'local-atproto-'));
 try {
-	console.log(`${engine}: ${suite === 'run' ? 'Spaces' : 'browser grants'}`);
+	console.log(`${engine}: ${suite === 'grants' ? 'browser grants' : suite}`);
 	await runLane(
 		[
 			'--import',

@@ -262,12 +262,14 @@ export function createRemote(auth: SpacesAuth, spaceType: Nsid) {
 			if (policy.publicRead === true || policy.publicWrite === true)
 				throw new SpacesError('unsafe-space', 'This space is public. Nothing was written to it.');
 		},
-		async deleteSpace(space: string, signal: AbortSignal): Promise<void> {
+		async deleteSpace(space: string, signal: AbortSignal): Promise<boolean> {
 			try {
 				await post('com.atproto.space.deleteSpace', { space }, signal, null);
+				return true;
 			} catch (error) {
-				// Already gone is what was asked for.
+				// Already gone is what the owner asked for, but isn't confirmation for a shared cache.
 				if (!(error instanceof SpacesError) || error.code !== 'space-missing') throw error;
+				return false;
 			}
 		},
 		/**
@@ -441,22 +443,10 @@ export function createRemote(auth: SpacesAuth, spaceType: Nsid) {
 			return members;
 		},
 		async putMembers(space: string, members: readonly Member[], signal: AbortSignal) {
-			for (let i = 0; i < members.length; i += 100)
-				await post(
-					'com.atproto.memberspace.putMembers',
-					{ space, members: members.slice(i, i + 100) },
-					signal,
-					null
-				);
+			await post('com.atproto.memberspace.putMembers', { space, members }, signal, null);
 		},
 		async removeMembers(space: string, dids: readonly Did[], signal: AbortSignal) {
-			for (let i = 0; i < dids.length; i += 100)
-				await post(
-					'com.atproto.memberspace.removeMembers',
-					{ space, dids: dids.slice(i, i + 100) },
-					signal,
-					null
-				);
+			await post('com.atproto.memberspace.removeMembers', { space, dids }, signal, null);
 		}
 	};
 }

@@ -10,11 +10,13 @@
 		"test:reference": "node launch.mjs reference",
 		"test:grants": "node launch.mjs cirrus grants",
 		"test:grants:reference": "node launch.mjs reference grants",
-		"test:all": "pnpm test && pnpm test:reference && pnpm test:grants && pnpm test:grants:reference"
+		"test:shared": "node launch.mjs cirrus shared",
+		"test:all": "pnpm test && pnpm test:reference && pnpm test:grants && pnpm test:grants:reference && pnpm test:shared"
 	},
 	"dependencies": {
 		"@atcute/client": "5.1.2",
 		"@atcute/lexicons": "2.1.1",
+		"@atmo-dev/contrail-spaces": "0.5.0",
 		"@atmo-dev/local-atproto": "link:../../packages/core",
 		"@atproto/crypto": "0.5.9",
 		"@atproto/space": "0.1.1",

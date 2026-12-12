@@ -1,3 +1,8 @@
 packages:
   - packages/*
   - examples/*
+# Groups' @atcute/space needs lexicons 3, not the owner API's lexicons 2.
+packageExtensions:
+  '@atmo-dev/groups@0.6.0':
+    dependencies:
+      '@atcute/lexicons': '3.0.0'

@@ -1,0 +1,208 @@
+// Two disposable Cirrus hosts, the built package, real credential exchanges and verified reads.
+import assert from 'node:assert/strict';
+import { setTimeout as delay } from 'node:timers/promises';
+import { openSpaces } from '@atmo-dev/local-atproto';
+import {
+	createSpace,
+	deleteSpace,
+	putSpaceMember,
+	removeSpaceMember,
+	formatSpacePermissionScope
+} from '@atmo-dev/contrail-spaces/consumer';
+import { createTerrarium, engine } from './sandbox/network.mjs';
+import { consent } from './sandbox/consent.mjs';
+import { SPACE_TYPE as spaceType, NOTE as collection, schema, note } from './fixture.mjs';
+
+await using net = await createTerrarium();
+await using resources = new AsyncDisposableStack();
+const requests = [];
+async function record(url, response) {
+	const { origin, pathname } = new URL(url);
+	const code = response.ok
+		? 'ok'
+		: (
+				await response
+					.clone()
+					.json()
+					.catch(() => ({}))
+			).error;
+	requests.push([origin, pathname.split('.').at(-1), response.status, code]);
+	return response;
+}
+const databases = [];
+async function device(name) {
+	const user = await net.createAccount({ name, engine });
+	const { did, endpoint } = user;
+	const scopes = [
+		'atproto',
+		formatSpacePermissionScope({
+			type: spaceType,
+			collections: [collection],
+			actions: ['read', 'create'],
+			manage: name === 'alice' ? ['create', 'update', 'delete'] : []
+		})
+	];
+	const { handler } = await consent(net, user, scopes, resources);
+	let dropNextCreate = false;
+	const auth = {
+		did,
+		async handle(path, init) {
+			const response = await record(new URL(path, endpoint), await handler(path, init));
+			if (dropNextCreate && path.endsWith('.createRecord') && response.ok) {
+				dropNextCreate = false;
+				await response.arrayBuffer();
+				throw new TypeError('Simulated lost create response');
+			}
+			return response;
+		}
+	};
+	const options = {
+		session: auth,
+		async fetch(url, init) {
+			assert(net.owns(url));
+			assert.equal(init.redirect, 'error');
+			assert.equal(init.cache, 'no-store');
+			assert(!new Headers(init.headers).get('authorization')?.startsWith('Bearer '));
+			return record(url, await net.fetch(new Request(url, init)));
+		}
+	};
+	async function open(space) {
+		const data = await openSpaces({ did, spaceType });
+		databases.push(data);
+		const shared = await data.joinSpace(space, { experimental: true, schema });
+		return { data, shared, sync: () => shared.sync(options) };
+	}
+	return {
+		did,
+		endpoint,
+		auth,
+		open,
+		dropReply: () => {
+			dropNextCreate = true;
+		}
+	};
+}
+try {
+	const a = await device('alice'),
+		b = await device('bob');
+	assert.notEqual(a.endpoint, b.endpoint);
+	const { space } = await createSpace(a.auth, {
+		spaceType,
+		skey: crypto.randomUUID(),
+		policy: {
+			$type: 'com.atproto.memberspace.policy',
+			publishPolicy: true
+		}
+	});
+	const grant = () => putSpaceMember(a.auth, space, b.did, { read: true, write: true });
+	const alice = await a.open(space);
+	let bob = await b.open(space);
+	await alice.sync();
+	await assert.rejects(bob.sync(), { code: 'access-unconfirmed' });
+	await grant();
+	await bob.sync();
+	async function converge(total) {
+		for (let i = 0; i < 8; i++) {
+			await alice.sync();
+			await bob.sync();
+			const av = await alice.shared.view(),
+				bv = await bob.shared.view();
+			if (
+				av.entries.length === total &&
+				av.entries.every((e) => !e.pending) &&
+				JSON.stringify(av) === JSON.stringify(bv)
+			)
+				return av.entries;
+			await delay(200);
+		}
+		throw Error('Did not converge');
+	}
+	await alice.shared.append(note('first'));
+	await bob.shared.append(note('second'));
+	a.dropReply();
+	await assert.rejects(alice.sync(), { code: 'network' });
+	assert.equal((await alice.shared.view()).entries[0].pending, true);
+	await converge(2);
+	for (const { data } of [alice, bob])
+		assert.deepEqual(await data.writers(space), [a.did, b.did].sort());
+	console.log('ok two writers, verified reads on both devices');
+	const count = requests.length;
+	await alice.shared.append(note('third'));
+	await bob.shared.append(note('fourth'));
+	await bob.data.close();
+	bob = await b.open(space);
+	assert.equal((await bob.shared.view()).entries.length, 3);
+	assert.equal(requests.length, count);
+	const all = await converge(4);
+	assert.deepEqual(all.map((e) => e.value.text).sort(), ['first', 'fourth', 'second', 'third']);
+	console.log('ok offline reopen and convergence');
+	for (const user of [a, b]) {
+		const params = { repo: user.did, collection };
+		const own = await user.auth.handle(
+			'/xrpc/com.atproto.space.listRecords?' + new URLSearchParams({ ...params, space }),
+			{ method: 'GET' }
+		);
+		assert.equal(own.status, 200);
+		const rows = (await own.json()).records;
+		assert.equal(rows.length, 2);
+		assert.deepEqual(
+			rows.map((e) => e.rkey).sort(),
+			all
+				.filter((e) => e.author === user.did)
+				.map((e) => e.rkey)
+				.sort()
+		);
+		const res = await net.fetch(
+			new Request(
+				user.endpoint + '/xrpc/com.atproto.repo.listRecords?' + new URLSearchParams(params),
+				{ redirect: 'error' }
+			)
+		);
+		assert.equal(res.status, 200);
+		assert.deepEqual((await res.json()).records, []);
+	}
+	console.log('ok separate private repositories and empty public listings');
+	await bob.shared.append(note('queued'));
+	const otherTab = await b.open(space);
+	await removeSpaceMember(a.auth, space, b.did);
+	await alice.shared.append(note('after removal'));
+	await alice.sync();
+	const before = requests.length;
+	await assert.rejects(bob.sync(), { code: 'access-unconfirmed' });
+	assert.deepEqual(
+		requests
+			.slice(before)
+			.filter((e) => ['getDelegationToken', 'authorizeSpaceSync'].includes(e[1])),
+		[
+			[b.endpoint, 'getDelegationToken', 200, 'ok'],
+			[a.endpoint, 'authorizeSpaceSync', 404, 'SpaceNotFound']
+		]
+	);
+	assert.deepEqual(await otherTab.shared.view(), { status: 'blocked', entries: [] });
+	await assert.rejects(otherTab.shared.append(note('blocked')), { code: 'access-unconfirmed' });
+	await bob.shared.forget();
+	await grant();
+	bob = await b.open(space);
+	await bob.sync();
+	await assert.rejects(otherTab.sync(), { code: 'closed' });
+	assert(
+		!requests.slice(before).some((e) => ['createRecord', 'putRecord', 'applyWrites'].includes(e[1]))
+	);
+	const fresh = (await bob.shared.view()).entries;
+	assert(fresh.some((e) => e.value.text === 'after removal'));
+	assert(!fresh.some((e) => e.value.text === 'queued'));
+	// Regrant alone may not re-register Bob's repo in the authority's writer set.
+	await bob.shared.append(note('fresh'));
+	const rejoined = await converge(6);
+	assert(!rejoined.some((e) => e.value.text === 'queued'));
+	console.log('ok removal, quarantine, explicit purge and fresh rejoin without stale sends');
+	await bob.shared.append(note('offline before deletion'));
+	await deleteSpace(a.auth, space);
+	await assert.rejects(bob.sync(), { code: 'access-lost' });
+	assert.deepEqual(requests.at(-1), [a.endpoint, 'authorizeSpaceSync', 400, 'SpaceDeleted']);
+	await assert.rejects(bob.shared.view(), { code: 'closed' });
+	assert.deepEqual(await bob.data.writers(space), []);
+	console.log('ok confirmed deletion purges pending work');
+} finally {
+	await Promise.all(databases.map((data) => data.close()));
+}

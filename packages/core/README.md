@@ -35,10 +35,10 @@ spaceScopes({ spaceType: 'com.example.notes.page', collections: ['com.example.no
 - Sync lists the account's spaces with their commit digests and fetches only the ones that changed: one request per 100 spaces when nothing changed.
 - Last server write wins per record; the local loser is kept as a conflict copy.
 - Content-addressed blob cache with final CIDs before upload.
-- Owner-only for now. Member lists can be read and changed; reading other members' writes is not implemented.
+- Owner-only by default. [Experimental shared sessions](https://github.com/flo-bit/local-atproto/blob/main/GUIDE.md#experimental-shared-sessions) use `data.joinSpace(uri, { experimental: true, schema })` and a separate `shared.sync({ session })` for verified multi-author reads and offline appends. Requires a private member-list policy published inside the Space.
 - `@atmo-dev/local-atproto/testing` exports an in-memory server for tests.
 
-The core never performs OAuth or stores credentials. Use [`@svelte-atproto/local`](https://www.npmjs.com/package/@svelte-atproto/local) for Svelte stores and the browser sign-in lifecycle.
+The core never performs OAuth or persists credentials. Use [`@svelte-atproto/local`](https://www.npmjs.com/package/@svelte-atproto/local) for Svelte stores and the browser sign-in lifecycle.
 
 Built on `@atproto/space` 0.1.0. Pre-1.0. Local data is unencrypted, and sign-out is not erasure.
 

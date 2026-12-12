@@ -285,6 +285,8 @@ const off = data.subscribe((event) => {
 | `quota`, `storage-error`  | IndexedDB refused; the write was not saved                                                                |
 | `busy`                    | Another tab is syncing (from an explicit `sync()`), or holds the data `eraseSpaces()` was asked to delete |
 | `disconnected`, `closed`  | The connection or instance went away                                                                      |
+| `access-unconfirmed`      | Shared access was not confirmed; the view is hidden                                                       |
+| `access-lost`             | The authority confirmed loss of shared access; the local copy was purged                                  |
 | `not-implemented`         | A sharing seam, see below                                                                                 |
 
 Server messages are never copied into errors or state.
@@ -345,7 +347,7 @@ The server does not validate records against app lexicons today (`validationStat
 
 ## Sharing: what is and is not implemented
 
-The design goal is that sharing a document later is only adding members to its space.
+Owner sync and experimental shared sessions are separate. Joining is explicit and never widens the owner grant or causes `data.sync()` to read or write shared entries.
 
 **Implemented**
 
@@ -354,18 +356,39 @@ The design goal is that sharing a document later is only adding members to its s
 - `data.members(key)`: `list()`, `put([{ did, read, write }])`, `remove([did])`. Owner-only, online-only (not queued), a direct call to `com.atproto.memberspace.*`; every failure is a rejected promise. `put` and `remove` need `manage=update`. Checked against the reference PDS.
 - Events, stores and sort orders carry the authority (and `recordStore` takes an `author`), so a space of another account with the same key cannot be confused with an owned one.
 
-Adding a member lets that account read and write the space through its own server. **This library will not show the owner what the member wrote, and will not show the member the space at all**, until the parts below exist.
+### Experimental shared sessions
 
-**Not implemented, each rejecting with `not-implemented`**
+For small, append-only collections in a **private memberspace with `publishPolicy: true`**. This publishes the policy **inside** the Space, not in the public repo. The owner API's default unpublished policy is unchanged and is not sufficient. Create a separate Space deliberately, for example with `createSpace(session, { spaceType, skey, policy: { $type: 'com.atproto.memberspace.policy', publishPolicy: true } })` and `putSpaceMember(session, space, bobDid, { read: true, write: true })` from `@atmo-dev/contrail-spaces/consumer` 0.5.0. Pass the resulting full URI privately; a URI grants nothing. Do not mix owner edits or deletes with the shared append-only collection.
 
-- `data.writers(key)`: reading other accounts' repos in a space. Needs, per space: a delegation token from the account's server (`getDelegationToken`), exchanged at the authority's server for a space credential bound to a P-256 key the browser holds (`authorizeSpaceSync`); `listWriters` there; and for each writer a `getRepo` from that writer's server with a signed request (`createSpaceSigHeaders`), a fresh KEM exchange against the writer's published `#atproto_kem` key (`encapsulate`) and verification of the commit's MAC (`verifyRepoStar`). All helpers are in `@atproto/space`. Also needs the `read` action in the grant, storage for the credential key, and a per-writer digest in the dataset (today one digest per space).
+```ts
+import { openSpaces } from '@atmo-dev/local-atproto';
+import { ComExampleNote } from './lexicons';
+
+// agent is the active viewer's OAuth agent, authenticated only to their own PDS.
+const session = { did: agent.sub, handle: agent.handle.bind(agent) };
+const data = await openSpaces({ did: agent.sub, spaceType: 'com.example.page' });
+const shared = await data.joinSpace(uri, { experimental: true, schema: ComExampleNote.mainSchema });
+await shared.sync({ session }); // initial authorization and verified reads
+await shared.append({ title: 'Tea', text: 'Bring the kettle' }); // also works offline
+await shared.sync({ session }); // on reconnect or refresh, not a background timer
+const { status, entries } = await shared.view(); // local; each has author, collection, rkey, value, pending, cid?
+const authors = await data.writers(uri); // cached authors with verified entries, not members
+await data.close(); // closes its shared handles too, retaining pending work
+```
+
+- **Permissions:** in addition to `atproto`, request `formatSpacePermissionScope({ type: spaceType, collections: [collection], actions: ['read', 'create'] })` from the consumer package. Its default `authority=*` accommodates other authorities; narrow it when known. Only the owner managing the Space needs the corresponding `manage` grants. Do not replace `spaceScopes()` for owner sync. The active viewer's own session handles delegation and creates. Optional `sync({ session, fetch })` takes an anonymous fetch for identity and signed reads, never a bearer-authenticated client.
+- **Lifecycle:** `joinSpace` opens just the cache and does not request membership. `view()` returns `new` (no entries) until the first successful sync, `active` (including offline reopen) or `blocked` (empty). `append()` needs active status, generates a TID and queues only the viewer's own record. Call `sync` on open, reconnect and refresh; handle its rejected promises. `shared.subscribe(listener)` returns an unsubscribe function. On invalidation, immediately clear rendered entries and discard older outstanding UI reads before calling `view()` again. A purged or closed handle rejects with `closed`. Use `shared.close()` on teardown and `data.close()` on account switch/sign-out. Owner stores and sync status do not include shared sessions. `eraseSpaces` includes them; `shared.forget()` deletes just this viewer's local copy and unsent entries for this URI, in every tab, not server data.
+- **Access:** a new Groups reader gets fresh authorization and MAC/CID-checks the authority's published policy before replay, repeated per create. A fresh authority `SpaceDeleted` or `AccountNotAuthorized` purges automatically (`access-lost`). An acknowledged owner deletion also purges that owner's shared copy. An owner-side `members().remove()` or loss of read via `put()` also purges affected same-origin shared copies where IndexedDB database enumeration is available. If another trusted integration confirms removal, call `forget()` directly. Rejoin with a new handle. `SpaceNotFound` can mean missing **or** denied; this and an unverifiable private policy quarantine the copy across tabs (`access-unconfirmed`), not deletion. Retry; if drafts were quarantined, even after regrant they need explicit `sync({ session, resumePending: true })` after user confirmation or `forget()` to start fresh. Network or login failures and write-only refusal retain pending data. A read-preserving downgrade does not erase the cache. A disconnected device cannot detect removal; the server can change policy between a check and a write. In-flight requests cannot be recalled.
+- **Verification and bounds:** the lazy adapter uses Groups 0.6.0 and `/space`, not public repositories. Writer/record lists are discovery hints, not proof of completeness or access. Each candidate gets a separate MAC-verified read matching its listed CID; only schema-valid entries are shown. A cut-off listing or mismatched read aborts the merge. Missing authors or entries do not delete cached data. A create is acknowledged only by matching verified read-back, so a dropped reply can be retried under the same key without overwriting. Conflicting content rejects with `conflict` and preserves the local copy. Concurrent sync may return `busy`; retry. No edits, delete reconciliation, CRDT, member blobs, credential persistence or automatic retries.
+- **Storage:** IndexedDB v2 adds a separate store to the viewer/type database without replacing v1 data. Close old builds before upgrading; old versions cannot open the upgraded database. One collection per full URI (including authority), up to 8 writers, 100 records per writer, 16 KiB CBOR per record, no blobs. Each refresh scans the collection; entries sort by key then author. Browser BroadcastChannel required. Caches and drafts are plaintext, not a membership proof or a backup. See [the two-PDS integration](integration/pds/README.md).
+
+**Still out of scope**
+
 - Deleting a space with members does not look at what they wrote (see [Conflicts](#conflicts)).
-- A later credential store needs a database upgrade from version 1 to 2; the upgrade code must then branch on the old version.
-- `data.joinSpace(uri)`: a space another account owns. Needs the reader above, `listSpaces` without the authority filter (it also lists spaces the account has written to; a member who has not written yet learns of a space only from an invitation), and grants with that authority.
 - `createSpace({ key, members })`: accepted in the signature, refused unless `members` is empty. Needs `manage=update` at creation and a queued member change.
 - **Invitations**: nothing exists. The protocol's member list holds DIDs; an invitation link is an application feature on top of it (Contrail's Spaces extension has one design, with link verifiers kept in an owner-only space).
 - A member's blobs: `blobs.get(ref, { space, author })` takes the author, and refuses any author but the account.
-- Published policies and member lists (`publishPolicy`, `publishMembers`), public read or write, and managing-app policies are not used.
+- The owner API does not publish policies or member lists. Shared sessions do not support public read/write, managing-app or group policies.
 
 ## Svelte and OAuth
 
@@ -449,7 +472,7 @@ OAuth itself (login, callback, refresh, DPoP, revocation) stays in `@svelte-atpr
 
 Built on `@atproto/space` **0.1.0** with `@atproto/lex-cbor`, `@atproto/lex-data` and `@atproto/lex-json` 0.1.11, as published; no overrides. atcute provides the HTTP client, record schemas and syntax checks.
 
-One thing found on the way: `rolldown` 1.2.3 (the bundler inside Vite 8.2.1) miscompiles the string encoder of `@atcute/cbor` 2.3.x for browsers: it drops a `return`, so every ASCII string of 1 to 1023 characters is written twice. That happens in the dev server's dependency pre-bundling and in production builds alike; Node is not affected, and rolldown 1.2.4 and later are correct. This repository is now on Vite 8.4 (rolldown 1.3). The library uses the reference CBOR codec regardless and does not depend on `@atcute/cbor`. To check an app: `encode('a').length` must be 2 in the built bundle.
+One thing found on the way: `rolldown` 1.2.3 (the bundler inside Vite 8.2.1) miscompiles the string encoder of `@atcute/cbor` 2.3.x for browsers: it drops a `return`, so every ASCII string of 1 to 1023 characters is written twice. That happens in the dev server's dependency pre-bundling and in production builds alike; Node is not affected, and rolldown 1.2.4 and later are correct. This repository is now on Vite 8.4 (rolldown 1.3). Owner sync uses the reference CBOR codec regardless. The experimental shared adapter uses `@atcute/cbor` through Groups; use a fixed bundler. To check an app: `encode('a').length` must be 2 in the built bundle.
 
 ## Testing
 

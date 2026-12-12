@@ -78,9 +78,11 @@ export async function consent(sandbox, account, scopes, resources) {
 	const info = await session.getTokenInfo();
 	assert.equal(new URL(info.aud).origin, account.endpoint);
 	// The server resolves self to the signer and omitted collections from the declaration.
-	const expected = scope
-		.replace('?action=read_self', '?collection=com.example.note&action=read_self')
-		.replace('?', `?authority=${account.did}&`);
+	const expected = scope.includes('?authority=')
+		? scope
+		: scope
+				.replace('?action=read_self', '?collection=com.example.note&action=read_self')
+				.replace('?', `?authority=${account.did}&`);
 	assert.equal(info.scope, expected);
 	const events = [];
 	const handler = async (path, init) => {

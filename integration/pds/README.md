@@ -17,7 +17,8 @@ pnpm test:reference         # 21 cases, shared reference PDS
 pnpm --dir sandbox exec playwright-core install chromium --only-shell
 pnpm test:grants            # 4 browser consent cases, Cirrus
 pnpm test:grants:reference  # 4 browser consent cases, reference
-pnpm test:all               # all four commands in sequence
+pnpm test:shared            # two Cirrus hosts, two browser grants, shared sessions
+pnpm test:all               # all five commands in sequence
 ```
 
 Run serially: Cirrus starts one workerd PDS per account. The separate browser runs keep Chromium out of the 500-space process. On macOS and Linux the launcher uses the normal Playwright cache; set `PLAYWRIGHT_BROWSERS_PATH` to an absolute cache path for a custom installation.
@@ -29,6 +30,12 @@ Run serially: Cirrus starts one workerd PDS per account. The separate browser ru
 - On both engines a nonmember fails to obtain a credential from the authority, gains read membership, fetches the exact private blob with a signed credential and is denied a fresh credential after removal. On Cirrus these are two different PDSes. No bearer crosses origins. This does not test revocation of an already-issued credential.
 - At 1, 50 and 500 spaces the suite checks exact request maps, cursor continuity, every URI and recovered text, then one change. At 500 Cirrus needs five lists; reference returns a cursor on its fifth full page and requires a sixth empty page. Idle fetches nothing else; download reads 500 policies and archives, the delta one each.
 - The four grants use a sandbox-published Space declaration, local handle and PLC resolution, fresh Chromium consent, callback, token exchange and DPoP. They check the issued DID, audience and scopes, owner sync, member changes with and without `manage=update`, read-only pending work and PDF-only refusal of PNG. Expected 403 errors are `InsufficientScope` (Cirrus) and `ScopeMissingError` (reference). These are public-client tests, not the example app's own login; see [Snowglobe](../snowglobe/README.md) for that.
+
+## Experimental shared lane
+
+`shared.mjs` imports the built core package. Two synthetic users on **different Cirrus PDSes on one network** each complete local Chromium consent. The OAuth client and shared sessions run in Node with fake IndexedDB; this is not browser-to-PDS CORS evidence. `@atmo-dev/contrail-spaces/consumer` 0.5.0 formats the exact named grants and manages the test Space. Alice requests read/create and management, Bob read/create without management. The SDK's per-record MAC and CID checks, viewer delegation, authority exchange and private writes are real. No shared server or live accounts.
+
+Assertions cover denial before grant, verified reads both ways, a dropped create reply (injected after a successful write), offline appends/reopen without requests, convergence, each PDS's own private keys and no entries in public listings. After removal Bob's PDS still issues delegation, but Alice's authority rejects fresh authorization with `404 SpaceNotFound`. Both handles hide cached data; no queued create is sent. Explicit local erasure and regrant start fresh. Cirrus may not re-list Bob as a writer until his next create; both authors then converge again without the stale draft. An actual Space deletion yields `400 SpaceDeleted` and automatic scoped purge. This does not establish immediate revocation of existing credentials, normal DNS/TLS, or shared sync on reference.
 
 ## Isolation and dependencies
 

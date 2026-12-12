@@ -36,6 +36,8 @@ export type SpacesErrorCode =
 	| 'exists'
 	| 'conflict'
 	| 'missing-blob'
+	| 'access-lost'
+	| 'access-unconfirmed'
 	| 'auth-required'
 	| 'permission-required'
 	| 'unsupported'

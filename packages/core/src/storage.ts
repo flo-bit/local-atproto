@@ -1,6 +1,7 @@
 import { openDB, type DBSchema, type IDBPDatabase, type IDBPTransaction } from 'idb';
 import type { Did, Nsid } from '@atcute/lexicons';
 import { equalRecords } from './normalize.js';
+import type { SharedRow } from './shared.js';
 import {
 	SpacesError,
 	storageError,
@@ -85,6 +86,7 @@ interface Meta extends Identity {
 	lease?: { owner: string; expires: number };
 }
 interface Schema extends DBSchema {
+	shared: { key: string; value: SharedRow };
 	meta: { key: string; value: Meta };
 	spaces: { key: string; value: SpaceRow };
 	records: {
@@ -95,7 +97,7 @@ interface Schema extends DBSchema {
 	blobs: { key: string; value: BlobRow };
 	conflicts: { key: string; value: ConflictCopy; indexes: { space: string } };
 }
-type Store = 'meta' | 'spaces' | 'records' | 'blobs' | 'conflicts';
+type Store = 'meta' | 'spaces' | 'records' | 'blobs' | 'conflicts' | 'shared';
 type Tx = IDBPTransaction<Schema, Store[], 'readwrite'>;
 
 /** @internal */
@@ -125,6 +127,46 @@ export interface Acknowledgement {
 
 export const databaseName = ({ did, spaceType }: Identity) =>
 	`local-atproto:spaces:v1:${JSON.stringify([spaceType, did])}`;
+export const sharedChannel = (name: string, uri: string) =>
+	new BroadcastChannel(JSON.stringify([name, 'shared', uri]));
+
+export async function purgeShared(db: IDBPDatabase<Schema>, uri: string) {
+	await db.delete('shared', uri);
+	if (typeof BroadcastChannel !== 'undefined') {
+		const channel = sharedChannel(db.name, uri);
+		channel.postMessage(null);
+		channel.close();
+	}
+}
+
+/** A successful owner-side member removal is also a confirmed revocation on this
+ * device. Never read the member's content or touch their owner records. */
+export async function purgeSharedCopies(spaceType: Nsid, uri: string, viewers: readonly Did[]) {
+	if (!viewers.length || !indexedDB.databases) return;
+	const names = new Set(viewers.map((did) => databaseName({ did, spaceType })));
+	try {
+		for (const { name, version } of await indexedDB.databases()) {
+			if (!name || !names.has(name) || version !== 2) continue;
+			const db = await openDB<Schema>(name, undefined, {
+				// An erase raced the enumeration. Never create or upgrade another account's DB.
+				upgrade(_db, _old, _next, tx) {
+					tx.abort();
+				}
+			}).catch((error) => {
+				if (error.name !== 'AbortError') throw error;
+			});
+			if (!db) continue;
+			try {
+				if (db.version !== 2) continue;
+				await purgeShared(db, uri);
+			} finally {
+				db.close();
+			}
+		}
+	} catch (error) {
+		throw storageError(error);
+	}
+}
 const recordKey = (row: Pick<RecordRow, 'space' | 'author' | 'collection' | 'rkey'>) =>
 	[row.space, row.author, row.collection, row.rkey] as [string, string, string, string];
 /** An index key, not an IDBKeyRange: no dependency on that global. */
@@ -150,8 +192,10 @@ export class Storage {
 			);
 		let storage: Storage | undefined;
 		try {
-			const db = await openDB<Schema>(databaseName(identity), 1, {
-				upgrade(db, _old, _new, tx) {
+			const db = await openDB<Schema>(databaseName(identity), 2, {
+				upgrade(db, old, _new, tx) {
+					db.createObjectStore('shared');
+					if (old === 1) return;
 					db.createObjectStore('meta', { keyPath: 'key' });
 					db.createObjectStore('spaces', { keyPath: 'uri' });
 					const records = db.createObjectStore('records', {
@@ -218,6 +262,18 @@ export class Storage {
 		} catch (error) {
 			throw storageError(error);
 		}
+	}
+
+	/** The generation check and the write (including a purge) must serialize across tabs. */
+	shared(uri: string, change?: (row?: SharedRow) => SharedRow | undefined) {
+		if (!change) return this.#read(() => this.db.get('shared', uri));
+		return this.#tx(['shared'], async (tx) => {
+			const store = tx.objectStore('shared');
+			const next = change(await store.get(uri));
+			if (next) await store.put(next, uri);
+			else await store.delete(uri);
+			return next;
+		});
 	}
 
 	// ---- reads ----

@@ -20,6 +20,12 @@ CI (`.github/workflows/test.yml`) runs install, build, check and the unit tests 
 - `integration/pds`: the same library against disposable Cirrus and reference PDSes, including cross-PDS delegation, same-host isolation on reference and real browser consent on both. See its [README](../integration/pds/README.md).
 - `integration/snowglobe`: the example app against a real PDS in Docker with real sign-in and consent. See its [README](../integration/snowglobe/README.md).
 
+### Experimental shared coverage
+
+`packages/core/tests/shared.test.ts` mocks the Groups SDK boundary and exercises the real adapter and fake IndexedDB, including v1 upgrade, collisions by author/authority, transient failures, quarantined drafts, disconnect, concurrent tabs, late replies after purge and fresh rejoin. `examples/private-notes/e2e/shared.spec.ts` uses real browser IndexedDB and BroadcastChannel in the three engines, with transport forced offline. It checks SDK loading and tab invalidation, not account access. See [the shared PDS lane](../integration/pds/README.md#experimental-shared-lane) for real consent and two-host protocol evidence.
+
+The lazy shared transport includes the released Groups 0.6.0 reader and Space repo. Groups depends on `@atcute/space` 0.1.0, whose lexicons 3 peer otherwise resolves to the owner API's 2.1.1 (`isSpaceRef` missing). The workspace supplies that specific peer via `packageExtensions`, and tsdown bundles the SDK and its v3 syntax in the lazy chunk. Consumers do not need a workspace override; the public schema and owner client types stay unchanged. Recheck the workaround and third-party notices when updating Groups.
+
 ## Verification against a real server
 
 **A. Locally, with real sign-in: done** ([`integration/snowglobe`](../integration/snowglobe/README.md), December 3, 2026). The example app, unmodified, against the released PDS image (`@atproto/pds` 0.6.0, `@atproto/space` 0.1.0) on a disposable local network, driven through the PDS's own password and consent pages in Chrome:

@@ -8,6 +8,8 @@ overrides:
   chokidar: 4.0.1
   typescript: 5.9.3
 
+packageExtensionsChecksum: sha256-XalCo4a1zgSdiO6qtxphDOVMJJL3rTFiOMKgcXEtJs8=
+
 importers:
 
   .:
@@ -79,18 +81,30 @@ importers:
       '@atcute/atproto':
         specifier: ^4.0.4
         version: 4.0.4(@atcute/lexicons@2.1.1)
+      '@atcute/cbor':
+        specifier: ^2.3.8
+        version: 2.3.8(@atcute/cid@2.5.0)
       '@atcute/cid':
         specifier: ^2.5.0
         version: 2.5.0
       '@atcute/client':
         specifier: ^5.1.2
         version: 5.1.2(@atcute/lexicons@2.1.1)(typescript@5.9.3)
+      '@atcute/crypto':
+        specifier: ^3.0.0
+        version: 3.0.0
       '@atcute/lexicons':
         specifier: ^2.1.1
         version: 2.1.1
+      '@atcute/multibase':
+        specifier: ^1.2.5
+        version: 1.2.5
       '@atcute/tid':
         specifier: ^1.1.4
         version: 1.1.4
+      '@atcute/uint8array':
+        specifier: ^1.2.1
+        version: 1.2.1
       '@atproto/lex-cbor':
         specifier: ^0.1.11
         version: 0.1.11
@@ -110,6 +124,9 @@ importers:
       '@atcute/lex-cli':
         specifier: ^3.3.0
         version: 3.3.0(@atcute/cbor@2.3.8(@atcute/cid@2.5.0))(@atcute/cid@2.5.0)(prettier@3.9.6)(typescript@5.9.3)
+      '@atmo-dev/groups':
+        specifier: 0.6.0
+        version: 0.6.0
       '@atproto/oauth-scopes':
         specifier: ^0.6.0
         version: 0.6.0
@@ -179,6 +196,9 @@ packages:
   '@atcute/crypto@2.4.4':
     resolution: {integrity: sha512-Yc7lXz4ndDjbs+/WrKeGS+sVEr+sx8xi5zSVInKNl0FAEY6KbvcT+bjaU9A3erUVviFp9yEcu/1aSg/f+GPpBg==}
 
+  '@atcute/crypto@3.0.0':
+    resolution: {integrity: sha512-+IwNWQsnyxOXQZZ6KiY9W3JaGF9OaO8HxUbzSt7sadzQlQZudLL9SLpTNGzfOWpFeJPKgtgHyHYfF9CSgF0UOQ==}
+
   '@atcute/identity-resolver@2.0.1':
     resolution: {integrity: sha512-0enA9w7XnbbqsZ5Rcl6jXLf7ZZuwFQ9dBmxFq3qOxPHLaCETsqsrQflXDPqiM27TnZwYq8sqCV5D1mFOksggDQ==}
     peerDependencies:
@@ -221,6 +241,9 @@ packages:
   '@atcute/lexicons@2.1.1':
     resolution: {integrity: sha512-kHyqUW8g/Fq9LTctGh0TVBx0AmtecV6VSrRprrSbqKqHe9q8C6y+YPL3EMNq2l93XA1iDHkkvYwLdTcKL/lNbA==}
 
+  '@atcute/lexicons@3.0.0':
+    resolution: {integrity: sha512-WhxLz99CiUcVJ+g8ZuJdn1V9Ji7pJE2PKMnP/bUbAjw9huwLcG8B44FRNj+dlY0LhN7J0H0fusUIYq7pX+iX1g==}
+
   '@atcute/mst@1.1.1':
     resolution: {integrity: sha512-QWoW69Pg5RWrc0B98Cp5K4UjeXI+2vzBrWmoBUW4nSR51LsamOnG9HsWovcOoCRhnj1ZYAMlnAc5Eh8+gJFoSA==}
     peerDependencies:
@@ -258,14 +281,24 @@ packages:
       '@atcute/cid': ^2.5.0
       '@atcute/lexicons': ^2.0.0
 
+  '@atcute/space@0.1.0':
+    resolution: {integrity: sha512-rybJ70o2b0resXvSeCqREu2OVTBD224aEn0Gx1Mrvk33QL1zvrYNWYUVi2v6DxvAJ+gaWv/IUzMwEGRBnuIu7w==}
+    peerDependencies:
+      '@atcute/cbor': ^2.0.0
+      '@atcute/cid': ^2.0.0
+      '@atcute/crypto': ^3.0.0
+      '@atcute/lexicons': ^3.0.0
+
+  '@atcute/star@0.2.1':
+    resolution: {integrity: sha512-rgNUBJIr8hiPBm2dU0dChAUyzbflzzr1pBCon7LXXyxzsJsrPz1zS5sNVBIi3edfwB6gCYGfKK4Vlidfyd7Wnw==}
+    peerDependencies:
+      '@atcute/cbor': ^2.0.0
+
   '@atcute/tid@1.1.4':
     resolution: {integrity: sha512-RVjGAxu+WgcQjs7AkicZKOqLOncnuXh7a0xUHTfXTYZjXSszB7jBLgrcLWjpU0mBTko9dT+GajsXAcBGYmzYKQ==}
 
   '@atcute/time-ms@1.3.3':
     resolution: {integrity: sha512-FeK2Xsv4ymP+PoTWtmMFuJmpxDBQsj+jNMnd/YpIm3etcIPj1YFb7DeTAG1c/Xvp8AM38MLdqUCc35/mANnBtw==}
-
-  '@atcute/uint8array@1.1.5':
-    resolution: {integrity: sha512-1SFCXOtjE3ismP92CqzbOfYSwJmPPPFbj798wLXSpLv2hSd5OIaUrTh6EqRVR1VZ3ZhR+vaBmd3kxAN0wkw+gQ==}
 
   '@atcute/uint8array@1.2.1':
     resolution: {integrity: sha512-qsDY5lKIutT5FJeVOD3Au0OxqRJjEd5UKm4z7zM0kMQFX4vMKfBIEmBMDAEUpwZXlpxkvGhVZ1PEu67BG9o8cw==}
@@ -281,6 +314,13 @@ packages:
 
   '@atcute/varint@2.0.2':
     resolution: {integrity: sha512-/+hS1juMgnmf6eL6lICUkTw7wcGTo3I+Q0L1PI521mUz77rGSC6nXAUNKtvm2wYJpuWdEGq+GILGoYkOArn0TQ==}
+
+  '@atcute/varint@2.0.3':
+    resolution: {integrity: sha512-z+tnyZvNvdDLzfXP2ufY40stWeYBh5U7xs5LKWljSDtL2XenJHDXOBk1suQ8PTibW3Sk0yAejt14YY6VDP8PhA==}
+
+  '@atmo-dev/groups@0.6.0':
+    resolution: {integrity: sha512-Lv5JtoKODesSSujwFIuroXZ5s77rgg41tE8D55RN9Ahs4SPBFmnOP+QfXgeCdfUKW2RDyGcA5v1Nhp+gh/s9wA==}
+    engines: {node: '>=22'}
 
   '@atproto/crypto@0.5.9':
     resolution: {integrity: sha512-R4ETpsqdMyumtNGM74YsYnGMeV6P1l+GyCOPw+WjZZmEMW+jKFerUpuN27xv6FHkZai+bJ+3+BDhKQCpO6r6PQ==}
@@ -1605,6 +1645,12 @@ snapshots:
       '@atcute/uint8array': 1.2.1
       '@noble/secp256k1': 3.2.0
 
+  '@atcute/crypto@3.0.0':
+    dependencies:
+      '@atcute/multibase': 1.2.5
+      '@atcute/uint8array': 1.2.1
+      '@noble/secp256k1': 3.2.0
+
   '@atcute/identity-resolver@2.0.1(@atcute/identity@2.0.2(@atcute/lexicons@2.1.1)(typescript@5.9.3))(@atcute/lexicons@2.1.1)(typescript@5.9.3)':
     dependencies:
       '@atcute/identity': 2.0.2(@atcute/lexicons@2.1.1)(typescript@5.9.3)
@@ -1682,6 +1728,14 @@ snapshots:
       '@standard-schema/spec': 1.1.0
       esm-env: 1.2.2
 
+  '@atcute/lexicons@3.0.0':
+    dependencies:
+      '@atcute/uint8array': 1.2.1
+      '@atcute/util-text': 1.3.4
+      '@oomfware/eval': 0.1.0
+      '@standard-schema/spec': 1.1.0
+      esm-env: 1.2.2
+
   '@atcute/mst@1.1.1(@atcute/cbor@2.3.8(@atcute/cid@2.5.0))(@atcute/cid@2.5.0)':
     dependencies:
       '@atcute/cbor': 2.3.8(@atcute/cid@2.5.0)
@@ -1690,7 +1744,7 @@ snapshots:
 
   '@atcute/multibase@1.2.5':
     dependencies:
-      '@atcute/uint8array': 1.1.5
+      '@atcute/uint8array': 1.2.1
 
   '@atcute/oauth-browser-client@5.1.0(@atcute/identity-resolver@2.0.3(@atcute/identity@2.0.2(@atcute/lexicons@2.1.1)(typescript@5.9.3))(@atcute/lexicons@2.1.1)(typescript@5.9.3))(@atcute/lexicons@2.1.1)(typescript@5.9.3)':
     dependencies:
@@ -1753,13 +1807,27 @@ snapshots:
       '@atcute/uint8array': 1.2.1
       '@mary-ext/ds-queue': 0.1.0
 
+  '@atcute/space@0.1.0(@atcute/cbor@2.3.8(@atcute/cid@2.5.0))(@atcute/cid@2.5.0)(@atcute/crypto@3.0.0)(@atcute/lexicons@3.0.0)':
+    dependencies:
+      '@atcute/cbor': 2.3.8(@atcute/cid@2.5.0)
+      '@atcute/cid': 2.5.0
+      '@atcute/crypto': 3.0.0
+      '@atcute/lexicons': 3.0.0
+      '@atcute/multibase': 1.2.5
+      '@atcute/star': 0.2.1(@atcute/cbor@2.3.8(@atcute/cid@2.5.0))
+      '@atcute/uint8array': 1.2.1
+
+  '@atcute/star@0.2.1(@atcute/cbor@2.3.8(@atcute/cid@2.5.0))':
+    dependencies:
+      '@atcute/cbor': 2.3.8(@atcute/cid@2.5.0)
+      '@atcute/uint8array': 1.2.1
+      '@atcute/varint': 2.0.3
+
   '@atcute/tid@1.1.4':
     dependencies:
       '@atcute/time-ms': 1.3.3
 
   '@atcute/time-ms@1.3.3': {}
-
-  '@atcute/uint8array@1.1.5': {}
 
   '@atcute/uint8array@1.2.1': {}
 
@@ -1780,6 +1848,16 @@ snapshots:
       unicode-segmenter: 0.17.3
 
   '@atcute/varint@2.0.2': {}
+
+  '@atcute/varint@2.0.3': {}
+
+  '@atmo-dev/groups@0.6.0':
+    dependencies:
+      '@atcute/cbor': 2.3.8(@atcute/cid@2.5.0)
+      '@atcute/cid': 2.5.0
+      '@atcute/crypto': 3.0.0
+      '@atcute/lexicons': 3.0.0
+      '@atcute/space': 0.1.0(@atcute/cbor@2.3.8(@atcute/cid@2.5.0))(@atcute/cid@2.5.0)(@atcute/crypto@3.0.0)(@atcute/lexicons@3.0.0)
 
   '@atproto/crypto@0.5.9':
     dependencies:

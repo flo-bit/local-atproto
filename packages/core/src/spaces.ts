@@ -3,6 +3,7 @@ import type { Did, Nsid } from '@atcute/lexicons';
 import { isDid, isNsid, isRecordKey } from '@atcute/lexicons/syntax';
 import * as v from '@atcute/lexicons/validations';
 import * as TID from '@atcute/tid';
+import { joinShared, verifiedWriters, type SharedSpace } from './shared.js';
 import { collectBlobRefs, normalizeRecord, replaceBlobRefs } from './normalize.js';
 import {
 	BlobMissing,
@@ -25,6 +26,8 @@ import {
 import {
 	Storage,
 	databaseName,
+	purgeShared,
+	purgeSharedCopies,
 	type Acknowledgement,
 	type LocalOperation,
 	type RecordRow,
@@ -164,6 +167,7 @@ export class Spaces {
 	readonly did: Did;
 	readonly spaceType: Nsid;
 	#storage: Storage;
+	#shared = new Set<() => void>();
 	#syncDelay: number;
 	#syncInterval: number;
 	#connection: { remote: Remote; controller: AbortController } | undefined;
@@ -644,7 +648,7 @@ export class Spaces {
 	 * are not queued. Needs the `manage=update` grant for `put` and `remove`.
 	 *
 	 * Adding a member lets that account read and write the space through its own server.
-	 * This library does not yet read what other members write: see `writers()`.
+	 * For shared reads, see `joinSpace()` (requires a published private policy).
 	 */
 	members(space: string) {
 		const { uri, authority } = this.#resolve(space);
@@ -662,41 +666,57 @@ export class Spaces {
 			},
 			put: async (members: readonly Member[]): Promise<void> => {
 				const { remote, controller } = online();
-				return remote.putMembers(uri, members, controller.signal);
+				for (let i = 0; i < members.length; i += 100) {
+					const chunk = members.slice(i, i + 100).map((member) => ({ ...member }));
+					await remote.putMembers(uri, chunk, controller.signal);
+					await purgeSharedCopies(
+						this.spaceType,
+						uri,
+						chunk.filter((m) => m.read === false).map((m) => m.did)
+					);
+				}
 			},
 			remove: async (dids: readonly Did[]): Promise<void> => {
 				const { remote, controller } = online();
-				return remote.removeMembers(uri, dids, controller.signal);
+				for (let i = 0; i < dids.length; i += 100) {
+					const chunk = dids.slice(i, i + 100);
+					await remote.removeMembers(uri, chunk, controller.signal);
+					await purgeSharedCopies(this.spaceType, uri, chunk);
+				}
 			}
 		};
 	}
-	/**
-	 * NOT IMPLEMENTED. Add a space another account owns to this dataset.
-	 *
-	 * Needs: the `read` action for that authority in the OAuth grant; `listSpaces` without the
-	 * `spaceDid` filter (it also returns spaces the account has written to, but a member who has
-	 * not written yet learns of a space only from an invitation); and the reader in `writers()`.
-	 */
-	joinSpace(_uri: string): Promise<never> {
-		return Promise.reject(
-			new SpacesError('not-implemented', 'Spaces owned by another account are not implemented.')
+	/** Experimental. Open a shared cache locally. Call its sync() with the viewer's session. */
+	async joinSpace<S extends RecordSchema>(
+		uri: string,
+		options: { experimental: true; schema: S }
+	): Promise<SharedSpace<S>> {
+		this.#assertOpen();
+		if (!uri.startsWith('at:space/') || options?.experimental !== true)
+			throw new SpacesError('invalid-record', 'Expected a full Space URI and experimental opt-in.');
+		const ref = this.#resolve(uri);
+		const { nsid } = this.collection(options.schema);
+		const shared = await joinShared(
+			this.#storage,
+			ref,
+			options.schema,
+			nsid,
+			() => this.#generation,
+			(close) => {
+				this.#shared.add(close);
+				return () => this.#shared.delete(close);
+			}
 		);
+		if (this.#closed) shared.close();
+		this.#assertOpen();
+		return shared;
 	}
-	/**
-	 * NOT IMPLEMENTED. Other accounts' repos in a space.
-	 *
-	 * Needs, per space: a delegation token from the account's server
-	 * (`com.atproto.space.getDelegationToken`), exchanged at the authority's server for a space
-	 * credential bound to a P-256 key held in the browser (`authorizeSpaceSync`), `listWriters`
-	 * there, and per writer a `getRepo` from that writer's server with a signed request
-	 * (`createSpaceSigHeaders`), a fresh KEM exchange against the writer's `#atproto_kem` key
-	 * (`encapsulate`) and MAC verification of the commit (`verifyRepoStar`), all from
-	 * `@atproto/space`. Rows are already keyed by author, so the result has a place to go.
-	 */
-	writers(_space: string): Promise<never> {
-		return Promise.reject(
-			new SpacesError('not-implemented', 'Reading other writers of a space is not implemented.')
-		);
+	/** Experimental. Cached authors with verified entries, not a membership or access check. */
+	async writers(space: string): Promise<Did[]> {
+		this.#assertOpen();
+		const row = await this.#storage.shared(this.#resolve(space).uri);
+		this.#assertOpen();
+		return verifiedWriters(row);
 	}
 
 	// ---- connection ----
@@ -741,6 +761,7 @@ export class Spaces {
 	close(): Promise<void> {
 		if (this.#closed) return this.#closing ?? Promise.resolve();
 		this.#closed = true;
+		for (const close of this.#shared) close();
 		++this.#generation;
 		clearInterval(this.#interval);
 		this.#channel?.close();
@@ -1215,7 +1236,7 @@ export class Spaces {
 				if (refused) throw refused;
 				return;
 			}
-			await remote.deleteSpace(uri, signal);
+			if (await remote.deleteSpace(uri, signal)) await purgeShared(this.#storage.db, uri);
 			await this.#storage.spaceRemoved(owner, uri, 'local');
 			return;
 		}
