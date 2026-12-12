@@ -58,6 +58,7 @@ export interface SharedSpace<S extends SharedRecordSchema> extends SpaceRef {
 
 export const MAX_WRITERS = 8;
 export const MAX_RECORDS = 100;
+export const MAX_RECORD_BYTES = 16_384;
 const id = (entry: SharedRecord) => JSON.stringify([entry.author, entry.collection, entry.rkey]);
 const stale = () => new SpacesError('closed', 'This shared session is no longer current.');
 const blocked = () =>
@@ -170,7 +171,7 @@ export async function joinShared<S extends SharedRecordSchema>(
 				entry.collection === collection &&
 				matches(schema.key, entry.rkey) &&
 				matches(schema, entry.value) &&
-				encode(entry.value).length <= 16_384 &&
+				encode(entry.value).length <= MAX_RECORD_BYTES &&
 				!collectBlobRefs(entry.value).length
 			);
 		} catch {
@@ -240,31 +241,7 @@ export async function joinShared<S extends SharedRecordSchema>(
 				checked = invalidations;
 			};
 			const { authorize } = await import('./shared-remote.js');
-			const pending = Object.values(start.entries).filter((e) => e.pending);
-			try {
-				let access = await authorize(ref, options, guard);
-				if (start.status === 'blocked' && pending.length && !options.resumePending) throw blocked();
-				for (const [index, entry] of pending.entries()) {
-					if (index) access = await authorize(ref, options, guard);
-					await guard();
-					if (!valid(entry) || entry.author !== did)
-						throw new SpacesError('invalid-record', 'Invalid pending record.');
-					await access.create(entry);
-				}
-				await guard();
-				const fetched: SharedRecord[] = [];
-				await access.read(collection, (entry) => {
-					if (valid(entry)) fetched.push(entry);
-				});
-				// Merge into the latest row, preserving concurrent appends and omitted writers.
-				await change((current) => {
-					currentPass(current);
-					for (const entry of fetched) insert(current, entry);
-					current.status = 'active';
-					current.revision++;
-					return current;
-				});
-			} catch (error) {
+			const onRemoteFailure = async (error: unknown): Promise<never> => {
 				// Groups wraps thrown transport guards as network failures. Recheck local
 				// liveness even without a BroadcastChannel notice (e.g. a delayed reply).
 				if (error instanceof SpacesError && error.code === 'network') await guard();
@@ -280,7 +257,37 @@ export async function joinShared<S extends SharedRecordSchema>(
 					});
 				}
 				throw error;
+			};
+			const pending = Object.values(start.entries).filter((e) => e.pending);
+			const exchange = () => authorize(ref, options, guard).catch(onRemoteFailure);
+			let access = await exchange();
+			if (start.status === 'blocked' && pending.length && !options.resumePending) {
+				// Local confirmation is not a new denial. Another tab may already have resumed.
+				await guard();
+				throw blocked();
 			}
+			for (const [index, entry] of pending.entries()) {
+				if (index) access = await exchange();
+				await guard();
+				if (!valid(entry) || entry.author !== did)
+					throw new SpacesError('invalid-record', 'Invalid pending record.');
+				await access.create(entry).catch(onRemoteFailure);
+			}
+			await guard();
+			const fetched: SharedRecord[] = [];
+			await access
+				.read(collection, (entry) => {
+					if (valid(entry)) fetched.push(entry);
+				})
+				.catch(onRemoteFailure);
+			// Merge into the latest row, preserving concurrent appends and omitted writers.
+			await change((current) => {
+				currentPass(current);
+				for (const entry of fetched) insert(current, entry);
+				current.status = 'active';
+				current.revision++;
+				return current;
+			});
 		}
 	};
 }

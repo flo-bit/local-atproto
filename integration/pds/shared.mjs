@@ -16,8 +16,11 @@ import { SPACE_TYPE as spaceType, NOTE as collection, schema, note } from './fix
 await using net = await createTerrarium();
 await using resources = new AsyncDisposableStack();
 const requests = [];
+let largestPage = 0;
 async function record(url, response) {
 	const { origin, pathname } = new URL(url);
+	if (response.ok && pathname.endsWith('.listRecords'))
+		largestPage = Math.max(largestPage, (await response.clone().arrayBuffer()).byteLength);
 	const code = response.ok
 		? 'ok'
 		: (
@@ -236,6 +239,37 @@ try {
 	const rejoined = await converge(6);
 	assert(!rejoined.some((e) => e.value.text === 'queued'));
 	console.log('ok removal, quarantine, explicit purge and fresh rejoin without stale sends');
+
+	// Fill Alice's page cheaply in batches, leaving the 100th record for the real
+	// append, create and verified read-back. JSON escapes inflate the page to >9 MB.
+	assert.equal(rejoined.filter((e) => e.author === a.did).length, 3);
+	const escaped = '\u0001'.repeat(16_000);
+	for (let batch = 0; batch < 12; batch++) {
+		const writes = Array.from({ length: 8 }, (_, i) => ({
+			$type: 'com.atproto.space.applyWrites#create',
+			collection,
+			rkey: `large-${batch}-${i}`,
+			value: { $type: collection, title: 'escaped', text: escaped }
+		}));
+		const res = await a.auth.handle('/xrpc/com.atproto.space.applyWrites', {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({ space, repo: a.did, writes })
+		});
+		assert.equal(res.status, 200);
+		assert.equal((await res.json()).results.length, writes.length);
+	}
+	const text = '文'.repeat(5400);
+	const key = await alice.shared.append({ title: 'multibyte', text });
+	await alice.sync();
+	const page = (await alice.shared.view()).entries.filter((e) => e.author === a.did);
+	assert.equal(page.length, 100);
+	assert.equal(page.filter((e) => e.value.text === escaped).length, 96);
+	assert.equal(page.find((e) => e.rkey === key).value.text, text);
+	assert(page.every((e) => !e.pending && e.cid));
+	assert(largestPage > 9_000_000);
+	console.log(`ok 100 records, ${largestPage} JSON bytes, verified multibyte read-back`);
+
 	await bob.shared.append(note('offline before deletion'));
 	await deleteSpace(a.auth, space);
 	await assert.rejects(bob.sync(), { code: 'access-lost' });

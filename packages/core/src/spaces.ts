@@ -652,6 +652,13 @@ export class Spaces {
 	 */
 	members(space: string) {
 		const { uri, authority } = this.#resolve(space);
+		// The authority retains access independently of any member-list entry.
+		const purge = (dids: readonly Did[]) =>
+			purgeSharedCopies(
+				this.spaceType,
+				uri,
+				dids.filter((did) => did !== authority)
+			);
 		const online = () => {
 			this.#assertOpen();
 			if (authority !== this.did)
@@ -669,11 +676,9 @@ export class Spaces {
 				for (let i = 0; i < members.length; i += 100) {
 					const chunk = members.slice(i, i + 100).map((member) => ({ ...member }));
 					await remote.putMembers(uri, chunk, controller.signal);
-					await purgeSharedCopies(
-						this.spaceType,
-						uri,
-						chunk.filter((m) => m.read === false).map((m) => m.did)
-					);
+					// Last grant per DID wins within this acknowledged commit.
+					const final = new Map(chunk.map((member) => [member.did, member]));
+					await purge([...final.values()].filter((m) => m.read === false).map((m) => m.did));
 				}
 			},
 			remove: async (dids: readonly Did[]): Promise<void> => {
@@ -681,7 +686,7 @@ export class Spaces {
 				for (let i = 0; i < dids.length; i += 100) {
 					const chunk = dids.slice(i, i + 100);
 					await remote.removeMembers(uri, chunk, controller.signal);
-					await purgeSharedCopies(this.spaceType, uri, chunk);
+					await purge(chunk);
 				}
 			}
 		};

@@ -9,12 +9,26 @@ import {
 } from '@atmo-dev/groups/space';
 import { isDid, isRecordKey } from '@atcute/lexicons/syntax';
 import { SpacesError, type SpaceRef } from './types.js';
-import { MAX_RECORDS, MAX_WRITERS, type SharedRecord, type SharedSyncOptions } from './shared.js';
+import {
+	MAX_RECORD_BYTES,
+	MAX_RECORDS,
+	MAX_WRITERS,
+	type SharedRecord,
+	type SharedSyncOptions
+} from './shared.js';
+
+// Groups 0.6 lists 100 values per page. Allow six JSON bytes per CBOR byte
+// (e.g. escaped controls), plus collection, key, CID and envelope per row.
+const MAX_ANSWER_BYTES = MAX_RECORDS * (6 * MAX_RECORD_BYTES + 1024);
 
 // Only the authority answering a fresh exchange can confirm loss of access. An error
 // from a writer (including one's own server on a create) cannot erase the cache.
-function failure(error: unknown, authorityRead = false): never {
+function failure(error: unknown, authorityRead?: typeof GET_RECORD | typeof LIST_WRITERS): never {
 	if (error instanceof SpacesError) throw error;
+	if (isGroupsError(error, 'too-large'))
+		throw new SpacesError('invalid-snapshot', 'Shared response exceeds the reader limit.');
+	if (isGroupsError(error, 'reauthorize'))
+		throw new SpacesError('auth-required', 'Sign in again to sync.');
 	if (isGroupsError(error) && error.source === 'host' && error.nsid === AUTHORIZE_SPACE_SYNC) {
 		if (
 			isRefusal(error) &&
@@ -24,15 +38,17 @@ function failure(error: unknown, authorityRead = false): never {
 		if (error.kind === 'refused' || [401, 403, 404].includes(error.status ?? 0))
 			throw new SpacesError('access-unconfirmed', 'The authority did not confirm access.');
 	}
-	if (
-		authorityRead &&
-		isGroupsError(error) &&
-		(error.nsid === GET_RECORD || error.nsid === LIST_WRITERS) &&
-		(error.kind === 'refused' || [401, 403, 404].includes(error.status ?? 0))
-	)
-		throw new SpacesError('access-unconfirmed', 'The authority refused a shared read.');
-	if (isGroupsError(error, 'reauthorize'))
-		throw new SpacesError('auth-required', 'Sign in again to sync.');
+	if (authorityRead && isGroupsError(error) && error.nsid === authorityRead) {
+		// Groups' policy URI, CID and MAC verification errors have no HTTP status.
+		const invalidPolicy =
+			authorityRead === GET_RECORD &&
+			error.source === 'host' &&
+			error.kind === 'unavailable' &&
+			error.error === 'InvalidResponse' &&
+			error.status === undefined;
+		if (invalidPolicy || error.kind === 'refused' || [401, 403, 404].includes(error.status ?? 0))
+			throw new SpacesError('access-unconfirmed', 'The authority read could not be verified.');
+	}
 	if (isRefusal(error))
 		throw new SpacesError('permission-required', 'The server refused the operation.');
 	throw new SpacesError('network', 'Shared sync failed. Try again later.');
@@ -57,6 +73,7 @@ export async function authorize(
 		}
 	};
 	const reader = createGroups({
+		maxAnswerBytes: MAX_ANSWER_BYTES,
 		cacheTtlMs: 0,
 		dohUrl: null,
 		fetch: async (url, init) => {
@@ -68,7 +85,7 @@ export async function authorize(
 		.reader();
 	const record = await reader
 		.get({ space, repo: authority, collection: 'com.atproto.space.policy', rkey: 'self' })
-		.catch((error) => failure(error, true));
+		.catch((error) => failure(error, GET_RECORD));
 	const policy = record?.value.policy as Record<string, unknown> | undefined;
 	if (
 		record?.value.$type !== 'com.atproto.space.policy' ||
@@ -91,7 +108,7 @@ export async function authorize(
 			}
 		},
 		async read(collection: SharedRecord['collection'], receive: (entry: SharedRecord) => void) {
-			const writers = await reader.writers(space).catch((error) => failure(error, true));
+			const writers = await reader.writers(space).catch((error) => failure(error, LIST_WRITERS));
 			if (writers.length > MAX_WRITERS)
 				throw new SpacesError('invalid-snapshot', 'Too many shared writers.');
 			for (const { did: author, empty } of writers) {
