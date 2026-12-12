@@ -2,17 +2,23 @@
 	"name": "local-atproto-pds-integration",
 	"private": true,
 	"type": "module",
-	"description": "Runs @atmo-dev/local-atproto against the released reference PDS in-process. Not part of the workspace.",
+	"engines": {
+		"node": ">=24"
+	},
 	"scripts": {
-		"test": "node run.mjs"
+		"test": "node launch.mjs cirrus",
+		"test:reference": "node launch.mjs reference",
+		"test:grants": "node launch.mjs cirrus grants",
+		"test:grants:reference": "node launch.mjs reference grants",
+		"test:all": "pnpm test && pnpm test:reference && pnpm test:grants && pnpm test:grants:reference"
 	},
 	"dependencies": {
-		"@atcute/client": "^5.1.2",
-		"@atproto/dev-env": "0.7.29",
-		"fake-indexeddb": "^6.2.5",
+		"@atcute/client": "5.1.2",
+		"@atcute/lexicons": "2.1.1",
 		"@atmo-dev/local-atproto": "link:../../packages/core",
-		"@atcute/lexicons": "^2.1.1",
-		"@atproto/oauth-scopes": "0.6.0"
+		"@atproto/crypto": "0.5.9",
+		"@atproto/space": "0.1.1",
+		"fake-indexeddb": "^6.2.5"
 	},
 	"packageManager": "pnpm@12.18.0"
 }
