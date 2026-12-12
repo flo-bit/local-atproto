@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { runLane } from './lane.mjs';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,8 +16,7 @@ const cache =
 const dir = mkdtempSync(join(tmpdir(), 'local-atproto-'));
 try {
 	console.log(`${engine}: ${suite === 'run' ? 'Spaces' : 'browser grants'}`);
-	const result = spawnSync(
-		process.execPath,
+	await runLane(
 		[
 			'--import',
 			join(import.meta.dirname, 'loopback.mjs'),
@@ -39,8 +38,6 @@ try {
 			}
 		}
 	);
-	if (result.error) throw result.error;
-	process.exitCode = result.status ?? 1;
 } finally {
 	rmSync(dir, { recursive: true, force: true });
 }

@@ -13,7 +13,9 @@ const connect = Socket.prototype.connect;
 Socket.prototype.connect = function (...args) {
 	const [options, host] = Array.isArray(args[0]) ? args[0] : args;
 	if (typeof options === 'object' && !options.path) check(options.host ?? 'localhost');
-	else if (typeof options === 'number') check(typeof host === 'string' ? host : 'localhost');
+	// Node treats nonnegative numeric strings as ports, other strings as pipe paths.
+	else if (typeof options === 'number' || (typeof options === 'string' && Number(options) >= 0))
+		check(typeof host === 'string' ? host : 'localhost');
 	return connect.apply(this, args);
 };
 for (const api of [dns, dns.promises, dns.Resolver.prototype, dns.promises.Resolver.prototype]) {

@@ -53,12 +53,25 @@ try {
 			assert.equal(one.getSyncState().errorSpaces, 0);
 			const two = await open('scoped-b', user);
 			opened.push(two);
-			assert.equal((await two.collection(schema).list()).length, 2);
-			const ref = (await two.collection(schema).get('g1', 'self')).value.image;
-			assert.equal((await two.blobs.get(ref, { space: 'g1' })).size, png.size);
+			const recovered = two.collection(schema);
+			const rows = async () =>
+				(await recovered.list()).map(({ key, rkey, value }) => [key, rkey, value.text]).sort();
+			assert.deepEqual(await rows(), [
+				['g1', 'self', 'granted'],
+				['g2', 'self', 'second']
+			]);
+			const ref = (await recovered.get('g1', 'self')).value.image;
+			const blob = await two.blobs.get(ref, { space: 'g1' });
+			assert.deepEqual(await blob.arrayBuffer(), await png.arrayBuffer());
 			await notes.put('g1', 'self', note('updated'));
 			await notes.put('g2', 'extra', note('extra'));
 			await one.sync();
+			await two.sync();
+			assert.deepEqual(await rows(), [
+				['g1', 'self', 'updated'],
+				['g2', 'extra', 'extra'],
+				['g2', 'self', 'second']
+			]);
 			await notes.delete('g2', 'extra');
 			await one.deleteSpace('g1');
 			await one.sync();
@@ -68,6 +81,7 @@ try {
 				(await two.spaces()).map((s) => s.key),
 				['g2']
 			);
+			assert.deepEqual(await rows(), [['g2', 'self', 'second']]);
 			// Listing members is a read; changing them needs manage=update, which was not asked for.
 			assert.deepEqual(await one.members('g2').list(), []);
 			await assert.rejects(

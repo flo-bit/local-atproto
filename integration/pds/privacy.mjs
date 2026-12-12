@@ -9,6 +9,8 @@ export function refusal(result, status, error) {
 	assert.equal(body.error, error);
 	assert.deepEqual(Object.keys(body).sort(), ['error', 'message']);
 	assert.equal(typeof body.message, 'string');
+	// Errors can echo the requested URI or CID, but not the private note values.
+	assert.doesNotMatch(body.message, /From A|From B|Second, edited|Reborn/);
 }
 
 // Only the one-use delegation crosses hosts, never Bob's session. Always use a new key.

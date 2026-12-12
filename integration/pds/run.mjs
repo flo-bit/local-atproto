@@ -10,7 +10,7 @@ await using sandbox = await createTerrarium();
 const counts = {};
 let log = [];
 let pages = [];
-async function account(name) {
+async function account(name, writes) {
 	const user = await session(sandbox, name);
 	// Keep the library's atcute v5 client for counting and intercepting requests.
 	const client = new Client({
@@ -18,6 +18,9 @@ async function account(name) {
 			const method = pathname.split('?')[0].replace('/xrpc/', '');
 			counts[method] = (counts[method] ?? 0) + 1;
 			log.push(method);
+			if (writes && /\.(createRecord|putRecord|deleteRecord|applyWrites)$/.test(method)) {
+				writes.push(JSON.parse(init.body).space);
+			}
 			const response = await user.fetch(pathname, init);
 			if (method === 'com.atproto.space.listSpaces' && name.startsWith('many')) {
 				const params = new URL(pathname, user.endpoint).searchParams;
@@ -258,7 +261,10 @@ try {
 			collection: 'com.example.marker'
 		});
 		assert.equal(markerRecords.status, 200);
-		assert.equal(markerRecords.body.records.length, 1);
+		assert.deepEqual(
+			markerRecords.body.records.map((r) => r.cid),
+			[putPublic.data.cid]
+		);
 		const publicRecords = await get('com.atproto.repo.listRecords', {
 			repo: alice.did,
 			collection: NOTE
@@ -270,6 +276,7 @@ try {
 			cid: marker.data.blob.ref.$link
 		});
 		assert.equal(markerBlob.status, 200);
+		assert.deepEqual(markerBlob.bytes, new Uint8Array([1, 2, 3]));
 		const publicBlob = await get('com.atproto.sync.getBlob', {
 			did: alice.did,
 			cid: image.ref.$link
@@ -404,7 +411,8 @@ try {
 	await step(
 		'a public or non-member-list space of the type is refused, never written to',
 		async () => {
-			const user = await account('careful');
+			const writes = [];
+			const user = await account('careful', writes);
 			const create = (skey, policy) =>
 				user.client.post('com.atproto.space.createSpace', {
 					input: { spaceType: SPACE_TYPE, skey, policy },
@@ -444,12 +452,14 @@ try {
 					['public-write', 'error', 'unsafe-space']
 				]
 			);
+			assert.deepEqual(writes, [one.spaceUri('private')]);
 			for (const key of ['public-read', 'public-write', 'personal']) {
 				const records = await user.client.get('com.atproto.space.listRecords', {
 					params: { space: one.spaceUri(key), repo: user.did },
 					as: 'json'
 				});
-				assert.deepEqual(records.ok ? records.data.records : [], [], key);
+				assert.equal(records.status, 200, `${key}: ${records.data.error}`);
+				assert.deepEqual(records.data.records, [], key);
 			}
 			assert.equal(one.getSyncState().pendingCount, 3);
 		}
