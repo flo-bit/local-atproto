@@ -6,6 +6,7 @@ import {
 	storageError,
 	type ConflictCopy,
 	type RepoSnapshot,
+	type SpaceRef,
 	type SpacesErrorInfo,
 	type WriteOptions
 } from './types.js';
@@ -37,6 +38,14 @@ export interface SpaceRow {
 	lastSyncedAt?: number;
 	createdAt: number;
 }
+const discovered = (ref: SpaceRef): SpaceRow => ({
+	...ref,
+	remote: true,
+	create: false,
+	remove: false,
+	attempts: 0,
+	createdAt: Date.now()
+});
 export interface RecordRow {
 	space: string;
 	author: Did;
@@ -105,10 +114,6 @@ export type LocalOperation =
 			/** Throws to refuse replacing protected (invalid) content. */
 			guard?: (previous: RecordRow) => void;
 	  };
-export interface ListedSpace {
-	/** Hex digest of the account's repo in the space. */
-	digest: string;
-}
 /** @internal What the server answered for one sent record. */
 export interface Acknowledgement {
 	sent: RecordRow;
@@ -479,51 +484,39 @@ export class Storage {
 	/**
 	 * Add newly listed spaces. An omission is not proof of deletion; sync checks it separately.
 	 */
-	reconcile(
-		owner: string,
-		listed: ReadonlyMap<string, ListedSpace>,
-		parse: (uri: string) => { authority: Did; key: string } | undefined,
-		acceptRemoteDeletions: boolean
-	): Promise<string[]> {
+	discover(owner: string, refs: SpaceRef[]): Promise<SpaceRow[]> {
 		return this.#tx(['meta', 'spaces'], async (tx) => {
 			await this.#leased(tx, owner);
 			const spaces = tx.objectStore('spaces');
-			const rows = await spaces.getAll();
-			if (
-				!acceptRemoteDeletions &&
-				listed.size === 0 &&
-				rows.filter((row) => row.remote && !row.remove).length >= 2
-			)
-				throw new SpacesError(
-					'remote-missing',
-					'The server lists no spaces of this type, though several were synced before. Nothing was removed here.'
-				);
-			const changed: string[] = [];
-			const local = new Map(rows.map((row) => [row.uri, row]));
-			for (const [uri] of listed) {
-				const row = local.get(uri);
-				if (row?.remote) continue;
+			const rows: SpaceRow[] = [];
+			for (const ref of refs) {
+				const row = await spaces.get(ref.uri);
+				if (row?.remote) {
+					rows.push(row);
+					continue;
+				}
+				let next: SpaceRow;
 				if (row) {
 					// Created here and, meanwhile, on another device: adopt the server's space,
 					// unchecked. A pending local delete of it stays pending.
 					const { digest: _digest, policyCheckedAt: _checked, ...rest } = row;
-					await spaces.put({ ...rest, remote: true, create: false });
-				} else {
-					const parsed = parse(uri);
-					if (!parsed) continue;
-					await spaces.put({
-						uri,
-						...parsed,
-						remote: true,
-						create: false,
-						remove: false,
-						attempts: 0,
-						createdAt: Date.now()
-					});
-				}
-				changed.push(uri);
+					next = { ...rest, remote: true, create: false };
+				} else next = discovered(ref);
+				await spaces.put(next);
+				rows.push(next);
 			}
-			return changed;
+			return rows;
+		});
+	}
+	/** Install a verified direct read only if no local operation won the race. */
+	prefetch(owner: string, ref: SpaceRef, snapshot: RepoSnapshot) {
+		return this.#tx(['meta', 'spaces', 'records', 'conflicts'], async (tx) => {
+			const meta = await this.#leased(tx, owner);
+			if (await tx.objectStore('spaces').get(ref.uri)) return;
+			const now = Date.now();
+			const row = { ...discovered(ref), policyCheckedAt: now, lastSyncedAt: now };
+			await this.#snapshot(tx, meta, row, ref.authority, snapshot);
+			return { ...row, digest: snapshot.digest };
 		});
 	}
 	/**

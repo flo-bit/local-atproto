@@ -167,6 +167,8 @@ export class Spaces {
 	#syncDelay: number;
 	#syncInterval: number;
 	#connection: { remote: Remote; controller: AbortController } | undefined;
+	#priorities: string[] = [];
+	#wakeWorkers: (() => void) | undefined;
 	#running: Promise<void> | undefined;
 	#want: PassKind | undefined;
 	#closed = false;
@@ -244,6 +246,12 @@ export class Spaces {
 	}
 
 	// ---- identity ----
+	/** Prefer these owned keys, in order, at the next free sync slot. [] clears the hint. */
+	prioritize(keys: readonly string[]): void {
+		this.#assertOpen();
+		this.#priorities = [...new Set(keys.map((key) => this.spaceUri(key)))];
+		this.#wakeWorkers?.();
+	}
 	/** `at:space/{did}/{spaceType}/{key}` for a space this account owns. */
 	spaceUri(key: string): string {
 		if (!isRecordKey(key)) throw new SpacesError('invalid-record', 'Not a valid space key.');
@@ -889,28 +897,15 @@ export class Spaces {
 			active();
 			this.#setStatus('syncing');
 
-			let listed: Map<string, { digest: string }> | undefined;
-			if (kind === 'full') {
-				const listing = await remote.listSpaces(signal);
-				listed = listing;
-				active();
-				const added = await this.#storage.reconcile(
-					owner,
-					listing,
-					(uri) => {
-						const parsed = parseSpaceUri(uri);
-						return parsed && { authority: parsed.authority, key: parsed.key };
-					},
-					options.acceptRemoteDeletions ?? false
-				);
-				for (const uri of added) this.#note(uri);
-			}
+			const listed = kind === 'full' ? new Map<string, { digest: string }>() : undefined;
 			const [rows, counts] = await Promise.all([
 				this.#storage.spaces(),
 				this.#storage.pendingCounts()
 			]);
 			const now = Date.now();
-			const jobs = rows.filter((row) => {
+			const local = new Map(rows.map((row) => [row.uri, row]));
+			const jobs = new Map<string, SpaceRow>();
+			const enqueue = (row: SpaceRow) => {
 				const digest = listed?.get(row.uri)?.digest;
 				const work =
 					row.create ||
@@ -925,14 +920,127 @@ export class Spaces {
 							// record that needed an upload was deleted): a space in sync clears it.
 							!!row.error));
 				// A space that keeps failing waits its turn, unless the user asked.
-				return work && (explicit || !row.retryAt || row.retryAt <= now);
-			});
+				if (work && (explicit || !row.retryAt || row.retryAt <= now)) jobs.set(row.uri, row);
+			};
 
-			let fatal: SpacesError | undefined,
-				next = 0;
+			// The producer and four workers share one notification. A worker claims a job
+			// synchronously; changing the preference never restarts work already claimed.
+			let wake!: () => void;
+			const wait = () =>
+				new Promise<void>((resolve) => {
+					wake = resolve;
+				});
+			let changed = wait();
+			const notify = () => {
+				wake();
+				changed = wait();
+			};
+			this.#wakeWorkers = notify;
+			let listing = !!listed,
+				done = false;
+			const probing = new Set<string>(),
+				tried = new Set<string>();
+			const discover = async (uris: string[]) => {
+				const unknown = uris.filter((uri) => !local.get(uri)?.remote);
+				if (unknown.length) {
+					for (const row of await this.#storage.discover(
+						owner,
+						unknown.map((uri) => this.#resolve(uri))
+					)) {
+						local.set(row.uri, row);
+						this.#note(row.uri);
+					}
+				}
+				for (const uri of uris) {
+					const row = local.get(uri)!;
+					// Defer pending writes and deletes (which can shift a cursor) until pagination ends.
+					if (!row.remove && !counts.has(uri)) enqueue(row);
+				}
+				notify();
+			};
+			const produce = async () => {
+				if (listed) {
+					for await (const page of remote.listSpaces(signal)) {
+						active();
+						const ready: string[] = [];
+						for (const [uri, view] of page) {
+							if (listed.has(uri))
+								throw new SpacesError('invalid-snapshot', 'Duplicate space in listing.');
+							listed.set(uri, view);
+							if (!probing.has(uri)) ready.push(uri);
+						}
+						await discover(ready);
+					}
+					listing = false;
+					while (probing.size) {
+						active();
+						await changed;
+					}
+					active();
+					if (
+						!options.acceptRemoteDeletions &&
+						!listed.size &&
+						[...local.values()].filter((row) => row.remote && !row.remove).length >= 2
+					)
+						throw new SpacesError(
+							'remote-missing',
+							'The server lists no spaces of this type, though several were synced before. Nothing was removed here.'
+						);
+				}
+				for (const row of local.values()) {
+					if (!listed?.has(row.uri) || row.remove || counts.has(row.uri)) enqueue(row);
+				}
+				done = true;
+				notify();
+			};
+			// Only speculate for uncached keys. A probe reserves its URI across page arrival.
+			// Missing/unsafe hints create no rows; listed spaces still get normal error handling.
+			const probe = async (uri: string) => {
+				tried.add(uri);
+				probing.add(uri);
+				try {
+					await remote.checkPolicy(uri, signal);
+					const digest = (await remote.latestDigest(uri, signal)) ?? EMPTY_DIGEST;
+					const snapshot =
+						digest === EMPTY_DIGEST ? { digest, records: [] } : await remote.getRepo(uri, signal);
+					if (snapshot.digest === digest) {
+						active();
+						const row = await this.#storage.prefetch(owner, this.#resolve(uri), snapshot);
+						if (row) {
+							local.set(uri, row);
+							this.#note(uri);
+						}
+					}
+				} catch (cause) {
+					if (DATASET_ERRORS.has(toError(cause).code) || signal.aborted) throw cause;
+				}
+				if (listed?.has(uri)) await discover([uri]);
+				probing.delete(uri);
+				notify();
+			};
 			const worker = async () => {
-				while (!fatal && next < jobs.length) {
-					const row = jobs[next++]!;
+				while (true) {
+					active();
+					const preferred = this.#priorities.find(
+						(uri) =>
+							jobs.has(uri) ||
+							(listing &&
+								tried.size < CONCURRENCY &&
+								!tried.has(uri) &&
+								!local.has(uri) &&
+								!listed?.has(uri))
+					);
+					if (preferred && !jobs.has(preferred)) {
+						await probe(preferred);
+						continue;
+					}
+					const row = preferred ? jobs.get(preferred) : jobs.values().next().value;
+					if (!row) {
+						if (done) return;
+						await changed;
+						continue;
+					}
+					jobs.delete(row.uri);
 					try {
 						active();
 						await this.#syncSpace(row, listed, owner, remote, signal);
@@ -943,8 +1051,7 @@ export class Spaces {
 						// The upload limit concerns only records with new blobs: the pass goes on.
 						const uploads = error instanceof BlobRateLimited;
 						if ((DATASET_ERRORS.has(error.code) && !uploads) || signal.aborted) {
-							fatal ??= error;
-							return;
+							throw error;
 						}
 						// Confirm a disappearance in a full pass.
 						if (error.code === 'space-missing' && kind === 'push') this.#want = 'full';
@@ -963,8 +1070,17 @@ export class Spaces {
 					this.#note(row.uri);
 				}
 			};
-			await Promise.all(Array.from({ length: Math.min(CONCURRENCY, jobs.length) }, worker));
-			if (fatal) throw fatal;
+			const tasks = [produce(), ...Array.from({ length: CONCURRENCY }, worker)];
+			try {
+				await Promise.all(tasks);
+			} catch (error) {
+				pass.abort();
+				notify();
+				await Promise.allSettled(tasks);
+				throw error;
+			} finally {
+				this.#wakeWorkers = undefined;
+			}
 			active();
 			await this.#storage.completed(owner, kind === 'full');
 			this.#failures = 0;

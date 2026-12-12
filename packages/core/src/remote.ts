@@ -197,8 +197,7 @@ export function createRemote(auth: SpacesAuth, spaceType: Nsid) {
 	return {
 		did,
 		/** Every space of this type the account is the authority of, with its repo digest. */
-		async listSpaces(signal: AbortSignal): Promise<Map<string, ListedSpace>> {
-			const spaces = new Map<string, ListedSpace>();
+		async *listSpaces(signal: AbortSignal): AsyncGenerator<Map<string, ListedSpace>> {
 			const seen = new Set<string>();
 			let cursor: string | undefined;
 			do {
@@ -208,19 +207,23 @@ export function createRemote(auth: SpacesAuth, spaceType: Nsid) {
 					signal
 				);
 				if (!Array.isArray(page.spaces)) invalid('Malformed space listing.');
+				const spaces = new Map<string, ListedSpace>();
 				for (const item of page.spaces as unknown[]) {
 					const view = object(item);
 					const parsed = typeof view.space === 'string' ? parseSpaceUri(view.space) : undefined;
 					if (!parsed || parsed.authority !== did || parsed.spaceType !== spaceType)
 						invalid('The server listed a space that was not asked for.');
+					if (spaces.has(view.space as string)) invalid('Duplicate space in listing.');
 					spaces.set(view.space as string, {
 						// No commit data: the account has not written to its repo in the space.
 						digest: view.data === undefined ? EMPTY_DIGEST : commitDigest(view.data)
 					});
 				}
+				if (page.cursor !== undefined && (typeof page.cursor !== 'string' || !page.cursor))
+					invalid('Malformed space listing cursor.');
 				cursor = nextCursor(page.cursor, seen);
+				yield spaces;
 			} while (cursor);
-			return spaces;
 		},
 		/**
 		 * Returns `false` when a space with this key already exists. Such a space is not known
