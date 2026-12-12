@@ -360,25 +360,35 @@ Owner sync and experimental shared sessions are separate. Joining is explicit an
 
 For small, append-only collections in a **private memberspace with `publishPolicy: true`**. This publishes the policy **inside** the Space, not in the public repo. The owner API's default unpublished policy is unchanged and is not sufficient. Create a separate Space deliberately, for example with `createSpace(session, { spaceType, skey, policy: { $type: 'com.atproto.memberspace.policy', publishPolicy: true } })` and `putSpaceMember(session, space, bobDid, { read: true, write: true })` from `@atmo-dev/contrail-spaces/consumer` 0.5.0. Pass the resulting full URI privately; a URI grants nothing. Do not mix owner edits or deletes with the shared append-only collection.
 
+For a shared-only app use the focused entry. It opens the same IndexedDB cache without starting owner timers, scanning owner records or importing owner sync, blob transfers or the reference STAR reader. It accepts `@atcute/lexicons` 2.1.1 and 3.0.0 record schemas (no npm alias). Key and record validation remain strict. The owner API still targets lexicons 2.
+
 ```ts
-import { openSpaces } from '@atmo-dev/local-atproto';
+import { openSharedSpace, forgetSharedSpace } from '@atmo-dev/local-atproto/shared';
 import { ComExampleNote } from './lexicons';
 
 // agent is the active viewer's OAuth agent, authenticated only to their own PDS.
 const session = { did: agent.sub, handle: agent.handle.bind(agent) };
-const data = await openSpaces({ did: agent.sub, spaceType: 'com.example.page' });
-const shared = await data.joinSpace(uri, { experimental: true, schema: ComExampleNote.mainSchema });
+const shared = await openSharedSpace({
+	did: agent.sub,
+	spaceType: 'com.example.page',
+	uri,
+	experimental: true,
+	schema: ComExampleNote.mainSchema
+});
 await shared.sync({ session }); // initial authorization and verified reads
 await shared.append({ title: 'Tea', text: 'Bring the kettle' }); // also works offline
 await shared.sync({ session }); // on reconnect or refresh, not a background timer
 const { status, entries } = await shared.view(); // local; each has author, collection, rkey, value, pending, cid?
-const authors = await data.writers(uri); // cached authors with verified entries, not members
-await data.close(); // closes its shared handles too, retaining pending work
+shared.close(); // on teardown or sign-out; retains pending work
 ```
+
+Already using the root API? Keep `await data.joinSpace(uri, { experimental: true, schema })` and `await data.writers(uri)` (cached authors with verified entries, not members). `data.close()` closes its own handles, not standalone ones. Do not mix up sign-out with erasure.
+
+After an owner confirms removal through another integration, `await forgetSharedSpace({ did: removedViewer, spaceType, uri })` erases that viewer's **current** local copy and drafts, even without an open handle. Use the full URI. This never joins a Space, creates a missing database, upgrades v1, touches owner records or contacts the server. It validates existing owner metadata and notifies other handles. It does not erase another device. For a button on an open handle prefer `shared.forget()`; a stale handle cannot delete a newer generation.
 
 - **Permissions:** in addition to `atproto`, request `formatSpacePermissionScope({ type: spaceType, collections: [collection], actions: ['read', 'create'] })` from the consumer package. Its default `authority=*` accommodates other authorities; narrow it when known. Only the owner managing the Space needs the corresponding `manage` grants. Do not replace `spaceScopes()` for owner sync. The active viewer's own session handles delegation and creates. Optional `sync({ session, fetch })` takes an anonymous fetch for identity and signed reads, never a bearer-authenticated client.
 - **Lifecycle:** `joinSpace` opens just the cache and does not request membership. `view()` returns `new` (no entries) until the first successful sync, `active` (including offline reopen) or `blocked` (empty). `append()` needs active status, generates a TID and queues only the viewer's own record. Call `sync` on open, reconnect and refresh; handle its rejected promises. `shared.subscribe(listener)` returns an unsubscribe function. On invalidation, immediately clear rendered entries and discard older outstanding UI reads before calling `view()` again. A purged or closed handle rejects with `closed`. Use `shared.close()` on teardown and `data.close()` on account switch/sign-out. Owner stores and sync status do not include shared sessions. `eraseSpaces` includes them; `shared.forget()` deletes just this viewer's local copy and unsent entries for this URI, in every tab, not server data.
-- **Access:** a new Groups reader gets fresh authorization and MAC/CID-checks the authority's published policy before replay, repeated per create. A fresh authority `SpaceDeleted` or `AccountNotAuthorized` purges automatically (`access-lost`). An acknowledged owner deletion also purges that owner's shared copy. An owner-side `members().remove()` or loss of read via `put()` also purges affected same-origin shared copies where IndexedDB database enumeration is available. If another trusted integration confirms removal, call `forget()` directly. Rejoin with a new handle. `SpaceNotFound` can mean missing **or** denied; this and an unverifiable private policy quarantine the copy across tabs (`access-unconfirmed`), not deletion. Retry; if drafts were quarantined, even after regrant they need explicit `sync({ session, resumePending: true })` after user confirmation or `forget()` to start fresh. Network or login failures and write-only refusal retain pending data. A read-preserving downgrade does not erase the cache. A disconnected device cannot detect removal; the server can change policy between a check and a write. In-flight requests cannot be recalled.
+- **Access:** a new Groups reader gets fresh authorization and MAC/CID-checks the authority's published policy before replay, repeated per create. A fresh authority `SpaceDeleted` or `AccountNotAuthorized` purges automatically (`access-lost`). An acknowledged owner deletion also purges that owner's shared copy. An owner-side `members().remove()` or loss of read via `put()` also purges affected same-origin shared copies where IndexedDB database enumeration is available. If another trusted integration confirms removal, use the scoped erase described above. Rejoin with a new handle. `SpaceNotFound` can mean missing **or** denied; this and an unverifiable private policy quarantine the copy across tabs (`access-unconfirmed`), not deletion. Retry; if drafts were quarantined, even after regrant they need explicit `sync({ session, resumePending: true })` after user confirmation or `forget()` to start fresh. Network or login failures and write-only refusal retain pending data. A read-preserving downgrade does not erase the cache. A disconnected device cannot detect removal; the server can change policy between a check and a write. In-flight requests cannot be recalled.
 - **Verification and bounds:** the lazy adapter uses Groups 0.6.0 and `/space`, not public repositories. Writer/record lists are discovery hints, not proof of completeness or access. Each candidate gets a separate MAC-verified read matching its listed CID; only schema-valid entries are shown. A cut-off listing or mismatched read aborts the merge. Missing authors or entries do not delete cached data. A create is acknowledged only by matching verified read-back, so a dropped reply can be retried under the same key without overwriting. Conflicting content rejects with `conflict` and preserves the local copy. Concurrent sync may return `busy`; retry. No edits, delete reconciliation, CRDT, member blobs, credential persistence or automatic retries.
 - **Storage:** IndexedDB v2 adds a separate store to the viewer/type database without replacing v1 data. Close old builds before upgrading; old versions cannot open the upgraded database. One collection per full URI (including authority), up to 8 writers, 100 records per writer, 16 KiB CBOR per record, no blobs. Each refresh scans the collection; entries sort by key then author. Browser BroadcastChannel required. Caches and drafts are plaintext, not a membership proof or a backup. See [the two-PDS integration](integration/pds/README.md).
 
@@ -489,5 +499,7 @@ pds.requests; // { 'com.atproto.space.listSpaces': 1, ... }
 ```
 
 It has no OAuth, no scope checks and no lexicons. It is test tooling, not a development server.
+
+For shared UI tests, `createSharedFixture({ authority: 'did:web:alice.invalid', spaceType })` from `@atmo-dev/local-atproto/shared/testing` returns a random `uri` and `sync(viewerDid)`. Open a handle normally with that URI, then call **fixture** `sync` instead of network `sync` to simulate access and exchange queued records in memory. Only `did:web:name.invalid` actors are accepted. It uses real local storage, schema validation and invalidation but does **not** exercise OAuth, access policy, crypto, CIDs or network behavior. It cannot target a chosen URI. Use sample text only, forget each synthetic copy when finished, and don't ship test code in your sign-in entry.
 
 What the test suites cover and what has been verified against real servers: [docs/development.md](./docs/development.md).

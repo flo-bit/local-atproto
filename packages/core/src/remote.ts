@@ -1,7 +1,8 @@
 import type {} from '@atcute/atproto';
 import type { Client, FailedClientResponse } from '@atcute/client';
 import type { Did, Nsid } from '@atcute/lexicons';
-import { isCid, isDid, isNsid, isRecordKey } from '@atcute/lexicons/syntax';
+import { isCid, isDid } from '@atcute/lexicons/syntax';
+import { parseSpaceUri, spaceUri } from './space-uri.js';
 import { encode } from '@atproto/lex-cbor';
 import { cidForCbor, parseCid, type LexValue } from '@atproto/lex-data';
 import { jsonToLex, lexToJson, parseLexBytes } from '@atproto/lex-json';
@@ -39,19 +40,7 @@ export function digestOf(records: Iterable<{ collection: Nsid; rkey: string; cid
 /** A repo with no records, or one that was never written. */
 export const EMPTY_DIGEST = digestOf([]);
 
-export const spaceUri = (authority: Did, spaceType: Nsid, key: string) =>
-	`at:space/${authority}/${spaceType}/${key}`;
-export function parseSpaceUri(
-	uri: string
-): { authority: Did; spaceType: Nsid; key: string } | undefined {
-	if (!uri.startsWith('at:space/')) return undefined;
-	const parts = uri.slice('at:space/'.length).split('/');
-	if (parts.length !== 3) return undefined;
-	const [authority, spaceType, key] = parts as [string, string, string];
-	return isDid(authority) && isNsid(spaceType) && isRecordKey(key)
-		? { authority, spaceType, key }
-		: undefined;
-}
+export { parseSpaceUri, spaceUri };
 
 function invalid(message: string): never {
 	throw new SpacesError('invalid-snapshot', message);

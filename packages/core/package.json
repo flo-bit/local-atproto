@@ -31,6 +31,14 @@
 			"types": "./dist/index.d.mts",
 			"default": "./dist/index.mjs"
 		},
+		"./shared": {
+			"types": "./dist/shared.d.mts",
+			"default": "./dist/shared.mjs"
+		},
+		"./shared/testing": {
+			"types": "./dist/shared-testing.d.mts",
+			"default": "./dist/shared-testing.mjs"
+		},
 		"./testing": {
 			"types": "./dist/testing.d.mts",
 			"default": "./dist/testing.mjs"

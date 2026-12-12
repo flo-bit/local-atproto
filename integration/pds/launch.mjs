@@ -4,8 +4,11 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const [, , engine, suite = 'run'] = process.argv;
-if (!['cirrus', 'reference'].includes(engine) || !['run', 'grants', 'shared'].includes(suite))
-	throw new Error('Expected cirrus|reference [grants|shared]');
+if (
+	!['cirrus', 'reference'].includes(engine) ||
+	!['run', 'grants', 'shared', 'shared-browser'].includes(suite)
+)
+	throw new Error('Expected cirrus|reference [grants|shared|shared-browser]');
 
 // Resolve the installed browser before isolating HOME. Do not inherit credentials,
 // proxy settings, Node preloads, or a persistent sandbox directory.
@@ -20,7 +23,10 @@ try {
 		[
 			'--import',
 			join(import.meta.dirname, 'loopback.mjs'),
-			join(import.meta.dirname, `${suite}.mjs`)
+			join(
+				import.meta.dirname,
+				suite === 'shared-browser' ? 'sandbox/shared-browser.mjs' : `${suite}.mjs`
+			)
 		],
 		{
 			cwd: dir,

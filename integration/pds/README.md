@@ -17,8 +17,9 @@ pnpm test:reference         # 21 cases, shared reference PDS
 pnpm --dir sandbox exec playwright-core install chromium --only-shell
 pnpm test:grants            # 4 browser consent cases, Cirrus
 pnpm test:grants:reference  # 4 browser consent cases, reference
-pnpm test:shared            # two Cirrus hosts, two browser grants, shared sessions
-pnpm test:all               # all five commands in sequence
+pnpm test:shared            # two Cirrus hosts, browser grants, Node shared sessions
+pnpm test:shared:browser    # Vite build, real Chromium OAuth and IndexedDB on two hosts
+pnpm test:all               # all six commands in sequence
 ```
 
 Run serially: Cirrus starts one workerd PDS per account. The separate browser runs keep Chromium out of the 500-space process. On macOS and Linux the launcher uses the normal Playwright cache; set `PLAYWRIGHT_BROWSERS_PATH` to an absolute cache path for a custom installation.
@@ -35,7 +36,11 @@ Run serially: Cirrus starts one workerd PDS per account. The separate browser ru
 
 `shared.mjs` imports the built core package. Two synthetic users on **different Cirrus PDSes on one network** each complete local Chromium consent. The OAuth client and shared sessions run in Node with fake IndexedDB; this is not browser-to-PDS CORS evidence. `@atmo-dev/contrail-spaces/consumer` 0.5.0 formats the exact named grants and manages the test Space. Alice requests read/create and management, Bob read/create without management. The SDK's per-record MAC and CID checks, viewer delegation, authority exchange and private writes are real. No shared server or live accounts.
 
-Assertions cover denial before grant, verified reads both ways, a dropped create reply (injected after a successful write), offline appends/reopen without requests, convergence, each PDS's own private keys and no entries in public listings. After removal Bob's PDS still issues delegation, but Alice's authority rejects fresh authorization with `404 SpaceNotFound`. Both handles hide cached data; no queued create is sent. Explicit local erasure and regrant start fresh. Cirrus may not re-list Bob as a writer until his next create; both authors then converge again without the stale draft. An actual Space deletion yields `400 SpaceDeleted` and automatic scoped purge. This does not establish immediate revocation of existing credentials, normal DNS/TLS, or shared sync on reference.
+Assertions cover denial before grant, verified reads both ways, a dropped create reply (injected after a successful write), offline appends/reopen without requests, convergence, each PDS's own private keys and no entries in public listings. After removal Bob's PDS still issues delegation, but Alice's authority rejects fresh authorization with `404 SpaceNotFound`. Both handles hide cached data; no queued create is sent. Explicit local erasure and regrant start fresh. Cirrus may not re-list Bob as a writer until his next create; both authors then converge again without the stale draft. An actual Space deletion yields `400 SpaceDeleted` and automatic scoped purge. Real successful authorization and list responses are also paused across purge/rejoin. The obsolete pass must report `closed` (even when Groups wraps the guard), preserve the new view and send nothing.
+
+`sandbox/shared-browser.mjs` builds `shared-client.mjs` in memory with Vite, using the built package's `/shared` export, lexicons 3, Contrail's consumer and `@atcute/oauth-browser-client` 6. The test rejects owner sync markers or 60,000+ gzip JS bytes (all chunks; this is a small test client, not the full notebook UI). Two Chromium contexts complete password, consent and DPoP exchange in the browser, checking the exact audience, DID and scopes. Only Alice has management, including delete. Both author entries. Bob reopens the notebook with Chromium offline in a loaded shell with no requests. The two profiles converge on four verified entries, two per author, while public listings remain empty. A second Bob tab observes a pending entry and invalidation on denial. Regrant alone must not send; explicit `resumePending` sends once. A second denial exercises erase/rejoin, then Alice deletes the Space. The test checks exact authority errors, fresh storage, no stale sends and no public POSTs.
+
+Neither run establishes immediate revocation of existing credentials, normal DNS/TLS or production CORS, cold offline startup, or shared sync on reference.
 
 ## Isolation and dependencies
 

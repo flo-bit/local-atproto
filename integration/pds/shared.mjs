@@ -43,7 +43,8 @@ async function device(name) {
 		})
 	];
 	const { handler } = await consent(net, user, scopes, resources);
-	let dropNextCreate = false;
+	let dropNextCreate = false,
+		hold;
 	const auth = {
 		did,
 		async handle(path, init) {
@@ -63,7 +64,14 @@ async function device(name) {
 			assert.equal(init.redirect, 'error');
 			assert.equal(init.cache, 'no-store');
 			assert(!new Headers(init.headers).get('authorization')?.startsWith('Bearer '));
-			return record(url, await net.fetch(new Request(url, init)));
+			const response = await record(url, await net.fetch(new Request(url, init)));
+			if (hold && response.ok && new URL(url).pathname.endsWith('.' + hold.method)) {
+				const gate = hold;
+				hold = undefined;
+				gate.started.resolve();
+				await gate.release.promise;
+			}
+			return response;
 		}
 	};
 	async function open(space) {
@@ -77,6 +85,10 @@ async function device(name) {
 		endpoint,
 		auth,
 		open,
+		pause(method) {
+			hold = { method, started: Promise.withResolvers(), release: Promise.withResolvers() };
+			return hold;
+		},
 		dropReply: () => {
 			dropNextCreate = true;
 		}
@@ -162,6 +174,34 @@ try {
 		assert.deepEqual((await res.json()).records, []);
 	}
 	console.log('ok separate private repositories and empty public listings');
+	// Groups can wrap a failed generation guard inside a network error. Exercise the
+	// actual SDK between successful HTTP responses, not just its mocked methods.
+	for (const method of ['authorizeSpaceSync', 'listRecords']) {
+		if (method === 'authorizeSpaceSync') await bob.shared.append(note('obsolete'));
+		const start = requests.length;
+		const gate = b.pause(method);
+		const late = bob.sync();
+		try {
+			await Promise.race([
+				gate.started.promise,
+				late.then(() => assert.fail('Missing delayed response'))
+			]);
+			const second = await b.open(space);
+			await second.shared.forget();
+			bob = await b.open(space);
+			await bob.sync();
+		} finally {
+			gate.release.resolve();
+		}
+		await assert.rejects(late, { code: 'closed' });
+		assert.deepEqual((await bob.shared.view()).entries, all);
+		assert(
+			!requests
+				.slice(start)
+				.some((e) => ['createRecord', 'putRecord', 'applyWrites'].includes(e[1]))
+		);
+	}
+	console.log('ok late authorization and list report closed after purge/rejoin, no stale writes');
 	await bob.shared.append(note('queued'));
 	const otherTab = await b.open(space);
 	await removeSpaceMember(a.auth, space, b.did);

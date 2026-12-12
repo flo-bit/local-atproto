@@ -11,7 +11,8 @@
 		"test:grants": "node launch.mjs cirrus grants",
 		"test:grants:reference": "node launch.mjs reference grants",
 		"test:shared": "node launch.mjs cirrus shared",
-		"test:all": "pnpm test && pnpm test:reference && pnpm test:grants && pnpm test:grants:reference && pnpm test:shared"
+		"test:shared:browser": "node launch.mjs cirrus shared-browser",
+		"test:all": "pnpm test && pnpm test:reference && pnpm test:grants && pnpm test:grants:reference && pnpm test:shared && pnpm test:shared:browser"
 	},
 	"dependencies": {
 		"@atcute/client": "5.1.2",

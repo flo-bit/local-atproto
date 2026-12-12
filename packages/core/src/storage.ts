@@ -130,6 +130,19 @@ export const databaseName = ({ did, spaceType }: Identity) =>
 export const sharedChannel = (name: string, uri: string) =>
 	new BroadcastChannel(JSON.stringify([name, 'shared', uri]));
 
+function checkOwner(owner: Meta | undefined, identity: Identity) {
+	if (
+		!owner ||
+		owner.did !== identity.did ||
+		owner.spaceType !== identity.spaceType ||
+		owner.version !== 1
+	)
+		throw new SpacesError(
+			'unsafe-space',
+			'The local database has missing or mismatched owner metadata.'
+		);
+}
+
 export async function purgeShared(db: IDBPDatabase<Schema>, uri: string) {
 	await db.delete('shared', uri);
 	if (typeof BroadcastChannel !== 'undefined') {
@@ -139,29 +152,41 @@ export async function purgeShared(db: IDBPDatabase<Schema>, uri: string) {
 	}
 }
 
-/** A successful owner-side member removal is also a confirmed revocation on this
- * device. Never read the member's content or touch their owner records. */
+/** Never create or upgrade another account's DB, even if an erase races the lookup. */
+export async function purgeExisting(identity: Identity, uri: string) {
+	let absent = false;
+	try {
+		const name = databaseName(identity);
+		const db = await openDB<Schema>(name, undefined, {
+			upgrade(_db, old, _next, tx) {
+				absent = old === 0;
+				void tx.done.catch(() => {}); // idb rejects both the opening request and the upgrade
+				tx.abort();
+			}
+		});
+		try {
+			if (db.version === 1) return;
+			if (db.version !== 2) throw new SpacesError('unsupported', 'Unexpected dataset version.');
+			checkOwner(await db.get('meta', 'owner'), identity);
+			await purgeShared(db, uri);
+		} finally {
+			db.close();
+		}
+	} catch (error) {
+		if (absent && error instanceof Error && error.name === 'AbortError') return;
+		throw storageError(error);
+	}
+}
+
+/** A successful owner-side member removal is also a confirmed revocation on this device. */
 export async function purgeSharedCopies(spaceType: Nsid, uri: string, viewers: readonly Did[]) {
 	if (!viewers.length || !indexedDB.databases) return;
-	const names = new Set(viewers.map((did) => databaseName({ did, spaceType })));
 	try {
-		for (const { name, version } of await indexedDB.databases()) {
-			if (!name || !names.has(name) || version !== 2) continue;
-			const db = await openDB<Schema>(name, undefined, {
-				// An erase raced the enumeration. Never create or upgrade another account's DB.
-				upgrade(_db, _old, _next, tx) {
-					tx.abort();
-				}
-			}).catch((error) => {
-				if (error.name !== 'AbortError') throw error;
-			});
-			if (!db) continue;
-			try {
-				if (db.version !== 2) continue;
-				await purgeShared(db, uri);
-			} finally {
-				db.close();
-			}
+		const names = new Set(
+			(await indexedDB.databases()).filter((db) => db.version === 2).map((db) => db.name)
+		);
+		for (const did of new Set(viewers)) {
+			if (names.has(databaseName({ did, spaceType }))) await purgeExisting({ did, spaceType }, uri);
 		}
 	} catch (error) {
 		throw storageError(error);
@@ -176,12 +201,14 @@ const hasSent = (row: RecordRow) => row.sent !== undefined;
 /** The row without the bookkeeping of an answered request. */
 const answered = ({ sent: _sent, ...row }: RecordRow): RecordRow => row;
 
-export class Storage {
-	private constructor(
+/** Schema, identity and the shared store only. /shared never starts the owner outbox. */
+export class SharedStorage {
+	constructor(
 		readonly db: IDBPDatabase<Schema>,
 		readonly identity: Identity
 	) {}
-	static async open(
+	static async open<T extends SharedStorage>(
+		this: new (db: IDBPDatabase<Schema>, identity: Identity) => T,
 		identity: Identity,
 		lifecycle: (type: 'storage-blocked' | 'storage-closed') => void
 	) {
@@ -190,7 +217,7 @@ export class Storage {
 				'storage-error',
 				'IndexedDB is unavailable. Open spaces in the browser.'
 			);
-		let storage: Storage | undefined;
+		let storage: T | undefined;
 		try {
 			const db = await openDB<Schema>(databaseName(identity), 2, {
 				upgrade(db, old, _new, tx) {
@@ -218,18 +245,8 @@ export class Storage {
 				},
 				terminated: () => lifecycle('storage-closed')
 			});
-			storage = new Storage(db, identity);
-			const owner = await db.get('meta', 'owner');
-			if (
-				!owner ||
-				owner.did !== identity.did ||
-				owner.spaceType !== identity.spaceType ||
-				owner.version !== 1
-			)
-				throw new SpacesError(
-					'unsafe-space',
-					'The local database has missing or mismatched owner metadata.'
-				);
+			storage = new this(db, identity);
+			checkOwner(await db.get('meta', 'owner'), identity);
 			return storage;
 		} catch (error) {
 			storage?.close();
@@ -239,7 +256,7 @@ export class Storage {
 	close() {
 		this.db.close();
 	}
-	async #tx<T>(stores: Store[], run: (tx: Tx) => Promise<T>): Promise<T> {
+	protected async tx<T>(stores: Store[], run: (tx: Tx) => Promise<T>): Promise<T> {
 		let tx: Tx | undefined;
 		try {
 			tx = this.db.transaction(stores, 'readwrite');
@@ -256,7 +273,7 @@ export class Storage {
 			throw storageError(error);
 		}
 	}
-	async #read<T>(run: () => Promise<T>): Promise<T> {
+	protected async read<T>(run: () => Promise<T>): Promise<T> {
 		try {
 			return await run();
 		} catch (error) {
@@ -266,8 +283,8 @@ export class Storage {
 
 	/** The generation check and the write (including a purge) must serialize across tabs. */
 	shared(uri: string, change?: (row?: SharedRow) => SharedRow | undefined) {
-		if (!change) return this.#read(() => this.db.get('shared', uri));
-		return this.#tx(['shared'], async (tx) => {
+		if (!change) return this.read(() => this.db.get('shared', uri));
+		return this.tx(['shared'], async (tx) => {
 			const store = tx.objectStore('shared');
 			const next = change(await store.get(uri));
 			if (next) await store.put(next, uri);
@@ -275,35 +292,37 @@ export class Storage {
 			return next;
 		});
 	}
+}
 
+export class Storage extends SharedStorage {
 	// ---- reads ----
 	meta() {
-		return this.#read(async () => (await this.db.get('meta', 'owner'))!);
+		return this.read(async () => (await this.db.get('meta', 'owner'))!);
 	}
 	space(uri: string) {
-		return this.#read(() => this.db.get('spaces', uri));
+		return this.read(() => this.db.get('spaces', uri));
 	}
 	spaces() {
-		return this.#read(() => this.db.getAll('spaces'));
+		return this.read(() => this.db.getAll('spaces'));
 	}
 	record(space: string, author: Did, collection: Nsid, rkey: string) {
-		return this.#read(() => this.db.get('records', [space, author, collection, rkey]));
+		return this.read(() => this.db.get('records', [space, author, collection, rkey]));
 	}
 	recordsByCollection(collection: Nsid) {
-		return this.#read(() => this.db.getAllFromIndex('records', 'collection', collection));
+		return this.read(() => this.db.getAllFromIndex('records', 'collection', collection));
 	}
 	recordsBySpace(space: string) {
-		return this.#read(() => this.db.getAllFromIndex('records', 'space', space));
+		return this.read(() => this.db.getAllFromIndex('records', 'space', space));
 	}
 	pending(space?: string) {
 		// A pass visits each space twice. Never clone the entire dataset's outbox per visit.
 		if (space !== undefined)
 			return this.recordsBySpace(space).then((rows) => rows.filter((row) => row.dirty));
-		return this.#read(() => this.db.getAllFromIndex('records', 'dirty', 1));
+		return this.read(() => this.db.getAllFromIndex('records', 'dirty', 1));
 	}
 	/** Space URI → number of pending record writes. One index read. */
 	pendingCounts() {
-		return this.#read(async () => {
+		return this.read(async () => {
 			const counts = new Map<string, number>();
 			for (const key of await this.db.getAllKeysFromIndex('records', 'dirty', 1))
 				counts.set(key[0], (counts.get(key[0]) ?? 0) + 1);
@@ -311,21 +330,21 @@ export class Storage {
 		});
 	}
 	conflicts(space?: string) {
-		return this.#read(() =>
+		return this.read(() =>
 			space ? this.db.getAllFromIndex('conflicts', 'space', space) : this.db.getAll('conflicts')
 		);
 	}
 	conflictCount() {
-		return this.#read(() => this.db.count('conflicts'));
+		return this.read(() => this.db.count('conflicts'));
 	}
 	blob(cid: string) {
-		return this.#read(() => this.db.get('blobs', cid));
+		return this.read(() => this.db.get('blobs', cid));
 	}
 
 	// ---- local writes ----
 	/** Every operation commits, or none does. Returns the written rows and the touched space URIs. */
 	apply(operations: readonly LocalOperation[]) {
-		return this.#tx(['meta', 'spaces', 'records', 'conflicts'], async (tx) => {
+		return this.tx(['meta', 'spaces', 'records', 'conflicts'], async (tx) => {
 			const meta = (await tx.objectStore('meta').get('owner'))!;
 			const spaces = tx.objectStore('spaces'),
 				records = tx.objectStore('records');
@@ -431,7 +450,7 @@ export class Storage {
 		});
 	}
 	resolveConflict(id: string) {
-		return this.#tx(['conflicts'], async (tx) => {
+		return this.tx(['conflicts'], async (tx) => {
 			const copy = await tx.objectStore('conflicts').get(id);
 			if (copy) await tx.objectStore('conflicts').delete(id);
 			return copy;
@@ -439,7 +458,7 @@ export class Storage {
 	}
 	async putBlob(cid: string, blob: Blob, remote: boolean) {
 		const bytes = await blob.arrayBuffer();
-		return this.#tx(['blobs'], async (tx) => {
+		return this.tx(['blobs'], async (tx) => {
 			const store = tx.objectStore('blobs'),
 				existing = await store.get(cid);
 			if (existing) {
@@ -455,7 +474,7 @@ export class Storage {
 	}
 	/** Drop cached bytes nothing refers to. `keep` receives every stored record and conflict value. */
 	pruneBlobs(referenced: (value: unknown) => string[], olderThan: number) {
-		return this.#tx(['records', 'conflicts', 'blobs'], async (tx) => {
+		return this.tx(['records', 'conflicts', 'blobs'], async (tx) => {
 			const keep = new Set<string>();
 			for (const row of await tx.objectStore('records').getAll())
 				for (const cid of referenced(row.value)) keep.add(cid);
@@ -478,7 +497,7 @@ export class Storage {
 	// ---- sync lease ----
 	/** `takeOver`: the caller knows the current holder is gone (it holds the dataset's Web Lock). */
 	lease(owner: string, release = false, renew = false, takeOver = false): Promise<boolean> {
-		return this.#tx(['meta'], async (tx) => {
+		return this.tx(['meta'], async (tx) => {
 			const store = tx.objectStore('meta'),
 				meta = (await store.get('owner'))!;
 			if (renew && (!meta.lease || meta.lease.owner !== owner || meta.lease.expires <= Date.now()))
@@ -529,7 +548,7 @@ export class Storage {
 
 	// ---- sync writes (all require the lease) ----
 	completed(owner: string, full: boolean) {
-		return this.#tx(['meta'], async (tx) => {
+		return this.tx(['meta'], async (tx) => {
 			const meta = await this.#leased(tx, owner);
 			meta.lastSyncedAt = Date.now();
 			if (full) meta.lastFullAt = meta.lastSyncedAt;
@@ -541,7 +560,7 @@ export class Storage {
 	 * Add newly listed spaces. An omission is not proof of deletion; sync checks it separately.
 	 */
 	discover(owner: string, refs: SpaceRef[]): Promise<SpaceRow[]> {
-		return this.#tx(['meta', 'spaces'], async (tx) => {
+		return this.tx(['meta', 'spaces'], async (tx) => {
 			await this.#leased(tx, owner);
 			const spaces = tx.objectStore('spaces');
 			const rows: SpaceRow[] = [];
@@ -566,7 +585,7 @@ export class Storage {
 	}
 	/** Install a verified direct read only if no local operation won the race. */
 	prefetch(owner: string, ref: SpaceRef, snapshot: RepoSnapshot) {
-		return this.#tx(['meta', 'spaces', 'records', 'conflicts'], async (tx) => {
+		return this.tx(['meta', 'spaces', 'records', 'conflicts'], async (tx) => {
 			const meta = await this.#leased(tx, owner);
 			if (await tx.objectStore('spaces').get(ref.uri)) return;
 			const now = Date.now();
@@ -580,7 +599,7 @@ export class Storage {
 	 * the policy this library sets. Otherwise it already existed there and is unchecked.
 	 */
 	spaceCreated(owner: string, uri: string, created: boolean, emptyDigest: string) {
-		return this.#tx(['meta', 'spaces'], async (tx) => {
+		return this.tx(['meta', 'spaces'], async (tx) => {
 			await this.#leased(tx, owner);
 			const row = await tx.objectStore('spaces').get(uri);
 			if (!row) return;
@@ -594,7 +613,7 @@ export class Storage {
 		});
 	}
 	policyChecked(owner: string, uri: string) {
-		return this.#tx(['meta', 'spaces'], async (tx) => {
+		return this.tx(['meta', 'spaces'], async (tx) => {
 			await this.#leased(tx, owner);
 			const row = await tx.objectStore('spaces').get(uri);
 			if (row) await tx.objectStore('spaces').put({ ...row, policyCheckedAt: Date.now() });
@@ -605,7 +624,7 @@ export class Storage {
 	 * tab: nothing is read from or written to it until a later reading accepts it.
 	 */
 	policyRefused(owner: string, uri: string) {
-		return this.#tx(['meta', 'spaces'], async (tx) => {
+		return this.tx(['meta', 'spaces'], async (tx) => {
 			await this.#leased(tx, owner);
 			const row = await tx.objectStore('spaces').get(uri);
 			if (!row) return;
@@ -620,7 +639,7 @@ export class Storage {
 	 * server is not sent).
 	 */
 	sending(owner: string, sends: ReadonlyArray<{ record: RecordRow; sent: string | null }>) {
-		return this.#tx(['meta', 'records'], async (tx) => {
+		return this.tx(['meta', 'records'], async (tx) => {
 			await this.#leased(tx, owner);
 			const records = tx.objectStore('records');
 			const present: RecordRow[] = [];
@@ -635,7 +654,7 @@ export class Storage {
 	}
 	/** A confirmed deletion. Preserve edits if another device deleted the space. */
 	spaceRemoved(owner: string, uri: string, origin: 'local' | 'remote') {
-		return this.#tx(['meta', 'spaces', 'records', 'conflicts'], async (tx) => {
+		return this.tx(['meta', 'spaces', 'records', 'conflicts'], async (tx) => {
 			await this.#leased(tx, owner);
 			const row = await tx.objectStore('spaces').get(uri);
 			const copies: ConflictCopy[] = [];
@@ -661,7 +680,7 @@ export class Storage {
 	 * like any space of another kind, and nothing of it is downloaded.
 	 */
 	cancelRemove(owner: string, uri: string, author: Did, snapshot: RepoSnapshot | undefined) {
-		return this.#tx(['meta', 'spaces', 'records', 'conflicts'], async (tx) => {
+		return this.tx(['meta', 'spaces', 'records', 'conflicts'], async (tx) => {
 			const meta = await this.#leased(tx, owner);
 			const row = await tx.objectStore('spaces').get(uri);
 			if (!row?.remove) return { changed: false, conflicts: [] as ConflictCopy[] };
@@ -689,7 +708,7 @@ export class Storage {
 	 * and the local version is kept as a conflict copy.
 	 */
 	applySnapshot(owner: string, uri: string, author: Did, snapshot: RepoSnapshot) {
-		return this.#tx(['meta', 'spaces', 'records', 'conflicts'], async (tx) => {
+		return this.tx(['meta', 'spaces', 'records', 'conflicts'], async (tx) => {
 			const meta = await this.#leased(tx, owner);
 			const space = await tx.objectStore('spaces').get(uri);
 			// A space deleted here meanwhile keeps the digest it was deleted at: that is what
@@ -779,7 +798,7 @@ export class Storage {
 	 * local edits stay pending on top of the new base.
 	 */
 	acknowledge(owner: string, uri: string, acks: readonly Acknowledgement[], digest: string) {
-		return this.#tx(['meta', 'spaces', 'records'], async (tx) => {
+		return this.tx(['meta', 'spaces', 'records'], async (tx) => {
 			const meta = await this.#leased(tx, owner);
 			const records = tx.objectStore('records');
 			const space = await tx.objectStore('spaces').get(uri);
@@ -829,7 +848,7 @@ export class Storage {
 	}
 	/** Mark uploaded blobs as held by the server once a record that refers to them was accepted. */
 	blobsUploaded(uploaded: ReadonlyMap<string, string>) {
-		return this.#tx(['blobs'], async (tx) => {
+		return this.tx(['blobs'], async (tx) => {
 			for (const [cid, mimeType] of uploaded) {
 				const row = await tx.objectStore('blobs').get(cid);
 				if (!row) continue;
@@ -848,7 +867,7 @@ export class Storage {
 	 * from whichever request, makes the space unchecked again, as `policyRefused` does.
 	 */
 	spaceResult(owner: string, uri: string, error: SpacesErrorInfo | undefined, retryAt?: number) {
-		return this.#tx(['meta', 'spaces'], async (tx) => {
+		return this.tx(['meta', 'spaces'], async (tx) => {
 			await this.#leased(tx, owner);
 			const row = await tx.objectStore('spaces').get(uri);
 			if (!row) return;
@@ -865,7 +884,7 @@ export class Storage {
 	}
 	/** These records' requests were refused or never sent: nothing of them is on its way. */
 	unsent(owner: string, records: readonly RecordRow[]) {
-		return this.#tx(['meta', 'records'], async (tx) => {
+		return this.tx(['meta', 'records'], async (tx) => {
 			await this.#leased(tx, owner);
 			const store = tx.objectStore('records');
 			for (const record of records) {

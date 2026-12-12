@@ -24,7 +24,7 @@ await notes.list(); // every note in every space, one local read
 ```
 
 - [Guide](./GUIDE.md): the API, sync and conflicts, scopes, what an app must publish, limits.
-- [Experimental shared sessions](./GUIDE.md#experimental-shared-sessions): join a full Space URI, read verified contributions and queue append-only entries offline.
+- [Experimental shared sessions](./GUIDE.md#experimental-shared-sessions): join a full Space URI, read verified contributions and queue append-only entries offline. Use `@atmo-dev/local-atproto/shared` when you don't need owner sync.
 - [`@atmo-dev/local-atproto`](./packages/core/README.md): the framework-neutral core.
 - [`@svelte-atproto/local`](./packages/svelte/README.md): Svelte stores and `@svelte-atproto/oauth` integration.
 - [atmo notes](https://notes.atmo.works): a real app using the core, one space per page.

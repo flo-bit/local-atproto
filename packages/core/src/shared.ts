@@ -2,15 +2,9 @@ import type { Did, Nsid } from '@atcute/lexicons';
 import * as v from '@atcute/lexicons/validations';
 import * as TID from '@atcute/tid';
 import { collectBlobRefs, equalRecords, normalizeRecord } from './normalize.js';
-import { encodedSize } from './remote.js';
-import { sharedChannel, type Storage } from './storage.js';
-import {
-	SpacesError,
-	type CollectionInput,
-	type CollectionValue,
-	type RecordSchema,
-	type SpaceRef
-} from './types.js';
+import { encode } from '@atcute/cbor';
+import { sharedChannel, type SharedStorage } from './storage.js';
+import { SpacesError, type SpaceRef } from './types.js';
 
 export interface SharedSyncOptions {
 	/** The active account's session. Its handler must send only to that account's server. */
@@ -35,9 +29,25 @@ export interface SharedRow {
 	status: 'new' | 'active' | 'blocked';
 	entries: Record<string, SharedRecord>;
 }
-export interface SharedSpace<S extends RecordSchema> extends SpaceRef {
-	view(): Promise<{ status: SharedRow['status']; entries: SharedRecord<CollectionValue<S>>[] }>;
-	append(value: CollectionInput<S>): Promise<string>;
+// Lexicons 3 adds string formats to the error union and has a distinct private InferInput
+// symbol. Use the common record shape and Standard Schema input, not that error union.
+interface LexiconValidator {
+	readonly kind: 'schema';
+	readonly '~run': (input: unknown, flags: number) => { ok: boolean } | undefined;
+}
+export interface SharedRecordSchema extends LexiconValidator {
+	readonly type: 'record';
+	readonly object: { readonly shape: { readonly $type: { readonly expected: Nsid } } };
+	readonly key: LexiconValidator;
+	readonly '~standard': {
+		readonly vendor: string;
+		readonly types?: { readonly input: Record<string, unknown> };
+	};
+}
+type SharedValue<S extends SharedRecordSchema> = NonNullable<S['~standard']['types']>['input'];
+export interface SharedSpace<S extends SharedRecordSchema> extends SpaceRef {
+	view(): Promise<{ status: SharedRow['status']; entries: SharedRecord<SharedValue<S>>[] }>;
+	append(value: Omit<SharedValue<S>, '$type'>): Promise<string>;
 	sync(options: SharedSyncOptions): Promise<void>;
 	/** Invalidation only. Clear any displayed results and read view() again. */
 	subscribe(listener: () => void): () => void;
@@ -62,7 +72,7 @@ export function verifiedWriters(row?: SharedRow): Did[] {
 		)
 	].sort();
 }
-function insert(row: SharedRow, entry: SharedRecord) {
+export function insert(row: SharedRow, entry: SharedRecord) {
 	const existing = row.entries[id(entry)];
 	if (existing && !equalRecords(existing.value, entry.value))
 		throw new SpacesError(
@@ -79,13 +89,13 @@ function insert(row: SharedRow, entry: SharedRecord) {
 }
 
 /** @internal One bounded, append-only collection per viewer and full Space URI, outside owner sync. */
-export async function joinShared<S extends RecordSchema>(
-	storage: Storage,
+export async function joinShared<S extends SharedRecordSchema>(
+	storage: SharedStorage,
 	ref: SpaceRef,
 	schema: S,
 	collection: Nsid,
-	connectionVersion: () => number,
-	onClose: (close: () => void) => () => void
+	connectionVersion: () => number = () => 0,
+	onClose?: (close: () => void) => () => void
 ): Promise<SharedSpace<S>> {
 	const { uri } = ref;
 	const { did } = storage.identity;
@@ -126,7 +136,8 @@ export async function joinShared<S extends RecordSchema>(
 		invalidate();
 		listeners.clear();
 	}
-	const off = onClose(close);
+	// A standalone handle owns its connection; root handles share their dataset's.
+	const off = onClose ? onClose(close) : () => storage.close();
 	function check(current?: SharedRow) {
 		if (closed || current?.generation !== generation) throw stale();
 		return current;
@@ -149,13 +160,17 @@ export async function joinShared<S extends RecordSchema>(
 		if (closed) sender.close();
 		else invalidate();
 	}
+	// Both majors implement the same strict boolean validator. Do not use the
+	// non-strict Standard Schema validator or depend on the shape of an issue.
+	const matches = (validator: LexiconValidator, value: unknown) =>
+		v.is(validator as v.BaseSchema, value, { strict: true });
 	function valid(entry: SharedRecord) {
 		try {
 			return (
 				entry.collection === collection &&
-				v.safeParse(schema.key, entry.rkey).ok &&
-				v.safeParse(schema, entry.value, { strict: true }).ok &&
-				encodedSize(entry.value) <= 16_384 &&
+				matches(schema.key, entry.rkey) &&
+				matches(schema, entry.value) &&
+				encode(entry.value).length <= 16_384 &&
 				!collectBlobRefs(entry.value).length
 			);
 		} catch {
@@ -181,7 +196,7 @@ export async function joinShared<S extends RecordSchema>(
 								a.rkey === b.rkey ? (a.author < b.author ? -1 : 1) : a.rkey < b.rkey ? -1 : 1
 							)
 					: [];
-			return { status, entries: sorted as SharedRecord<CollectionValue<S>>[] };
+			return { status, entries: sorted as SharedRecord<SharedValue<S>>[] };
 		},
 		async append(input) {
 			const entry = {
@@ -250,6 +265,9 @@ export async function joinShared<S extends RecordSchema>(
 					return current;
 				});
 			} catch (error) {
+				// Groups wraps thrown transport guards as network failures. Recheck local
+				// liveness even without a BroadcastChannel notice (e.g. a delayed reply).
+				if (error instanceof SpacesError && error.code === 'network') await guard();
 				if (
 					error instanceof SpacesError &&
 					(error.code === 'access-lost' || error.code === 'access-unconfirmed')

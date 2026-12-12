@@ -3,8 +3,10 @@ import { openDB } from 'idb';
 import { databaseName } from '../src/storage.js';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { AUTHORIZE_SPACE_SYNC, GroupsError } from '@atmo-dev/groups/space';
-import { eraseSpaces } from '../src/index.js';
+import { eraseSpaces, SpacesError } from '../src/index.js';
+import { openSharedSpace, forgetSharedSpace } from '../src/shared-entry.js';
 import { MockPds } from '../src/testing.js';
+import { createSharedFixture } from '../src/shared-testing.js';
 import {
 	ALICE,
 	BOB,
@@ -203,7 +205,7 @@ it('rejects partial, changed or conflicting reads atomically; does not trust a w
 	expect((await shared.view()).entries).toMatchObject([{ value: note('verified') }]);
 });
 
-it.each(['authorize', 'read', 'denial', 'first write'])(
+it.each(['authorize', 'read', 'denial', 'first write', 'wrapped network'])(
 	'fences a late %s after another tab purges and rejoins',
 	async (phase) => {
 		const { shared, sync } = await device();
@@ -217,6 +219,7 @@ it.each(['authorize', 'read', 'denial', 'first write'])(
 			started.resolve();
 			await finish.promise;
 			if (phase === 'denial') throw denial('SpaceDeleted');
+			if (phase === 'wrapped network') throw new TypeError('Transport failed');
 			return phase === 'read' ? [] : policy;
 		}
 		(phase === 'read'
@@ -370,6 +373,126 @@ it('disconnect and viewer changes fence late authorizations without losing draft
 	}
 	expect(sdk.create).not.toHaveBeenCalled();
 	expect((await shared.view()).entries).toMatchObject([{ pending: true }]);
+});
+
+it('simulates only a fresh synthetic space, without the network or a real viewer', async () => {
+	useDevice();
+	const authority = 'did:web:alice.invalid',
+		viewer = 'did:web:bob.invalid';
+	const spaceType = SPACE_TYPE;
+	expect(() => createSharedFixture({ authority: ALICE, spaceType })).toThrow(TypeError);
+	const fixture = createSharedFixture({ authority, spaceType });
+	for (const did of [BOB, 'did:web:bob.example', 'did:web:real.example:path.invalid'])
+		await expect(fixture.sync(did)).rejects.toThrow(TypeError);
+	expect(await indexedDB.databases()).toEqual([]);
+	const open = (did: string, uri = fixture.uri) =>
+		openSharedSpace({ ...options, did, spaceType, uri });
+	const alice = await open(authority),
+		bob = await open(viewer),
+		other = await open(viewer, space);
+	try {
+		await fixture.sync(authority);
+		await alice.append(note('simulated'));
+		await fixture.sync(authority);
+		await fixture.sync(viewer);
+		expect((await bob.view()).entries).toMatchObject([
+			{ author: authority, pending: false, value: note('simulated') }
+		]);
+		expect((await other.view()).status).toBe('new');
+		expect(sdk.reader).not.toHaveBeenCalled();
+	} finally {
+		alice.close();
+		bob.close();
+		other.close();
+	}
+});
+
+it('standalone and root handles share generations, errors, bounded values and erasure', async () => {
+	const root = await device();
+	const target = { did: BOB, spaceType: SPACE_TYPE, uri: space };
+	const handle = await openSharedSpace({ ...target, ...options });
+	try {
+		await root.sync();
+		await handle.append(note('from standalone'));
+		expect((await root.shared.view()).entries[0]?.value.text).toBe('from standalone');
+		await expect(
+			handle.append({ title: 'oversize', text: '🍵'.repeat(4096) })
+		).rejects.toMatchObject({ code: 'invalid-record' });
+		const image = await root.data.blobs.add(new Blob(['test'], { type: 'image/png' }));
+		await expect(handle.append({ ...note('blob'), image })).rejects.toMatchObject({
+			code: 'invalid-record'
+		});
+		let invalidated = false;
+		handle.subscribe(() => {
+			invalidated = true;
+		});
+		await forgetSharedSpace(target);
+		await until(() => invalidated);
+		await expect(handle.view()).rejects.toBeInstanceOf(SpacesError);
+		await expect(root.shared.view()).rejects.toMatchObject({ code: 'closed' });
+		await forgetSharedSpace(target);
+		const fresh = await openSharedSpace({ ...target, ...options });
+		try {
+			expect(await fresh.view()).toEqual({ status: 'new', entries: [] });
+			await eraseSpaces(target);
+			await expect(fresh.view()).rejects.toMatchObject({ code: 'closed' });
+		} finally {
+			fresh.close();
+		}
+	} finally {
+		handle.close();
+	}
+});
+
+it('forget never creates, upgrades, or clears a mismatched dataset, even without enumeration', async () => {
+	useDevice();
+	const target = { did: BOB, spaceType: SPACE_TYPE, uri: space };
+	const list = indexedDB.databases.bind(indexedDB);
+	Object.defineProperty(indexedDB, 'databases', { value: undefined });
+	await forgetSharedSpace(target);
+	await expect(forgetSharedSpace({ ...target, uri: 'shared' })).rejects.toMatchObject({
+		code: 'invalid-record'
+	});
+	await expect(
+		forgetSharedSpace({ ...target, spaceType: 'com.example.other' })
+	).rejects.toMatchObject({ code: 'invalid-record' });
+	await expect(forgetSharedSpace({ ...target, did: 'invalid' })).rejects.toMatchObject({
+		code: 'invalid-record'
+	});
+	expect(await list()).toEqual([]);
+	const name = databaseName(target);
+	const old = await openDB(name, 1);
+	old.close();
+	await forgetSharedSpace(target);
+	expect(await list()).toEqual([{ name, version: 1 }]);
+	const db = await openDB(name, 2, {
+		upgrade(db) {
+			db.createObjectStore('meta');
+			db.createObjectStore('shared');
+		}
+	});
+	try {
+		await db.put('meta', { did: ALICE, spaceType: SPACE_TYPE, version: 1 }, 'owner');
+		await db.put('shared', 'keep', space);
+		await expect(forgetSharedSpace(target)).rejects.toMatchObject({ code: 'unsafe-space' });
+		expect(await db.get('shared', space)).toBe('keep');
+	} finally {
+		db.close();
+	}
+});
+
+it('standalone forget is scoped to one viewer, type and full URI, without touching owner records', async () => {
+	const one = await device(),
+		otherViewer = await device(space, ALICE),
+		otherAuthority = await device(uri('shared', BOB));
+	for (const handle of [one, otherViewer, otherAuthority]) await handle.sync();
+	await one.data.createSpace({ key: 'shared' });
+	await one.data.collection(schema).put('shared', 'self', note('owned'));
+	await forgetSharedSpace({ did: BOB, spaceType: SPACE_TYPE, uri: space });
+	await expect(one.shared.view()).rejects.toMatchObject({ code: 'closed' });
+	expect((await otherViewer.shared.view()).status).toBe('active');
+	expect((await otherAuthority.shared.view()).status).toBe('active');
+	expect(await one.data.collection(schema).list()).toMatchObject([{ value: note('owned') }]);
 });
 
 it('dataset erasure closes every shared handle and clears the viewer cache', async () => {
