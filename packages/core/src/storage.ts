@@ -181,7 +181,7 @@ async function eraseRows(tx: Tx, uri: string) {
 }
 
 /** Never create or upgrade another account's DB, even if an erase races the lookup. */
-export async function purgeExisting(identity: Identity, uri: string) {
+async function restrictExisting(identity: Identity, uri: string, action: 'pause' | 'purge') {
 	let absent = false;
 	try {
 		const name = databaseName(identity);
@@ -197,7 +197,18 @@ export async function purgeExisting(identity: Identity, uri: string) {
 			if (db.version !== 2 && db.version !== 3)
 				throw new SpacesError('unsupported', 'Unexpected dataset version.');
 			checkOwner(await db.get('meta', 'owner'), identity);
-			if (db.version === 2) {
+			if (action === 'pause') {
+				if (db.version === 2) return; // v2 drafts only migrate as manual conflict copies.
+				const tx = db.transaction('spaces', 'readwrite');
+				const row = await tx.store.get(uri);
+				if (row?.joined && visible(row)) {
+					row.joined.status = 'paused';
+					row.joined.writable = false;
+					await tx.store.put(row);
+				}
+				await tx.done;
+				notice(db.name);
+			} else if (db.version === 2) {
 				await db.delete('shared', uri);
 				if (typeof BroadcastChannel !== 'undefined') {
 					const channel = new BroadcastChannel(JSON.stringify([name, 'shared', uri]));
@@ -215,7 +226,12 @@ export async function purgeExisting(identity: Identity, uri: string) {
 }
 
 /** A successful owner-side member removal is also a confirmed revocation on this device. */
-export async function purgeSharedCopies(spaceType: Nsid, uri: string, viewers: readonly Did[]) {
+export async function restrictSharedCopies(
+	spaceType: Nsid,
+	uri: string,
+	viewers: readonly Did[],
+	action: 'pause' | 'purge'
+) {
 	if (!viewers.length || !indexedDB.databases) return;
 	try {
 		const names = new Set(
@@ -224,7 +240,8 @@ export async function purgeSharedCopies(spaceType: Nsid, uri: string, viewers: r
 				.map((db) => db.name)
 		);
 		for (const did of new Set(viewers)) {
-			if (names.has(databaseName({ did, spaceType }))) await purgeExisting({ did, spaceType }, uri);
+			if (names.has(databaseName({ did, spaceType })))
+				await restrictExisting({ did, spaceType }, uri, action);
 		}
 	} catch (error) {
 		throw storageError(error);

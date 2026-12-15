@@ -26,7 +26,7 @@ import {
 	Storage,
 	databaseName,
 	visible,
-	purgeSharedCopies,
+	restrictSharedCopies,
 	type Acknowledgement,
 	type LocalOperation,
 	type RecordRow,
@@ -691,11 +691,12 @@ export class Spaces {
 	members(space: string) {
 		const { uri, authority } = this.#resolve(space);
 		// The authority retains access independently of any member-list entry.
-		const purge = (dids: readonly Did[]) =>
-			purgeSharedCopies(
+		const restrict = (dids: readonly Did[], action: 'pause' | 'purge') =>
+			restrictSharedCopies(
 				this.spaceType,
 				uri,
-				dids.filter((did) => did !== authority)
+				dids.filter((did) => did !== authority),
+				action
 			);
 		const online = () => {
 			this.#assertOpen();
@@ -716,7 +717,14 @@ export class Spaces {
 					await remote.putMembers(uri, chunk, controller.signal);
 					// Last grant per DID wins within this acknowledged commit.
 					const final = new Map(chunk.map((member) => [member.did, member]));
-					await purge([...final.values()].filter((m) => m.read === false).map((m) => m.did));
+					await restrict(
+						[...final.values()].filter((m) => !m.read).map((m) => m.did),
+						'purge'
+					);
+					await restrict(
+						[...final.values()].filter((m) => m.read && !m.write).map((m) => m.did),
+						'pause'
+					);
 				}
 			},
 			remove: async (dids: readonly Did[]): Promise<void> => {
@@ -724,7 +732,7 @@ export class Spaces {
 				for (let i = 0; i < dids.length; i += 100) {
 					const chunk = dids.slice(i, i + 100);
 					await remote.removeMembers(uri, chunk, controller.signal);
-					await purge(chunk);
+					await restrict(chunk, 'purge');
 				}
 			}
 		};

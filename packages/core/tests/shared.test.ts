@@ -236,6 +236,7 @@ it('fences stale operations, invalidates a delayed pull after erase, and reopens
 	await sync();
 	await notes.put(space, 'same', note('stale'));
 	const tab = await device();
+	const staleOp = tab.notes.putOp(space, 'same', note('obsolete'));
 	let release!: () => void;
 	read.mockImplementationOnce(async () => {
 		await new Promise<void>((r) => {
@@ -254,12 +255,31 @@ it('fences stale operations, invalidates a delayed pull after erase, and reopens
 	await expect(late).rejects.toMatchObject({ code: 'closed' });
 	expect(write).not.toHaveBeenCalled();
 	await tab.sync();
+	await expect(tab.data.batch([staleOp])).rejects.toMatchObject({ code: 'closed' });
 	expect(await tab.notes.list()).toEqual([]);
 	await expect(data.forgetSpace(space)).rejects.toMatchObject({ code: 'closed' });
 	await expect(notes.put(space, 'same', note('old'))).rejects.toMatchObject({ code: 'closed' });
 	await eraseSpaces(identity);
 	expect(tab.data.getSyncState().status).toBe('closed');
 	expect((await (await device()).data.getSpace(space))?.shared).toBe('new');
+});
+it('applies acknowledged same-origin membership changes even between viewer passes', async () => {
+	const bob = await device();
+	await bob.sync();
+	await bob.notes.put(space, 'same', note('pending'));
+	const alice = await openSpaces({ did: ALICE, spaceType: SPACE_TYPE });
+	opened.push(alice);
+	pds.createSpace(ALICE, SPACE_TYPE, 'book');
+	await alice.connect({ did: ALICE, client: pds.client(ALICE) });
+	const members = alice.members(space);
+	await members.put([{ did: BOB, read: true, write: false }]);
+	await members.put([{ did: BOB, read: true, write: true }]);
+	expect(await bob.sync()).toBe('permission-required');
+	expect(await bob.notes.list()).toHaveLength(1);
+	expect(write).not.toHaveBeenCalled();
+	await members.remove([BOB]);
+	expect(await bob.notes.list()).toEqual([]);
+	expect(await bob.data.getSpace(space)).toBeUndefined();
 });
 it('purges confirmed denial and requires a fresh join', async () => {
 	const { data, notes, sync } = await device();
