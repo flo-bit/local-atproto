@@ -46,7 +46,11 @@ async function record(url, response) {
 			prefix = params.get('space') + '/';
 		if (!params.has('cursor'))
 			for (const key of directory.keys()) if (key.startsWith(prefix)) directory.delete(key);
-		for (const row of repos) directory.set(prefix + row.repo, row.repoRev);
+		for (const row of repos)
+			directory.set(
+				prefix + row.repo,
+				row.$type === 'com.atproto.space.defs#repoRemoved' ? null : row.repoRev
+			);
 	}
 	const code = response.ok
 		? 'ok'
@@ -298,6 +302,18 @@ try {
 	await removeSpaceMember(a.auth, space, b.did);
 	await alice.shared.append(note('after removal'));
 	await alice.sync();
+	const withdrawal = directory.get(`${space}/${b.did}`);
+	console.log(
+		'After removal, writer directory:',
+		withdrawal === null ? 'repoRemoved' : withdrawal === undefined ? 'omitted' : 'listed'
+	);
+	assert.equal(withdrawal, null);
+	assert.equal((await alice.data.getSpace(space)).state, 'synced');
+	assert.equal(alice.data.getSyncState().unconfirmedSpaces, 0);
+	assert.equal(
+		(await alice.shared.view()).entries.some((e) => e.author === b.did),
+		withdrawal !== null
+	);
 	const before = requests.length;
 	await assert.rejects(bob.sync(), { code: 'access-unconfirmed' });
 	assert.deepEqual(
@@ -428,7 +444,7 @@ try {
 	const refused = await raw('refused', true);
 	assert.notEqual(accepted, refused);
 	await owner.sync();
-	assert.notEqual(listed(), refused);
+	assert.equal(listed(), null);
 	console.log(
 		'ok own PDS persisted a downgraded write, authority did not list its revision; previous hint retained:',
 		listed() === accepted
@@ -439,7 +455,7 @@ try {
 	assert.deepEqual((await contributor.data.getSpace(hidden)).unconfirmedWriters, [b.did]);
 	assert.deepEqual(
 		(await owner.shared.view()).entries.map((e) => e.value.text),
-		['accepted']
+		[]
 	);
 	await contributor.shared.notes.put(hidden, 'probe', note('restored'));
 	await assert.rejects(contributor.sync(), { code: 'permission-required' });

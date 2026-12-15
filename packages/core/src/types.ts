@@ -258,5 +258,7 @@ export interface RepoSnapshot {
 	unconfirmed?: boolean;
 	/** Keep the last confirmed projection rather than projecting a newer unlisted head. */
 	retain?: boolean;
+	/** Authority explicitly withdrew this other writer from its directory. */
+	withdrawn?: boolean;
 	records: Array<{ collection: Nsid; rkey: string; cid: string; record: Record<string, unknown> }>;
 }

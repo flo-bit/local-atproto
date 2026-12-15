@@ -207,6 +207,36 @@ it('installs 12 verified authors atomically and keeps all rows on a budget failu
 	expect(await sync()).toBe('resource-limit');
 	expect(await notes.list()).toHaveLength(12);
 });
+it('retains an omitted projection without pending work, and retires only an explicitly withdrawn writer', async () => {
+	const { data, notes, sync } = await device();
+	const guest: Did = 'did:example:guest';
+	change(ALICE, 'owner');
+	change(guest, 'other');
+	await data.createSpace({ key: 'book' });
+	await notes.put('book', 'same', note('personal'));
+	const directory = (other: RepoSnapshot) =>
+		read.mockResolvedValueOnce(
+			new Map<Did, RepoSnapshot>([
+				[ALICE, snapshot(ALICE)],
+				[BOB, snapshot(BOB)],
+				[guest, other]
+			])
+		);
+	directory(snapshot(guest));
+	await sync();
+	directory({ retain: true, unconfirmed: false, digest: '', records: [] });
+	await sync();
+	expect(await notes.list()).toHaveLength(3);
+	expect((await data.getSpace(space))?.state).toBe('synced');
+	directory({ withdrawn: true, digest: '', records: [] });
+	await sync();
+	expect((await notes.list()).map((r) => (r.value as { text: string }).text).sort()).toEqual([
+		'owner',
+		'personal'
+	]);
+	expect(await data.writers(space)).toEqual([ALICE, BOB]);
+	expect(data.getSyncState().unconfirmedSpaces).toBe(0);
+});
 it('rejects a directory over 100 pages without returning a prefix', async () => {
 	let i = 0;
 	await expect(
@@ -556,7 +586,7 @@ it('follows short writer pages and rejects loops, malformed responses and unknow
 		cursor: 'next'
 	};
 	const ask = vi.fn().mockResolvedValueOnce(page).mockResolvedValueOnce({ repos: [] });
-	expect(await listWriters(ask)).toEqual(new Map());
+	expect(await listWriters(ask)).toEqual(new Map([[BOB, null]]));
 	expect(ask).toHaveBeenLastCalledWith('next');
 	for (const malformed of [
 		page,

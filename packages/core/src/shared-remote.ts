@@ -46,7 +46,7 @@ function failure(error: unknown): never {
 }
 
 type Hint = { rev: string; digest: string };
-function matches(hint: Hint | undefined, state: { revision?: string; digest: string }) {
+function matches(hint: Hint | null | undefined, state: { revision?: string; digest: string }) {
 	return !!hint && hint.rev === state.revision && hint.digest === state.digest;
 }
 
@@ -324,18 +324,22 @@ export async function authorize(
 			const joined = row.joined;
 			if (joined?.authorityOnly) return new Map([[authority, await snapshot(authority)]]);
 			const writers = await directory();
-			if (!writers.has(authority)) throw invalid();
+			if (!writers.get(authority)) throw invalid();
 			const repos = new Map<Did, RepoSnapshot>();
 			for (const repo of new Set([authority, ...known, ...writers.keys(), did])) {
 				const hint = writers.get(repo),
 					prior = joined!.writers[repo];
+				if (repo !== did && hint === null) {
+					if (prior) repos.set(repo, { withdrawn: true, digest: '', records: [] });
+					continue;
+				}
 				// Never import a newer, unlisted head from a known contributor. A prior
 				// exact match costs no writer request. An omission is not a deletion.
 				if (repo !== did && (!hint || (prior?.state && !joined!.refetch && matches(hint, prior)))) {
 					repos.set(repo, {
 						digest: prior?.digest ?? '',
 						retain: true,
-						unconfirmed: !hint,
+						unconfirmed: false,
 						records: []
 					});
 					continue;
@@ -384,7 +388,7 @@ export async function authorize(
 
 /** Discovery hints, not a proof of absence. Follow even short pages. */
 export async function listWriters(page: (cursor?: string) => Promise<Record<string, unknown>>) {
-	const writers = new Map<Did, Hint>(),
+	const writers = new Map<Did, Hint | null>(),
 		seen = new Set<string>(),
 		cursors = new Set<string>();
 	let cursor: string | undefined;
@@ -394,7 +398,10 @@ export async function listWriters(page: (cursor?: string) => Promise<Record<stri
 		for (const row of repos) {
 			if (!isDid(row?.repo) || !isTid(row.spaceRev) || seen.has(row.repo)) throw invalid();
 			seen.add(row.repo);
-			if (row.$type === 'com.atproto.space.defs#repoRemoved') continue;
+			if (row.$type === 'com.atproto.space.defs#repoRemoved') {
+				writers.set(row.repo, null);
+				continue;
+			}
 			if (row.$type !== 'com.atproto.space.defs#repoWrite' || !isTid(row.repoRev)) throw invalid();
 			writers.set(row.repo, { rev: row.repoRev, digest: commitDigest(row.data) });
 		}

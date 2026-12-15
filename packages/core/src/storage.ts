@@ -564,8 +564,23 @@ export class Storage {
 			for (const [did, snapshot] of repos) {
 				if (snapshot.unconfirmed) unconfirmed.add(did);
 				else if (snapshot.unconfirmed === false) unconfirmed.delete(did);
-				if (snapshot.retain) continue;
 				const previous = row.joined.writers[did];
+				if (snapshot.retain) {
+					// Only this projection needs a full pull when the directory lists it again.
+					if (row.joined.refetch && previous) delete previous.state;
+					continue;
+				}
+				if (snapshot.withdrawn) {
+					if (did === meta.did || did === row.authority)
+						throw new SpacesError('invalid-snapshot', 'Invalid withdrawal.');
+					delete row.joined.writers[did];
+					unconfirmed.delete(did);
+					for (const key of await store.index('space').getAllKeys(row.uri)) {
+						if (key[1] === did && row.joined.collections.includes(key[2] as Nsid))
+							await store.delete(key);
+					}
+					continue;
+				}
 				if (
 					previous &&
 					(!snapshot.revision ||
@@ -614,7 +629,7 @@ export class Storage {
 				if (row.joined.authorityOnly) row.joined.writable = false;
 				else if (grant.writable !== undefined) row.joined.writable = grant.writable;
 				else if (row.joined.writable !== false || resume) delete row.joined.writable;
-				if (!unconfirmed.size) delete row.joined.refetch;
+				delete row.joined.refetch;
 				// A verified own snapshot reconciled changed paths above. An authenticated
 				// delta also proves untouched paths still have their prior base. Remaining
 				// dirty values can be retried, subject to the independent access checks.
