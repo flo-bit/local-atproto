@@ -8,7 +8,7 @@ pnpm build
 pnpm dev          # Private Notes at http://127.0.0.1:5173
 ```
 
-Browser engines: `pnpm --filter private-notes exec playwright install chromium firefox webkit`. The runs against a real server are separate projects, not part of the workspace: [`integration/pds`](../integration/pds/README.md) (reference PDS in-process) and [`integration/snowglobe`](../integration/snowglobe/README.md) (PDS in Docker, real sign-in).
+Browser engines: `pnpm --filter private-notes exec playwright install chromium firefox webkit`. The runs against a real server are separate projects, not part of the workspace: [`integration/pds`](../integration/pds/README.md) (Terrarium: Cirrus and reference PDS) and [`integration/snowglobe`](../integration/snowglobe/README.md) (PDS in Docker, real sign-in).
 
 CI (`.github/workflows/test.yml`) runs install, build, check and the unit tests of both packages. The browser suites and the two integration runs are run locally.
 
@@ -17,8 +17,14 @@ CI (`.github/workflows/test.yml`) runs install, build, check and the unit tests 
 - `packages/core/tests` (Node, fake IndexedDB): local transactions and revisions, batches, account isolation, sync round trips between two devices, request counts for 1, 50 and 500 spaces, every row of the conflict table, failures per dataset and per space, backoff, the safety stop, corrupted archives, blobs, the member pass-through, and the scope strings against `@atproto/oauth-scopes`. Also the policy check against the real listing and when it is read again (a space deleted and made again in public, also while its images upload; a policy made public in place, in a full and a push pass; an empty space; a refusal from another request; another tab), a space deleted and made again empty with an edit waiting, refused spaces not counted as loading, errors that resolved themselves, results of a pass that lost its lease, and the races between a local change and a running pass: a space deleted during a download or an upload, a record deleted during its first upload, answers lost on the way back with edits made meanwhile, sends refused or lost before reaching the server, a policy reading that outlasts a failed download, a change arriving during a blob upload or after the listing, a batch redone twice, the upload limit, clock jumps, and a long pass without its heartbeat.
 - `packages/svelte/tests`: the stores and the session lifecycle (first sign-in, offline reopening, expiry, sign-out across tabs, account switches).
 - `examples/private-notes/e2e` (Chromium, Firefox, WebKit): real IndexedDB, BroadcastChannel and Web Locks; the reference archive reader in each engine; the editor creating one member-list space per note; a conflict taken back in the UI; and a round trip of the real browser OAuth SDK against scripted HTTP.
-- `integration/pds`: the same library against the released reference PDS in-process, including the server's permission checks. See its [README](../integration/pds/README.md).
+- `integration/pds`: the same library against disposable Cirrus and reference PDSes, including cross-PDS delegation, same-host isolation on reference and real browser consent on both. See its [README](../integration/pds/README.md).
 - `integration/snowglobe`: the example app against a real PDS in Docker with real sign-in and consent. See its [README](../integration/snowglobe/README.md).
+
+### Experimental shared coverage
+
+`packages/core/tests/shared.test.ts` mocks verified repositories and uses fake IndexedDB for v1/v3 personal storage upgrades, twelve simulated authors and multiple collections, conflicts, incomplete pulls, access changes and pending drafts. `shared-delta.test.ts` exercises authenticated multi-page operations, broken links, altered values, invalid MACs and stream limits. `examples/private-notes/e2e/shared.spec.ts` checks real IndexedDB and BroadcastChannel with forced offline transport. The [shared PDS lanes](../integration/pds/README.md#experimental-shared-lane) run the built package with two real disposable PDSes, including a static Chromium client.
+
+The lazy shared transport uses Groups 0.6.0 identity resolution, credential exchange, transport and Space repo with `@atproto/space` credential verification, KEM and authenticated STAR. Groups depends on `@atcute/space` 0.1.0, whose lexicons 3 peer otherwise resolves to the owner API's 2.1.1 (`isSpaceRef` missing). The workspace supplies that specific peer via `packageExtensions`, and tsdown bundles the SDK and its v3 syntax in the lazy chunk. Consumers do not need a workspace override; the owner schema and client types stay unchanged. The root TypeScript API still targets lexicons 2. Test the generated schema and the JavaScript browser client before changing either dependency. Recheck the workaround and third-party notices when updating Groups.
 
 ## Verification against a real server
 

@@ -3,7 +3,7 @@ import type { Did, Nsid } from '@atcute/lexicons';
 import { isDid, isNsid, isRecordKey } from '@atcute/lexicons/syntax';
 import * as v from '@atcute/lexicons/validations';
 import * as TID from '@atcute/tid';
-import { collectBlobRefs, normalizeRecord, replaceBlobRefs } from './normalize.js';
+import { collectBlobRefs, isBlobRef, normalizeRecord, replaceBlobRefs } from './normalize.js';
 import {
 	BlobMissing,
 	BlobRateLimited,
@@ -25,6 +25,8 @@ import {
 import {
 	Storage,
 	databaseName,
+	visible,
+	restrictSharedCopies,
 	type Acknowledgement,
 	type LocalOperation,
 	type RecordRow,
@@ -164,9 +166,17 @@ export class Spaces {
 	readonly did: Did;
 	readonly spaceType: Nsid;
 	#storage: Storage;
+	#joined = new Map<string, string>();
+	#erasable = new Map<string, string>();
+	#collections: Nsid[];
 	#syncDelay: number;
 	#syncInterval: number;
 	#connection: { remote: Remote; controller: AbortController } | undefined;
+	#selected(row: SpaceRow) {
+		return !row.joined || this.#joined.get(row.uri) === row.joined.generation;
+	}
+	#priorities: string[] = [];
+	#wakeWorkers: (() => void) | undefined;
 	#running: Promise<void> | undefined;
 	#want: PassKind | undefined;
 	#closed = false;
@@ -186,13 +196,10 @@ export class Spaces {
 	#noted = { spaces: new Set<string>(), conflicts: [] as ConflictCopy[] };
 	#noteTimer: ReturnType<typeof setTimeout> | undefined;
 	#downloads = new Set<Promise<unknown>>();
-	#state: SyncState = {
+	#state: SyncState & { personal: NonNullable<SyncState['personal']> } = {
 		status: 'local-only',
-		pendingCount: 0,
-		pendingSpaces: 0,
-		spaceCount: 0,
-		loadingSpaces: 0,
-		errorSpaces: 0,
+		...emptyCounts(),
+		personal: emptyCounts(),
 		conflictCount: 0
 	};
 	#wake = () => {
@@ -211,6 +218,9 @@ export class Spaces {
 	/** @internal Open through openSpaces. */
 	constructor(storage: Storage, options: OpenSpacesOptions) {
 		this.#storage = storage;
+		this.#collections = [...new Set(options.sharedCollections)].sort();
+		if (this.#collections.some((c) => !isNsid(c) || c.startsWith('com.atproto.')))
+			throw new SpacesError('invalid-record', 'Expected application collection NSIDs.');
 		this.did = options.did;
 		this.spaceType = options.spaceType;
 		this.#syncDelay = options.syncDelay ?? 2000;
@@ -244,6 +254,12 @@ export class Spaces {
 	}
 
 	// ---- identity ----
+	/** Prefer these owned keys, in order, at the next free sync slot. [] clears the hint. */
+	prioritize(keys: readonly string[]): void {
+		this.#assertOpen();
+		this.#priorities = [...new Set(keys.map((key) => this.spaceUri(key)))];
+		this.#wakeWorkers?.();
+	}
 	/** `at:space/{did}/{spaceType}/{key}` for a space this account owns. */
 	spaceUri(key: string): string {
 		if (!isRecordKey(key)) throw new SpacesError('invalid-record', 'Not a valid space key.');
@@ -261,7 +277,7 @@ export class Spaces {
 	}
 
 	// ---- status and events ----
-	getSyncState(): SyncState {
+	getSyncState(): SyncState & { personal: NonNullable<SyncState['personal']> } {
 		return structuredClone(this.#state);
 	}
 	subscribe(listener: SpacesListener): () => void {
@@ -292,39 +308,39 @@ export class Spaces {
 			this.#storage.meta()
 		]);
 		if (this.#closed || request !== this.#refreshRequest) return;
-		const failedDeletions: NonNullable<SyncState['failedDeletions']> = [];
-		let pendingCount = 0,
-			pendingSpaces = 0,
-			spaceCount = 0,
-			loadingSpaces = 0,
-			errorSpaces = 0;
+		if (request === 1)
+			for (const row of rows) if (row.joined) this.#erasable.set(row.uri, row.joined.generation);
+		const total = emptyCounts(),
+			personal = emptyCounts();
+		let unconfirmedSpaces = 0;
 		for (const row of rows) {
+			if (!this.#selected(row)) continue;
+			if (row.joined?.unconfirmed?.length) unconfirmedSpaces++;
 			const writes = row.remove ? 0 : (counts.get(row.uri) ?? 0);
 			const own = writes + (row.create || row.remove ? 1 : 0);
-			pendingCount += own;
-			if (own) pendingSpaces++;
-			if (row.error) errorSpaces++;
-			if (row.remove) {
-				if (row.error)
-					failedDeletions.push({
-						uri: row.uri,
-						key: row.key,
-						authority: row.authority,
-						error: row.error
-					});
-				continue;
+			for (const count of row.joined ? [total] : [total, personal]) {
+				count.pendingCount += own;
+				if (own) count.pendingSpaces++;
+				if (row.error) count.errorSpaces++;
+				if (row.remove) {
+					if (row.error)
+						count.failedDeletions.push({
+							uri: row.uri,
+							key: row.key,
+							authority: row.authority,
+							error: row.error
+						});
+					continue;
+				}
+				count.spaceCount++;
+				if (isLoading(row)) count.loadingSpaces++;
 			}
-			spaceCount++;
-			if (isLoading(row)) loadingSpaces++;
 		}
-		const next: SyncState = {
+		const next = {
 			...this.#state,
-			pendingCount,
-			pendingSpaces,
-			spaceCount,
-			loadingSpaces,
-			errorSpaces,
-			failedDeletions,
+			unconfirmedSpaces,
+			...total,
+			personal,
 			conflictCount,
 			...(meta.lastSyncedAt ? { lastSyncedAt: meta.lastSyncedAt } : {})
 		};
@@ -390,13 +406,20 @@ export class Spaces {
 			authority: row.authority,
 			key: row.key,
 			owned: row.authority === this.did,
+			...(row.joined ? { shared: row.joined.status } : {}),
+			...(visible(row) && row.joined?.unconfirmed?.length
+				? { unconfirmedWriters: row.joined.unconfirmed }
+				: {}),
+			...(visible(row) && row.joined?.writable !== undefined
+				? { writable: row.joined.writable }
+				: {}),
 			state: row.error
 				? 'error'
 				: row.create
 					? 'local'
 					: isLoading(row)
 						? 'loading'
-						: pendingCount
+						: pendingCount || row.joined?.unconfirmed?.length
 							? 'pending'
 							: 'synced',
 			pendingCount,
@@ -414,7 +437,7 @@ export class Spaces {
 		]);
 		this.#assertOpen();
 		return rows
-			.filter((row) => !row.remove)
+			.filter((row) => !row.remove && this.#selected(row))
 			.sort(byKey)
 			.map((row) => this.#info(row, counts.get(row.uri) ?? 0));
 	}
@@ -422,7 +445,7 @@ export class Spaces {
 		this.#assertOpen();
 		const { uri } = this.#resolve(space);
 		const row = await this.#storage.space(uri);
-		if (!row || row.remove) return undefined;
+		if (!row || row.remove || !this.#selected(row)) return undefined;
 		return this.#info(row, (await this.#storage.pending(uri)).length);
 	}
 	/**
@@ -478,9 +501,12 @@ export class Spaces {
 					'Build record operations with putOp() or deleteOp() on this open dataset.'
 				);
 			const { uri } = this.#resolve(op.space);
+			if (op.options && 'author' in op.options && op.options.author !== this.did)
+				throw new SpacesError('unsafe-space', 'Only your own records can be changed.');
 			return {
 				type: 'write',
 				space: uri,
+				...(generations.has(op) ? { generation: generations.get(op)! } : {}),
 				author: this.did,
 				collection: op.collection,
 				rkey: op.rkey,
@@ -493,8 +519,10 @@ export class Spaces {
 		});
 		if (!local.length) return { rows: [], created: [], touched: [] };
 		const result = await this.#storage.apply(local);
-		await this.#changed(result.touched, 'local');
-		this.#schedulePush();
+		if (result.touched.length) {
+			await this.#changed(result.touched, 'local');
+			this.#schedulePush();
+		}
 		return result;
 	}
 
@@ -506,6 +534,11 @@ export class Spaces {
 		if (!isNsid(collection))
 			throw new TypeError('Expected an atcute record schema with a literal $type NSID.');
 		return new SpaceCollection(this, schema, collection);
+	}
+	/** @internal Bind batch operations before an erase or rejoin can make them stale. */
+	bindGeneration(operation: BatchOperation, space: string) {
+		const generation = this.#joined.get(this.#resolve(space).uri);
+		if (generation) generations.set(operation, generation);
 	}
 	/** @internal */
 	async read(collection: Nsid, space?: string, rkey?: string, author?: Did): Promise<RecordRow[]> {
@@ -519,8 +552,27 @@ export class Spaces {
 					? (await this.#storage.recordsBySpace(uri)).filter((row) => row.collection === collection)
 					: [await this.#storage.record(uri, author ?? this.did, collection, rkey)];
 		}
+		return this.#visible(
+			rows.filter((row): row is RecordRow => !!row && !row.deleted),
+			false
+		);
+	}
+	async #visible<T extends { space: string; collection: Nsid }>(rows: T[], conflicts = true) {
+		const keys = new Set(rows.map((row) => row.space));
+		const spaces = new Map<string, SpaceRow>();
+		if (keys.size === 1) {
+			const row = await this.#storage.space(rows[0]!.space);
+			if (row) spaces.set(row.uri, row);
+		} else if (keys.size) for (const row of await this.#storage.spaces()) spaces.set(row.uri, row);
 		this.#assertOpen();
-		return rows.filter((row): row is RecordRow => !!row && !row.deleted);
+		return rows.filter(({ space, collection }) => {
+			const row = spaces.get(space);
+			return !row
+				? conflicts && !this.#joined.has(space) && this.#resolve(space).authority === this.did
+				: visible(row) &&
+						row.joined?.generation === this.#joined.get(space) &&
+						(!row.joined || conflicts || row.joined.collections.includes(collection));
+		});
 	}
 	/** @internal */
 	async write(operation: BatchOperation): Promise<RecordRow | undefined> {
@@ -574,11 +626,92 @@ export class Spaces {
 			);
 		}
 	};
+	async #authorityBlob(row: SpaceRow, ref: AtprotoBlob, cachedOnly: boolean) {
+		const generation = this.#generation;
+		const active = () => {
+			this.#assertOpen();
+			if (generation !== this.#generation || !this.#selected(row))
+				throw new SpacesError('disconnected', 'The selection changed.');
+		};
+		if (
+			!isBlobRef(ref) ||
+			!Number.isSafeInteger(ref.size) ||
+			ref.size < 0 ||
+			ref.size > MAX_BLOB_BYTES
+		)
+			throw new SpacesError('invalid-record', 'Invalid shared blob reference.');
+		ref = { $type: 'blob', ref: { $link: ref.ref.$link }, size: ref.size, mimeType: ref.mimeType };
+		const cached = await this.#storage.authorityBlob(row, ref, active);
+		active();
+		if (cached) return new Blob([cached], { type: ref.mimeType });
+		if (cachedOnly) return undefined;
+		const connection = this.#connection;
+		if (!connection) throw new SpacesError('disconnected', 'Connect to download this blob.');
+		const { authorize, budget } = await import('./shared-remote.js');
+		const guard = async () => {
+			active();
+			const current = await this.#storage.space(row.uri);
+			if (
+				!current?.joined ||
+				!this.#selected(current) ||
+				current.joined.status !== 'active' ||
+				current.joined.accessEpoch !== row.joined?.accessEpoch
+			)
+				throw new SpacesError('closed', 'Stale shared Space.');
+			active();
+		};
+		try {
+			const access = await authorize(
+				row,
+				connection.remote.auth,
+				connection.controller.signal,
+				guard,
+				budget()
+			);
+			const bytes = await access.authorityBlob(ref.ref.$link, ref.size);
+			await verifyBlob(ref, bytes);
+			active();
+			const blob = new Blob([bytes], { type: ref.mimeType });
+			await this.#storage.authorityBlob(row, ref, active, await blob.arrayBuffer());
+			active();
+			return blob;
+		} catch (cause) {
+			active();
+			const error = toError(cause);
+			if (error.code === 'access-lost' || error.code === 'access-unconfirmed') {
+				await this.#storage.sharedResult(undefined, row, {
+					code: error.code,
+					message: error.message
+				});
+				await this.#changed([row.uri], 'remote');
+			}
+			throw error;
+		}
+	}
 	async #getBlob(
 		ref: AtprotoBlob,
 		options: { space?: string; author?: Did; cachedOnly?: boolean }
 	): Promise<Blob | undefined> {
 		this.#assertOpen();
+		if (options.space) {
+			const generation = this.#generation;
+			const { uri, authority } = this.#resolve(options.space);
+			const selection = this.#joined.get(uri);
+			const row = await this.#storage.space(uri);
+			if (authority !== this.did) {
+				if (generation !== this.#generation)
+					throw new SpacesError('disconnected', 'Connection changed.');
+				if (
+					!row?.joined?.authorityOnly ||
+					row.joined.generation !== selection ||
+					options.author !== authority ||
+					!this.#selected(row)
+				)
+					throw new SpacesError('access-unconfirmed', 'Select the authority and Space first.');
+				return this.#authorityBlob(row, ref, !!options.cachedOnly);
+			}
+			if (row?.joined) throw new SpacesError('unsupported', 'Use personal mode for owner blobs.');
+		}
 		const cid = ref.ref.$link;
 		const cached = await this.#storage.blob(cid);
 		this.#assertOpen();
@@ -612,6 +745,21 @@ export class Spaces {
 		return blob;
 	}
 
+	/** Explicit recovery only. No sync, rejoin or collection query reads this store. */
+	readonly drafts = {
+		list: async () => {
+			this.#assertOpen();
+			const rows = await this.#storage.drafts();
+			this.#assertOpen();
+			return rows;
+		},
+		discard: async (id: string) => {
+			this.#assertOpen();
+			const uri = await this.#storage.discardDraft(id);
+			if (uri) await this.#changed([uri], 'local');
+		}
+	};
+
 	// ---- conflict copies ----
 	readonly conflicts = {
 		/** Losing local versions, oldest first. Kept until resolved. */
@@ -620,7 +768,7 @@ export class Spaces {
 			const rows = await this.#storage.conflicts(
 				options.space === undefined ? undefined : this.#resolve(options.space).uri
 			);
-			return rows.sort((a, b) => a.at - b.at);
+			return this.#visible(rows.sort((a, b) => a.at - b.at));
 		},
 		/** Discard a copy, after the app has merged or kept what it needs from it. */
 		resolve: async (id: string): Promise<void> => {
@@ -635,11 +783,18 @@ export class Spaces {
 	 * A space's member list. Owner-only and online-only: these call the server directly and
 	 * are not queued. Needs the `manage=update` grant for `put` and `remove`.
 	 *
-	 * Adding a member lets that account read and write the space through its own server.
-	 * This library does not yet read what other members write: see `writers()`.
+	 * shareReadOnly grants read access to the whole private Space, without changing policy.
 	 */
 	members(space: string) {
 		const { uri, authority } = this.#resolve(space);
+		// The authority retains access independently of any member-list entry.
+		const restrict = (dids: readonly Did[], action: 'pause' | 'purge') =>
+			restrictSharedCopies(
+				this.spaceType,
+				uri,
+				dids.filter((did) => did !== authority),
+				action
+			);
 		const online = () => {
 			this.#assertOpen();
 			if (authority !== this.did)
@@ -652,43 +807,85 @@ export class Spaces {
 				const { remote, controller } = online();
 				return remote.listMembers(uri, controller.signal);
 			},
+			shareReadOnly: async (did: Did): Promise<void> => {
+				const { remote, controller } = online();
+				if (!isDid(did) || did === authority)
+					throw new SpacesError('invalid-record', 'Expected another account DID.');
+				const info = await this.getSpace(uri);
+				if (!info || info.shared || info.state !== 'synced')
+					throw new SpacesError('busy', 'Sync the personal Space before sharing.');
+				await remote.checkPolicy(uri, controller.signal, true);
+				controller.signal.throwIfAborted();
+				await remote.putMembers(uri, [{ did, read: true, write: false }], controller.signal);
+				await restrict([did], 'pause');
+			},
 			put: async (members: readonly Member[]): Promise<void> => {
 				const { remote, controller } = online();
-				return remote.putMembers(uri, members, controller.signal);
+				for (let i = 0; i < members.length; i += 100) {
+					const chunk = members.slice(i, i + 100).map((member) => ({ ...member }));
+					await remote.putMembers(uri, chunk, controller.signal);
+					// Last grant per DID wins within this acknowledged commit.
+					const final = new Map(chunk.map((member) => [member.did, member]));
+					await restrict(
+						[...final.values()].filter((m) => !m.read).map((m) => m.did),
+						'purge'
+					);
+					await restrict(
+						[...final.values()].filter((m) => m.read && !m.write).map((m) => m.did),
+						'pause'
+					);
+				}
 			},
 			remove: async (dids: readonly Did[]): Promise<void> => {
 				const { remote, controller } = online();
-				return remote.removeMembers(uri, dids, controller.signal);
+				for (let i = 0; i < dids.length; i += 100) {
+					const chunk = dids.slice(i, i + 100);
+					await remote.removeMembers(uri, chunk, controller.signal);
+					await restrict(chunk, 'purge');
+				}
 			}
 		};
 	}
-	/**
-	 * NOT IMPLEMENTED. Add a space another account owns to this dataset.
-	 *
-	 * Needs: the `read` action for that authority in the OAuth grant; `listSpaces` without the
-	 * `spaceDid` filter (it also returns spaces the account has written to, but a member who has
-	 * not written yet learns of a space only from an invitation); and the reader in `writers()`.
-	 */
-	joinSpace(_uri: string): Promise<never> {
-		return Promise.reject(
-			new SpacesError('not-implemented', 'Spaces owned by another account are not implemented.')
-		);
+	/** Select a shared Space for this instance. Never changes policy or membership. */
+	async joinSpace(uri: string, options: { authorityOnly?: boolean } = {}): Promise<SpaceInfo> {
+		this.#assertOpen();
+		if (!uri.startsWith('at:space/') || !this.#collections.length)
+			throw new SpacesError(
+				'invalid-record',
+				'Expected a full Space URI and configured sharedCollections.'
+			);
+		if (!this.#channel)
+			throw new SpacesError('unsupported', 'Shared Spaces require BroadcastChannel.');
+		const ref = this.#resolve(uri);
+		if (ref.authority === this.did && this.#running) await this.#running.catch(() => {});
+		this.#assertOpen();
+		if (options.authorityOnly && ref.authority === this.did)
+			throw new SpacesError('unsafe-space', 'Use the personal Space for your own records.');
+		const row = await this.#storage.join(ref, this.#collections, options.authorityOnly);
+		this.#assertOpen();
+		this.#joined.set(uri, row.joined!.generation);
+		await this.#changed([uri], 'local');
+		if (this.#connection) this.#timer('full', 25);
+		return this.#info(row, (await this.#storage.pending(uri)).length);
 	}
-	/**
-	 * NOT IMPLEMENTED. Other accounts' repos in a space.
-	 *
-	 * Needs, per space: a delegation token from the account's server
-	 * (`com.atproto.space.getDelegationToken`), exchanged at the authority's server for a space
-	 * credential bound to a P-256 key held in the browser (`authorizeSpaceSync`), `listWriters`
-	 * there, and per writer a `getRepo` from that writer's server with a signed request
-	 * (`createSpaceSigHeaders`), a fresh KEM exchange against the writer's `#atproto_kem` key
-	 * (`encapsulate`) and MAC verification of the commit (`verifyRepoStar`), all from
-	 * `@atproto/space`. Rows are already keyed by author, so the result has a place to go.
-	 */
-	writers(_space: string): Promise<never> {
-		return Promise.reject(
-			new SpacesError('not-implemented', 'Reading other writers of a space is not implemented.')
-		);
+	/** Explicit local erasure, including unsent changes. No remote effects. */
+	async forgetSpace(uri: string) {
+		this.#assertOpen();
+		const generation = this.#joined.get(uri) ?? this.#erasable.get(uri);
+		if (!generation) throw new SpacesError('closed', 'No current shared copy for this URI.');
+		await this.#storage.forget(uri, generation);
+		if (this.#joined.get(uri) === generation) this.#joined.delete(uri);
+		this.#erasable.delete(uri);
+		await this.#changed([uri], 'local');
+	}
+	/** Verified writers, not members or a proof of access. */
+	async writers(space: string): Promise<Did[]> {
+		this.#assertOpen();
+		const row = await this.#storage.space(this.#resolve(space).uri);
+		this.#assertOpen();
+		return row?.joined && visible(row) && row.joined.generation === this.#joined.get(row.uri)
+			? (Object.keys(row.joined.writers).sort() as Did[])
+			: [];
 	}
 
 	// ---- connection ----
@@ -733,6 +930,7 @@ export class Spaces {
 	close(): Promise<void> {
 		if (this.#closed) return this.#closing ?? Promise.resolve();
 		this.#closed = true;
+		this.#joined.clear();
 		++this.#generation;
 		clearInterval(this.#interval);
 		this.#channel?.close();
@@ -797,7 +995,7 @@ export class Spaces {
 			const last = (await this.#storage.meta().catch(() => undefined))?.lastFullAt ?? 0;
 			// A negative age means the clock was set back: do not wait for it to catch up.
 			const age = Date.now() - last;
-			if (age >= 0 && age < fresh) return;
+			if (!this.#joined.size && age >= 0 && age < fresh) return;
 			if (this.#closed || !this.#connection || this.#running) return;
 		}
 		await this.#start(kind, false, {}).catch(() => {});
@@ -809,7 +1007,17 @@ export class Spaces {
 	 */
 	async sync(options: SyncOptions = {}): Promise<void> {
 		this.#assertOpen();
+		options = { ...options };
+		const consent = options.resumePending && this.#joined.get(options.resumePending);
+		const connection = this.#connection;
 		while (this.#running) await this.#running.catch(() => {});
+		if (
+			options.resumePending &&
+			(!consent ||
+				this.#joined.get(options.resumePending) !== consent ||
+				connection !== this.#connection)
+		)
+			throw new SpacesError('closed', 'Stale shared consent.');
 		this.#assertOpen();
 		if (!this.#connection)
 			throw new SpacesError(
@@ -889,30 +1097,27 @@ export class Spaces {
 			active();
 			this.#setStatus('syncing');
 
-			let listed: Map<string, { digest: string }> | undefined;
-			if (kind === 'full') {
-				const listing = await remote.listSpaces(signal);
-				listed = listing;
-				active();
-				const added = await this.#storage.reconcile(
-					owner,
-					listing,
-					(uri) => {
-						const parsed = parseSpaceUri(uri);
-						return parsed && { authority: parsed.authority, key: parsed.key };
-					},
-					options.acceptRemoteDeletions ?? false
-				);
-				for (const uri of added) this.#note(uri);
-			}
+			const listed = kind === 'full' ? new Map<string, { digest: string }>() : undefined;
 			const [rows, counts] = await Promise.all([
 				this.#storage.spaces(),
 				this.#storage.pendingCounts()
 			]);
 			const now = Date.now();
-			const jobs = rows.filter((row) => {
+			const local = new Map(rows.map((row) => [row.uri, row]));
+			const jobs = new Map<string, SpaceRow>();
+			// Only one shared projection is staged at a time, even in a four-worker pass.
+			let sharedQueue = Promise.resolve();
+			const enqueue = (row: SpaceRow) => {
+				if (
+					row.joined &&
+					(row.joined.status === 'lost' ||
+						(!listed && row.joined.status === 'paused') ||
+						this.#joined.get(row.uri) !== row.joined.generation)
+				)
+					return;
 				const digest = listed?.get(row.uri)?.digest;
 				const work =
+					(row.joined && listed) ||
 					row.create ||
 					row.remove ||
 					counts.has(row.uri) ||
@@ -925,26 +1130,175 @@ export class Spaces {
 							// record that needed an upload was deleted): a space in sync clears it.
 							!!row.error));
 				// A space that keeps failing waits its turn, unless the user asked.
-				return work && (explicit || !row.retryAt || row.retryAt <= now);
-			});
+				if (work && (explicit || !row.retryAt || row.retryAt <= now)) jobs.set(row.uri, row);
+			};
 
-			let fatal: SpacesError | undefined,
-				next = 0;
+			// The producer and four workers share one notification. A worker claims a job
+			// synchronously; changing the preference never restarts work already claimed.
+			let wake!: () => void;
+			const wait = () =>
+				new Promise<void>((resolve) => {
+					wake = resolve;
+				});
+			let changed = wait();
+			const notify = () => {
+				wake();
+				changed = wait();
+			};
+			this.#wakeWorkers = notify;
+			let listing = !!listed,
+				done = false;
+			const probing = new Set<string>(),
+				tried = new Set<string>();
+			const discover = async (uris: string[]) => {
+				const unknown = uris.filter((uri) => !local.get(uri)?.remote);
+				if (unknown.length) {
+					for (const row of await this.#storage.discover(
+						owner,
+						unknown.map((uri) => this.#resolve(uri))
+					)) {
+						local.set(row.uri, row);
+						this.#note(row.uri);
+					}
+				}
+				for (const uri of uris) {
+					const row = local.get(uri)!;
+					// Defer pending writes and deletes (which can shift a cursor) until pagination ends.
+					if (!row.remove && !counts.has(uri)) enqueue(row);
+				}
+				notify();
+			};
+			const produce = async () => {
+				if (listed) {
+					for await (const page of remote.listSpaces(signal)) {
+						active();
+						const ready: string[] = [];
+						for (const [uri, view] of page) {
+							if (listed.has(uri))
+								throw new SpacesError('invalid-snapshot', 'Duplicate space in listing.');
+							listed.set(uri, view);
+							if (!probing.has(uri)) ready.push(uri);
+						}
+						await discover(ready);
+					}
+					listing = false;
+					while (probing.size) {
+						active();
+						await changed;
+					}
+					active();
+					if (
+						!options.acceptRemoteDeletions &&
+						!listed.size &&
+						[...local.values()].filter((row) => row.remote && !row.remove && !row.joined).length >=
+							2
+					)
+						throw new SpacesError(
+							'remote-missing',
+							'The server lists no spaces of this type, though several were synced before. Nothing was removed here.'
+						);
+				}
+				for (const row of local.values()) {
+					if (!listed?.has(row.uri) || row.remove || counts.has(row.uri)) enqueue(row);
+				}
+				done = true;
+				notify();
+			};
+			// Only speculate for uncached keys. A probe reserves its URI across page arrival.
+			// Missing/unsafe hints create no rows; listed spaces still get normal error handling.
+			const probe = async (uri: string) => {
+				tried.add(uri);
+				probing.add(uri);
+				try {
+					await remote.checkPolicy(uri, signal);
+					const digest = (await remote.latestDigest(uri, signal)) ?? EMPTY_DIGEST;
+					const snapshot =
+						digest === EMPTY_DIGEST ? { digest, records: [] } : await remote.getRepo(uri, signal);
+					if (snapshot.digest === digest) {
+						active();
+						const row = await this.#storage.prefetch(owner, this.#resolve(uri), snapshot);
+						if (row) {
+							local.set(uri, row);
+							this.#note(uri);
+						}
+					}
+				} catch (cause) {
+					if (DATASET_ERRORS.has(toError(cause).code) || signal.aborted) throw cause;
+				}
+				if (listed?.has(uri)) await discover([uri]);
+				probing.delete(uri);
+				notify();
+			};
 			const worker = async () => {
-				while (!fatal && next < jobs.length) {
-					const row = jobs[next++]!;
+				while (true) {
+					active();
+					const preferred = this.#priorities.find(
+						(uri) =>
+							jobs.has(uri) ||
+							(listing &&
+								tried.size < CONCURRENCY &&
+								!tried.has(uri) &&
+								!local.has(uri) &&
+								!listed?.has(uri))
+					);
+					if (preferred && !jobs.has(preferred)) {
+						await probe(preferred);
+						continue;
+					}
+					const row = preferred ? jobs.get(preferred) : jobs.values().next().value;
+					if (!row) {
+						if (done) return;
+						await changed;
+						continue;
+					}
+					jobs.delete(row.uri);
 					try {
 						active();
+						if (row.joined) {
+							const { syncJoined } = await import('./shared.js');
+							const run = sharedQueue.then(() =>
+								syncJoined(
+									this.#storage,
+									owner,
+									row,
+									remote.auth,
+									signal,
+									options.resumePending === row.uri,
+									(copies) => this.#note(row.uri, copies)
+								)
+							);
+							sharedQueue = run.catch(() => {});
+							await run;
+							active();
+							await this.#storage.sharedResult(owner, row);
+							this.#note(row.uri);
+							continue;
+						}
 						await this.#syncSpace(row, listed, owner, remote, signal);
 						active();
 						await this.#storage.spaceResult(owner, row.uri, undefined);
 					} catch (cause) {
 						const error = toError(cause);
+						if (
+							row.joined &&
+							!signal.aborted &&
+							!['busy', 'closed', 'disconnected', 'storage-error', 'quota'].includes(error.code)
+						) {
+							// SDK transport wrappers can turn an interrupted generation guard into network.
+							if (error.code === 'network') await this.#storage.guardJoined(owner, row);
+							await this.#storage.sharedResult(
+								owner,
+								row,
+								{ code: error.code, message: error.message },
+								Date.now() + Math.min(30_000 * 2 ** row.attempts, 3600000)
+							);
+							this.#note(row.uri);
+							continue;
+						}
 						// The upload limit concerns only records with new blobs: the pass goes on.
 						const uploads = error instanceof BlobRateLimited;
 						if ((DATASET_ERRORS.has(error.code) && !uploads) || signal.aborted) {
-							fatal ??= error;
-							return;
+							throw error;
 						}
 						// Confirm a disappearance in a full pass.
 						if (error.code === 'space-missing' && kind === 'push') this.#want = 'full';
@@ -963,8 +1317,17 @@ export class Spaces {
 					this.#note(row.uri);
 				}
 			};
-			await Promise.all(Array.from({ length: Math.min(CONCURRENCY, jobs.length) }, worker));
-			if (fatal) throw fatal;
+			const tasks = [produce(), ...Array.from({ length: CONCURRENCY }, worker)];
+			try {
+				await Promise.all(tasks);
+			} catch (error) {
+				pass.abort();
+				notify();
+				await Promise.allSettled(tasks);
+				throw error;
+			} finally {
+				this.#wakeWorkers = undefined;
+			}
 			active();
 			await this.#storage.completed(owner, kind === 'full');
 			this.#failures = 0;
@@ -1488,6 +1851,7 @@ export class SpaceCollection<S extends RecordSchema> {
 			...(operation.options ? { options: { ...operation.options } } : {})
 		});
 		built.set(frozen, this.data);
+		if ('space' in frozen) this.data.bindGeneration(frozen, frozen.space);
 		if (!frozen.options?.replaceInvalid)
 			guards.set(frozen, (previous) => {
 				if (!isValid(this.schema, previous.value))
@@ -1523,6 +1887,15 @@ export class SpaceCollection<S extends RecordSchema> {
 
 /** Record operations a collection built, and so validated. `batch()` takes no others. */
 const built = new WeakMap<BatchOperation, Spaces>();
+const generations = new WeakMap<BatchOperation, string>();
+const emptyCounts = (): NonNullable<SyncState['personal']> => ({
+	pendingCount: 0,
+	pendingSpaces: 0,
+	spaceCount: 0,
+	loadingSpaces: 0,
+	errorSpaces: 0,
+	failedDeletions: []
+});
 /**
  * Known to the server, but not safe to show as complete: not downloaded or not checked yet.
  * A space whose last attempt failed (a refused policy, a bad archive) is an error, not loading.
@@ -1531,7 +1904,9 @@ const isLoading = (row: SpaceRow) =>
 	row.remote &&
 	!row.create &&
 	!row.error &&
-	(row.digest === undefined || row.policyCheckedAt === undefined);
+	(row.joined
+		? row.joined.status === 'new' || !!row.joined.refetch
+		: row.digest === undefined || row.policyCheckedAt === undefined);
 /** Freeze a value and everything in it. */
 function deepFreeze<T>(value: T): T {
 	if (value && typeof value === 'object' && !Object.isFrozen(value)) {

@@ -89,8 +89,8 @@ describe('local dataset', () => {
 			data.createSpace({ key: 'q', members: [{ did: BOB, read: true, write: false }] }),
 			'not-implemented'
 		);
-		await rejects(data.joinSpace(uri('x', BOB)), 'not-implemented');
-		await rejects(data.writers('p'), 'not-implemented');
+		await rejects(data.joinSpace('p'), 'invalid-record');
+		expect(await data.writers('p')).toEqual([]);
 	});
 	it('batch is all or nothing', async () => {
 		const data = await open('a');
@@ -422,6 +422,11 @@ describe('sync', () => {
 		};
 		await a.sync();
 		expect(a.getSyncState()).toMatchObject({ pendingCount: 1, failedDeletions: [{ key: 'p' }] });
+		expect(a.getSyncState().personal).toMatchObject({
+			pendingCount: 1,
+			errorSpaces: 1,
+			failedDeletions: [{ key: 'p' }]
+		});
 		expect(pds.spaces.has(uri('p'))).toBe(true);
 		pds.intercept = undefined;
 		await a.sync();

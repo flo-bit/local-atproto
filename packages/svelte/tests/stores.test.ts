@@ -59,6 +59,23 @@ describe('Svelte stores', () => {
 		stopUri();
 		stops.forEach((stop) => stop());
 	});
+	it('does not blank another tab on an identical personal save', async () => {
+		const a = await open('a'),
+			b = await open('a');
+		await a.createSpace({ key: 'note' });
+		const notes = a.collection(schema);
+		await notes.put('note', 'self', note('saved'));
+		const store = collectionStore(b.collection(schema));
+		const seen: number[] = [];
+		const stop = store.subscribe((state) => seen.push(state.data.length));
+		await vi.waitFor(() => expect(get(store).data).toHaveLength(1));
+		seen.length = 0;
+		await notes.put('note', 'self', note('saved'));
+		await notes.put('note', 'self', note('edited'));
+		await vi.waitFor(() => expect(get(store).data[0]).toMatchObject({ value: note('edited') }));
+		expect(seen).not.toContain(0);
+		stop();
+	});
 	it('shows conflict copies as they appear', async () => {
 		const pds = new MockPds();
 		const a = await open('a'),

@@ -60,7 +60,9 @@ interface SpaceInfo {
 	uri: string; // at:space/{authority}/{spaceType}/{key}
 	authority: Did;
 	key: string;
-	owned: boolean; // authority is this account (always true today)
+	owned: boolean; // authority is this account
+	shared?: 'new' | 'active' | 'blocked' | 'paused' | 'lost';
+	writable?: boolean; // last verified shared grant
 	state: 'local' | 'loading' | 'synced' | 'pending' | 'error';
 	pendingCount: number; // record writes waiting in this space
 	error?: { code: SpacesErrorCode; message: string };
@@ -107,7 +109,7 @@ type Entry<T> = {
 - `expectedRevision` is a local guard for editors: the write fails with `stale-record` unless the stored revision is that one (`0` means "must not exist").
 - A record the server holds that does not match the schema is returned as `{ valid: false, value }` and is protected: replacing or deleting it needs `{ replaceInvalid: true }`.
 - Records of collections the app never asks about stay on the server untouched.
-- Records are keyed by space, **author**, collection and record key. Today the author is always the account. `list()` sorts by space key, authority, record key, author.
+- Records are keyed by space, **author**, collection and record key. Reads can name another author. Writes always target the account. `list()` sorts by space key, authority, record key, author.
 - `put` returns the row as it was committed. An acknowledgement from the server, or a pull that brings the same value, does not change `revision`; only a different value does.
 
 Size: a record may be at most 1 MiB in its CBOR encoding and its `putRecord` request at most 1,000,000 bytes of JSON. Larger values are refused at `put` with `invalid-record`. Put large bodies in blobs.
@@ -153,7 +155,11 @@ await data.blobs.prune(); // drop cached bytes nothing refers to, older than a d
 3. Spaces created here are created on the server; spaces deleted here are deleted there; spaces missing from the listing are removed here only after `getSpace` confirms they are gone.
 4. For spaces with pending writes: blobs are uploaded; then the space's current state and its policy are asked again, together (`getLatestCommit` and `getSpace` in parallel), and the space is pulled if it moved; then the writes go out, one record as `putRecord` / `deleteRecord`, several as one `com.atproto.space.applyWrites` commit (up to 200 per request). Before each request the CID of what it carries is noted on the record, computed locally with the server's codec; see [Conflicts](#conflicts) for why.
 
-Spaces are worked on four at a time.
+Spaces are worked on four at a time, alongside one paginated listing. Confirmed spaces can load and emit `changed` events while later pages are still arriving. `spaceCount` is the number known so far; `loadingSpaces === 0` does not mean discovery finished. Use the pass status or await `sync()` for completion. An interrupted or malformed listing fails the pass without reconciling omissions or advancing the successful sync time; verified progress remains local. A valid-looking but incomplete final page cannot be detected from pagination alone: see [Safety stop](#safety-stop).
+
+`data.prioritize([openKey, ...visibleKeys])` synchronously replaces this instance's preferences, most important first. Pass owned space **keys**, not URIs (`invalid-record` for invalid keys); duplicates count once. Call before `connect()` or during a pass. `data.prioritize([])` clears the hint. The next free worker prefers eligible queued keys; running requests aren't cancelled, completion order isn't guaranteed, and the rest of the finite queue still runs. This does not start a pass, override backoff, persist preferences or direct another tab's sync.
+
+During discovery, workers can also try up to four distinct uncached, unlisted preferred keys per full pass. Each direct read checks the owned space and policy, gets the latest commit, and verifies any fetched archive against that digest before caching. It never creates a space on the server. An unsuccessful speculative lookup isn't evidence of deletion; a subsequently listed key gets normal sync and error handling. Dataset failures such as rate limits still stop the pass. A successful early read generally costs one extra `getLatestCommit`; absent hints can cost a policy lookup each pass until cleared. Cached keys wait for their page, preserving idle request counts.
 
 After its own writes the dataset computes the digest the server now has (the commit digest is a hash over the record CIDs, so it can be computed locally) and stores it. Its own writes therefore do not cause a download on the next pass.
 
@@ -171,7 +177,7 @@ Measured against the reference PDS (`integration/pds`) and identical against the
 | 50     | 1              | 101 (1 + 50 + 50)           | 101 (1 + 50 + 50)                   | 3                             | 3                    |
 | 500    | 6              | 1001 (1 + 500 + 500)        | 1006 (6 + 500 + 500)                | 8 (6 + 1 + 1)                 | 3                    |
 
-An idle pass is `floor(n / 100) + 1` requests: the server returns a cursor with every full page, so an exact multiple of 100 costs one extra, empty page. Nothing is requested per space. An edit costs 3 requests in 2 round trips: `getLatestCommit` and `getSpace` in parallel, then the write. (Debounced: a steady stream of typing is one push every few seconds, not one per keystroke.) The first upload of a new space with no images skips the two reads: the space was created a moment before by the same pass. With images it does not, because uploads take time. A full pass that finds an edit waiting costs one request more than a push pass would (the listing). The policy check doubles a new device's first pass, and 1006 requests are a third of the reference server's limit of 3,000 per five minutes per address. A changed space's policy is read in parallel with its download, so it costs a request but no waiting. Against the in-process PDS on a loaded laptop, the 500-space upload took about 15 s, the fresh download about 4.5 s and the idle pass about 60 ms; these are not network timings.
+Without speculative reads, an idle pass is `floor(n / 100) + 1` requests: the server returns a cursor with every full page, so an exact multiple of 100 costs one extra, empty page. Nothing is requested per space. An edit costs 3 requests in 2 round trips: `getLatestCommit` and `getSpace` in parallel, then the write. (Debounced: a steady stream of typing is one push every few seconds, not one per keystroke.) The first upload of a new space with no images skips the two reads: the space was created a moment before by the same pass. With images it does not, because uploads take time. A full pass that finds an edit waiting costs one request more than a push pass would (the listing). The policy check doubles a new device's first pass, and 1006 requests are a third of the reference server's limit of 3,000 per five minutes per address. A changed space's policy is read in parallel with its download, so it costs a request but no waiting. Against the in-process PDS on a loaded laptop, the 500-space upload took about 15 s, the fresh download about 4.5 s and the idle pass about 60 ms; these are not network timings.
 
 While a new device loads, `getSyncState()` has `spaceCount` and `loadingSpaces`, and each space is `loading` until its records are there. A space that was refused or failed is counted in `errorSpaces` instead, so a progress line like "Loading 3 of 5" ends.
 
@@ -237,7 +243,7 @@ Copies are kept until resolved, survive reloads, and keep their blobs cached. To
 
 Limits: the server has no compare-and-swap for space records, so one request's round trip remains between the last check and the write, in which another device's write is overwritten without a copy anywhere. Uploads, the rest of the pass and the other records of the space are outside that window: uploads come first, the check is made per space right before its write or deletion, and each `applyWrites` request is one commit. That request fails as a whole, and is redone against the new state, when it creates a record that appeared in that moment or updates one that vanished. If the redo meets another such change, the space shows `error.code: 'conflict'` and is tried again at its next retry (an edit in it, or `sync()`, retries at once). Writes are retried until acknowledged, so a write may be applied twice. An answer lost on the way back (a dropped connection, a proxy error, a reload) is not mistaken for another device's change: each record notes the CID of what it sent, and a pull that finds exactly that on the server counts as the acknowledgement. No field merging, no CRDT, no history.
 
-The "changed on the server" check for deleting a space looks at the account's own records in it. Once a space has members, what they wrote is not seen, and deleting the space deletes it for them. That belongs to reading other writers ([Sharing](#sharing-what-is-and-is-not-implemented)).
+The "changed on the server" check for deleting a space looks at the account's own records in it. Personal deletion does not check other writers. The library refuses `deleteSpace` on a joined Space; use `forgetSpace` for local erasure.
 
 ## Status, events and errors
 
@@ -281,6 +287,9 @@ const off = data.subscribe((event) => {
 | `quota`, `storage-error`  | IndexedDB refused; the write was not saved                                                                |
 | `busy`                    | Another tab is syncing (from an explicit `sync()`), or holds the data `eraseSpaces()` was asked to delete |
 | `disconnected`, `closed`  | The connection or instance went away                                                                      |
+| `access-unconfirmed`      | Shared access was not confirmed; the view is hidden                                                       |
+| `access-lost`             | Shared access was revoked; check `data.drafts.list()` for recoverable unsent work                         |
+| `resource-limit`          | A shared sync budget was exceeded. No partial pull was installed                                          |
 | `not-implemented`         | A sharing seam, see below                                                                                 |
 
 Server messages are never copied into errors or state.
@@ -341,7 +350,7 @@ The server does not validate records against app lexicons today (`validationStat
 
 ## Sharing: what is and is not implemented
 
-The design goal is that sharing a document later is only adding members to its space.
+Personal usage and `spaceScopes()` are unchanged. Explicitly joined Spaces use the same local records, outbox, conflicts, subscriptions and `data.sync()` as personal Spaces.
 
 **Implemented**
 
@@ -350,18 +359,75 @@ The design goal is that sharing a document later is only adding members to its s
 - `data.members(key)`: `list()`, `put([{ did, read, write }])`, `remove([did])`. Owner-only, online-only (not queued), a direct call to `com.atproto.memberspace.*`; every failure is a rejected promise. `put` and `remove` need `manage=update`. Checked against the reference PDS.
 - Events, stores and sort orders carry the authority (and `recordStore` takes an `author`), so a space of another account with the same key cannot be confused with an owned one.
 
-Adding a member lets that account read and write the space through its own server. **This library will not show the owner what the member wrote, and will not show the member the space at all**, until the parts below exist.
+### Read-only sharing
 
-**Not implemented, each rejecting with `not-implemented`**
+For one existing page in its own Space, the owner stays in personal mode. After explicit confirmation, on a synced page:
 
-- `data.writers(key)`: reading other accounts' repos in a space. Needs, per space: a delegation token from the account's server (`getDelegationToken`), exchanged at the authority's server for a space credential bound to a P-256 key the browser holds (`authorizeSpaceSync`); `listWriters` there; and for each writer a `getRepo` from that writer's server with a signed request (`createSpaceSigHeaders`), a fresh KEM exchange against the writer's published `#atproto_kem` key (`encapsulate`) and verification of the commit's MAC (`verifyRepoStar`). All helpers are in `@atproto/space`. Also needs the `read` action in the grant, storage for the credential key, and a per-writer digest in the dataset (today one digest per space).
+```ts
+await data.members(key).shareReadOnly(recipientDid);
+// Later: await data.members(key).remove([recipientDid]);
+```
+
+This checks the current owner policy is a private member list with hidden membership and sets the recipient's grant to read, not write. The grant covers **all records and blobs in the Space**, not just selected collections. This never updates the policy: replacing an unpublished policy is not an atomic patch. The policy check and member change also cannot be atomic. Keep personal scopes, adding `update` to `manage` for the owner. For readers add `space:com.example.notes.page?authority=*&collection=com.example.note&action=read` to metadata and login, narrowing the authority where possible. No public repo permissions or recipient upload grants are needed to view a page.
+
+```ts
+const data = await openSpaces({ did, spaceType, sharedCollections: ['com.example.note'] });
+await data.joinSpace(uri, { authorityOnly: true }); // full URI on every open, including offline
+await data.connect({ did, client }); // omit connect and sync when reopening offline
+await data.sync();
+const info = await data.getSpace(uri);
+if (info?.shared === 'active') {
+	const author = info.authority;
+	const entry = await data.collection(ComExampleNote.mainSchema).get(uri, 'self', { author });
+	// Use the full blob reference from this entry, not a CID placeholder:
+	// await data.blobs.get(ref, { space: uri, author });
+}
+```
+
+This mode verifies the Space credential and authority's MAC-authenticated repository directly. It does **not** establish that the policy is private, that the viewer is a named member or that other authors can be trusted. It reads no other repositories and never sends writes. Forget the joined copy before switching modes. Use `data.getSyncState().personal` for counts and failed deletions excluding joined rows.
+
+Download or prefetch images online to use them offline. On each miss the library obtains fresh authorization and checks size (up to 32 MiB) and raw CID before caching. Bytes are scoped to viewer, full URI and authority. Even cache hits require a matching reference in the current visible projection. `cachedOnly` skips downloads. An offline reader cannot detect removal. A blocked copy is hidden; confirmed loss or `forgetSpace` purges the bytes. Close on sign-out, discard UI results and object URLs on changes, and use `eraseSpaces` for device erasure. Other copies cannot be recalled.
+
+### Small shared Spaces
+
+Use a **private memberspace** whose owner deliberately set `publishPolicy: true` to make the policy readable inside the Space. The member list can stay private. The library never changes either setting. A read credential alone does not prove write access. If the owner also publishes members, sync verifies your member record and respects a read-only grant. Otherwise `writable` can be absent: an intended contributor can try a write, but the authority might not list it.
+
+```ts
+const data = await openSpaces({ did, spaceType, sharedCollections: ['com.example.note'] });
+const notes = data.collection(ComExampleNote.mainSchema);
+await data.joinSpace(uri); // also for the owner; local selection, never an invitation or grant
+await data.connect({ did, client });
+await data.sync();
+const info = await data.getSpace(uri);
+if (info?.error) throw new Error(info.error.code);
+if (info?.shared === 'active' && info.writable !== false) {
+	const mine = await notes.create(uri, { title: 'Tea', text: 'Bring the kettle' });
+	await notes.put(uri, mine.rkey, { title: 'Tea', text: 'Bring cups too' });
+}
+await data.sync();
+const current = await data.getSpace(uri);
+if (current?.unconfirmedWriters?.includes(did)) console.log('Not confirmed by the authority');
+const rows = await notes.list({ space: uri }); // entry.author identifies each contribution
+```
+
+- **Setup:** for example, use `createSpace(session, { spaceType, skey, policy: { $type: 'com.atproto.memberspace.policy', publishPolicy: true } })` from `@atmo-dev/contrail-spaces/consumer` to create a separate Space deliberately. Add members as above. Request `read` for shared reads and `create`, `update`, `delete` for the intended writes, with named collections and authority. The [fixture](integration/pds/sandbox/shared-config.mjs) explicitly requests all four actions (omitting `action` is their canonical form) and `authority=*`; narrow where possible. Only the owner needs management. Use a normal atcute `Client` with the viewer's own OAuth handler. Optional `connect({ did, client, fetch })` takes an **anonymous** transport for DID resolution and signed reads, never an OAuth handler.
+- **Selection:** remember each full URI per viewer. Call `joinSpace(uri)` on every new instance, including an offline reopen. Finish pending personal edits and resolve conflicts before selecting an owned Space. Use the same `sharedCollections` across tabs. Joining with a changed set fences older tabs and forces a refetch. Removed collections leave the shared projection and recoverable unsent values move to local drafts. Nonselected personal collections in an owned Space are hidden while joined, not synchronized as shared data. `createSpacesSession` accepts it too. Read another author's row with `notes.get(uri, rkey, { author })`. `put`, `delete` and batch writes always target your repo. Two authors can use the same key. `data.writers(uri)` lists verified repositories, not members.
+- **Sync:** inspect `getSpace(uri).error` after a pass. `shared` starts `new` and becomes `active` on a verified pull. Local edits then work offline. `writable` reflects the last verified grant, not permission to skip rechecking it. Refresh and reconnect use the same sync loop. Network and login failures retain data. The app supplies any offline shell. Close on sign-out or account switch; reconnect the same dataset on same-DID client replacement.
+- **Contribution status:** `entry.pending` concerns your own outbox. Own-PDS read-back can clear it even when a notification is refused. Check `info.unconfirmedWriters` and `syncState.unconfirmedSpaces` too. Affected Spaces stay `pending` or show an error. These are repository heads, not per-record receipts. A later authorized write can make **the entire current repo** discoverable, including earlier unlisted values. Review your own repo before consenting to resume. No automatic replay to force discovery.
+- **Access:** fresh authority `SpaceDeleted` or `AccountNotAuthorized` means `lost`. Owner removal through `members()` also erases the affected same-origin copy where database enumeration is available. `SpaceNotFound` or an unverifiable policy means `blocked`: hide without deleting. Clear displayed data on invalidation and discard outstanding UI reads. Read refresh continues with `paused` drafts. Only after user confirmation call `data.sync({ resumePending: uri })`. Offline devices cannot detect removal, and an unobserved revoke/regrant with the same grant is indistinguishable. Requests already submitted cannot be recalled.
+- **Recovery:** confirmed loss removes synchronized records, queued deletes, conflicts and the send queue. Only the viewer's own unsent values and local conflict edits survive as separate, local-only drafts. Uncertain values carry `possiblySent: true`; acknowledged content and remote bases are excluded. After a network failure the next verified own-repo read reconciles delivery before retrying. Explicitly read `const drafts = await data.drafts.list()` for this account and Space type, export e.g. `JSON.stringify(drafts)`, and erase individually with `await data.drafts.discard(id)`. They persist across close and rejoin until discarded, forgotten, device erase or browser eviction. Neither rejoining nor resuming pending writes restores them. `data.forgetSpace(uri)` erases a stored joined copy **including pending work and recovery drafts** even before selection on a fresh instance, not membership or server records. An owner's records can be rediscovered by personal sync.
+- **Completeness:** `listWriters` is discovery, not a signed exhaustive set. For other writers, only a verified head matching the listed revision and digest is installed. An omission retains the previous projection without marking work pending. A newer unlisted head keeps the confirmed projection and flags the discrepancy. An explicit `repoRemoved` withdraws that other writer's projection and checkpoint, not their records on their PDS. Unknown omitted writers cannot be detected. There is no global point-in-time snapshot or proof another client saw a write.
+- **Verification:** each refresh checks the published policy with a fresh record MAC. A matching directory checkpoint skips another writer's unchanged archive. The viewer's own repo is checked directly. `listRepoOps` authenticates each page's commit, not the log: sync checks ordered revisions, path transitions, final value CIDs and the complete resulting LtHash, including unselected collections. A gap, inconsistent log or unsupported method falls back once to a fully drained MAC-verified STAR. Selected previous CIDs are also checked in the install transaction; mismatch aborts and requests a fresh pull next time. Checkpoints and all selected changes commit together. Network failures, regressing heads and invalid replacements leave the prior projection intact.
+- **Bounds:** one shared Space staged at a time per pass, writers sequentially. Per Space including write read-backs: 2,048 transport requests, 64 MiB combined repository, directory and policy bodies, 100,000 archive records plus operations combined. Individual limits: 32 MiB STAR, 8 MiB operation page, 1 MiB directory or policy response. Follow up to 100 directory pages of 100; after 100 operation pages of 50 try a full replacement instead. These bound work and in-memory staging, not exact heap usage. `resource-limit` stops the pass for that Space without installing a partial pull. Completed writes are not rolled back. No contributor blob transfer, public or managed policy, invitations, general feeds, CRDT or server-side compare-and-swap. See [measurements](integration/pds/README.md).
+- **Upgrade:** close older builds. IndexedDB v4 adds a separate recovery store and preserves existing personal and unified records, conflicts and pending work. Older versions cannot open the upgraded database. BroadcastChannel is required for shared selection.
+
+**Still out of scope**
+
 - Deleting a space with members does not look at what they wrote (see [Conflicts](#conflicts)).
-- A later credential store needs a database upgrade from version 1 to 2; the upgrade code must then branch on the old version.
-- `data.joinSpace(uri)`: a space another account owns. Needs the reader above, `listSpaces` without the authority filter (it also lists spaces the account has written to; a member who has not written yet learns of a space only from an invitation), and grants with that authority.
 - `createSpace({ key, members })`: accepted in the signature, refused unless `members` is empty. Needs `manage=update` at creation and a queued member change.
 - **Invitations**: nothing exists. The protocol's member list holds DIDs; an invitation link is an application feature on top of it (Contrail's Spaces extension has one design, with link verifiers kept in an owner-only space).
-- A member's blobs: `blobs.get(ref, { space, author })` takes the author, and refuses any author but the account.
-- Published policies and member lists (`publishPolicy`, `publishMembers`), public read or write, and managing-app policies are not used.
+- Blob transfer in multi-writer mode. Only personal and authority-only views support blobs.
+- The owner API does not publish policies or member lists. Shared sessions do not support public read/write, managing-app or group policies.
 
 ## Svelte and OAuth
 
@@ -445,7 +511,7 @@ OAuth itself (login, callback, refresh, DPoP, revocation) stays in `@svelte-atpr
 
 Built on `@atproto/space` **0.1.0** with `@atproto/lex-cbor`, `@atproto/lex-data` and `@atproto/lex-json` 0.1.11, as published; no overrides. atcute provides the HTTP client, record schemas and syntax checks.
 
-One thing found on the way: `rolldown` 1.2.3 (the bundler inside Vite 8.2.1) miscompiles the string encoder of `@atcute/cbor` 2.3.x for browsers: it drops a `return`, so every ASCII string of 1 to 1023 characters is written twice. That happens in the dev server's dependency pre-bundling and in production builds alike; Node is not affected, and rolldown 1.2.4 and later are correct. This repository is now on Vite 8.4 (rolldown 1.3). The library uses the reference CBOR codec regardless and does not depend on `@atcute/cbor`. To check an app: `encode('a').length` must be 2 in the built bundle.
+One thing found on the way: `rolldown` 1.2.3 (the bundler inside Vite 8.2.1) miscompiles the string encoder of `@atcute/cbor` 2.3.x for browsers: it drops a `return`, so every ASCII string of 1 to 1023 characters is written twice. That happens in the dev server's dependency pre-bundling and in production builds alike; Node is not affected, and rolldown 1.2.4 and later are correct. This repository is now on Vite 8.4 (rolldown 1.3). Owner sync uses the reference CBOR codec regardless. The experimental shared adapter uses `@atcute/cbor` through Groups; use a fixed bundler. To check an app: `encode('a').length` must be 2 in the built bundle.
 
 ## Testing
 
@@ -462,5 +528,7 @@ pds.requests; // { 'com.atproto.space.listSpaces': 1, ... }
 ```
 
 It has no OAuth, no scope checks and no lexicons. It is test tooling, not a development server.
+
+For shared coverage see the [two-PDS fixture](integration/pds/README.md). The personal mock does not issue Space credentials.
 
 What the test suites cover and what has been verified against real servers: [docs/development.md](./docs/development.md).

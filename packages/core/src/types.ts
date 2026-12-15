@@ -12,6 +12,8 @@ export interface OpenSpacesOptions {
 	did: Did;
 	/** The application's space type. Every space in the dataset has this type. */
 	spaceType: Nsid;
+	/** Collections to replicate in explicitly joined private Spaces. No additional OAuth grants are requested. */
+	sharedCollections?: readonly Nsid[];
 	/** Quiet time after a local write before it is sent. Default 2000 ms; a steady stream of edits is sent every five delays. */
 	syncDelay?: number;
 	/** Time between full passes while connected and visible. Default 30000 ms. */
@@ -20,7 +22,9 @@ export interface OpenSpacesOptions {
 export interface SpacesAuth {
 	did: Did;
 	/** The account's authenticated atcute client, e.g. from `@svelte-atproto/oauth/browser`. */
-	client: Pick<Client, 'get' | 'post'>;
+	client: Pick<Client, 'get' | 'post'> & Partial<Pick<Client, 'handler'>>;
+	/** Anonymous transport for DID resolution and signed shared reads. Never pass an OAuth handler. */
+	fetch?: (url: string | URL, init?: RequestInit) => Promise<Response>;
 }
 export interface SyncOptions {
 	/**
@@ -28,6 +32,8 @@ export interface SyncOptions {
 	 * Without it such a pass stops with `remote-missing` and removes nothing.
 	 */
 	acceptRemoteDeletions?: boolean;
+	/** Explicit consent to resume quarantined writes for this full URI only. */
+	resumePending?: string;
 }
 
 export type SpacesErrorCode =
@@ -36,6 +42,8 @@ export type SpacesErrorCode =
 	| 'exists'
 	| 'conflict'
 	| 'missing-blob'
+	| 'access-lost'
+	| 'access-unconfirmed'
 	| 'auth-required'
 	| 'permission-required'
 	| 'unsupported'
@@ -45,6 +53,7 @@ export type SpacesErrorCode =
 	| 'rate-limited'
 	| 'network'
 	| 'invalid-snapshot'
+	| 'resource-limit'
 	| 'storage-error'
 	| 'quota'
 	| 'busy'
@@ -78,8 +87,14 @@ export interface SpaceInfo {
 	uri: string;
 	authority: Did;
 	key: string;
-	/** The account is the space's authority. Always true until member spaces are implemented. */
+	/** The account is the space's authority. */
 	owned: boolean;
+	/** Only explicitly joined spaces. A blocked copy is hidden; paused drafts require consent. */
+	shared?: 'new' | 'active' | 'blocked' | 'paused' | 'lost';
+	/** Writer heads not currently confirmed by the authority. Never a membership list. */
+	unconfirmedWriters?: Did[];
+	/** Last verified member write grant. Absent for an unpublished member list. */
+	writable?: boolean;
 	/**
 	 * `local`: created here, not on the server yet. `loading`: listed by the server, its
 	 * records not downloaded yet. `pending`: on the server, with local writes waiting.
@@ -137,7 +152,21 @@ export type BatchOperation =
 	  }
 	| { type: 'delete'; space: string; collection: Nsid; rkey: string; options?: WriteOptions };
 
+/** Local-only user content recovered on confirmed loss, never read by sync. */
+export interface RecoveredDraft {
+	/** Delivery was not confirmed before access was lost. Never automatically replayed. */
+	possiblySent?: boolean;
+	id: string;
+	space: string;
+	author: Did;
+	collection: Nsid;
+	rkey: string;
+	value: Record<string, unknown>;
+}
+
 export interface ConflictCopy {
+	/** The local change may already have reached its writer. */
+	attempted?: boolean;
 	id: string;
 	space: string;
 	key: string;
@@ -160,10 +189,24 @@ export interface ConflictCopy {
 }
 
 export interface SyncState {
+	/** Same counters excluding all joined Spaces, including failed personal deletions. */
+	personal?: Required<
+		Pick<
+			SyncState,
+			| 'spaceCount'
+			| 'pendingSpaces'
+			| 'pendingCount'
+			| 'errorSpaces'
+			| 'loadingSpaces'
+			| 'failedDeletions'
+		>
+	>;
 	status: 'local-only' | 'idle' | 'syncing' | 'error' | 'closed';
 	/** Record writes plus space creates and deletes waiting. */
 	pendingCount: number;
 	pendingSpaces: number;
+	/** Spaces with one or more writer heads not confirmed by the authority. */
+	unconfirmedSpaces?: number;
 	/** Spaces in the dataset. */
 	spaceCount: number;
 	/** Of those, listed by the server but not downloaded yet. */
@@ -208,5 +251,14 @@ export interface RepoSnapshot {
 	/** Hex SHA-256 digest of the repo's set hash (the commit's `data`). */
 	digest: string;
 	revision?: string;
+	/** Shared: complete repository set hash, including collections not projected. */
+	state?: Uint8Array;
+	/** For a delta, path -> previous CID (null for a create). No other paths change. */
+	changes?: Map<string, string | null>;
+	unconfirmed?: boolean;
+	/** Keep the last confirmed projection rather than projecting a newer unlisted head. */
+	retain?: boolean;
+	/** Authority explicitly withdrew this other writer from its directory. */
+	withdrawn?: boolean;
 	records: Array<{ collection: Nsid; rkey: string; cid: string; record: Record<string, unknown> }>;
 }

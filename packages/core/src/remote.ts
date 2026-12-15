@@ -1,11 +1,18 @@
 import type {} from '@atcute/atproto';
 import type { Client, FailedClientResponse } from '@atcute/client';
 import type { Did, Nsid } from '@atcute/lexicons';
-import { isCid, isDid, isNsid, isRecordKey } from '@atcute/lexicons/syntax';
+import { isCid, isDid } from '@atcute/lexicons/syntax';
+import { parseSpaceUri, spaceUri } from './space-uri.js';
 import { encode } from '@atproto/lex-cbor';
 import { cidForCbor, parseCid, type LexValue } from '@atproto/lex-data';
 import { jsonToLex, lexToJson, parseLexBytes } from '@atproto/lex-json';
-import { MAX_RECORD_SIZE, RepoCommit, readRepoStar } from '@atproto/space';
+import {
+	MAX_RECORD_SIZE,
+	RepoCommit,
+	readRepoStar,
+	verifyRepoStar,
+	type VerifySpaceRepoParams
+} from '@atproto/space';
 import {
 	SpacesError,
 	type AtprotoBlob,
@@ -39,19 +46,7 @@ export function digestOf(records: Iterable<{ collection: Nsid; rkey: string; cid
 /** A repo with no records, or one that was never written. */
 export const EMPTY_DIGEST = digestOf([]);
 
-export const spaceUri = (authority: Did, spaceType: Nsid, key: string) =>
-	`at:space/${authority}/${spaceType}/${key}`;
-export function parseSpaceUri(
-	uri: string
-): { authority: Did; spaceType: Nsid; key: string } | undefined {
-	if (!uri.startsWith('at:space/')) return undefined;
-	const parts = uri.slice('at:space/'.length).split('/');
-	if (parts.length !== 3) return undefined;
-	const [authority, spaceType, key] = parts as [string, string, string];
-	return isDid(authority) && isNsid(spaceType) && isRecordKey(key)
-		? { authority, spaceType, key }
-		: undefined;
-}
+export { parseSpaceUri, spaceUri };
 
 function invalid(message: string): never {
 	throw new SpacesError('invalid-snapshot', message);
@@ -61,7 +56,7 @@ function object(value: unknown): Record<string, unknown> {
 		return invalid('Malformed server response.');
 	return value as Record<string, unknown>;
 }
-function commitDigest(value: unknown): string {
+export function commitDigest(value: unknown): string {
 	// Bytes in an archive, `{ $bytes }` in JSON.
 	const data =
 		value instanceof Uint8Array
@@ -87,7 +82,8 @@ export async function recordCid(record: Record<string, unknown>): Promise<string
 export async function readBoundedStream(
 	stream: ReadableStream<Uint8Array>,
 	maxBytes: number,
-	signal: AbortSignal
+	signal: AbortSignal,
+	limited = false
 ): Promise<Uint8Array<ArrayBuffer>> {
 	const reader = stream.getReader();
 	const abort = () => {
@@ -103,7 +99,11 @@ export async function readBoundedStream(
 			signal.throwIfAborted();
 			if (done) break;
 			length += value.length;
-			if (length > maxBytes) invalid(`Response exceeds the ${maxBytes}-byte download limit.`);
+			if (length > maxBytes) {
+				if (limited)
+					throw new SpacesError('resource-limit', 'The shared download exceeds the byte budget.');
+				invalid(`Response exceeds the ${maxBytes}-byte download limit.`);
+			}
 			chunks.push(value);
 		}
 		const bytes = new Uint8Array(length);
@@ -130,16 +130,24 @@ export async function readBoundedStream(
  */
 export async function decodeRepo(
 	bytes: Uint8Array,
-	expected: { did: string; space: string }
+	expected: { did: string; space: string },
+	proof?: VerifySpaceRepoParams,
+	limit = Infinity,
+	signal?: AbortSignal
 ): Promise<RepoSnapshot> {
 	try {
-		const repo = await readRepoStar([bytes]);
+		const repo = proof ? await verifyRepoStar([bytes], proof) : await readRepoStar([bytes]);
 		try {
 			const { commit } = repo;
 			if (commit.repo !== expected.did || commit.space !== expected.space)
 				return invalid('The archive is for another repo or space.');
 			const records: RepoSnapshot['records'] = [];
+			const checkpoint = proof ? new RepoCommit() : undefined;
 			for await (const { collection, rkey, record, cid } of repo.records) {
+				if (signal?.aborted) throw new SpacesError('disconnected', 'Interrupted archive.');
+				if (records.length >= limit)
+					throw new SpacesError('resource-limit', 'The shared pass exceeds the record budget.');
+				checkpoint?.add(collection, rkey, cid);
 				// The reader hashes the bytes as sent. Require them to be the canonical encoding
 				// too, so the CID is the one any writer would compute for this value.
 				const canonical = encode(record);
@@ -154,7 +162,12 @@ export async function decodeRepo(
 				});
 			}
 			// Only reached when the iterator ended without a set-hash mismatch.
-			return { digest: commitDigest(commit.data), revision: commit.rev, records };
+			return {
+				digest: commitDigest(commit.data),
+				revision: commit.rev,
+				records,
+				...(checkpoint ? { state: checkpoint.setHash.state() } : {})
+			};
 		} finally {
 			await repo[Symbol.asyncDispose]();
 		}
@@ -196,9 +209,9 @@ export function createRemote(auth: SpacesAuth, spaceType: Nsid) {
 	};
 	return {
 		did,
+		auth,
 		/** Every space of this type the account is the authority of, with its repo digest. */
-		async listSpaces(signal: AbortSignal): Promise<Map<string, ListedSpace>> {
-			const spaces = new Map<string, ListedSpace>();
+		async *listSpaces(signal: AbortSignal): AsyncGenerator<Map<string, ListedSpace>> {
 			const seen = new Set<string>();
 			let cursor: string | undefined;
 			do {
@@ -208,19 +221,23 @@ export function createRemote(auth: SpacesAuth, spaceType: Nsid) {
 					signal
 				);
 				if (!Array.isArray(page.spaces)) invalid('Malformed space listing.');
+				const spaces = new Map<string, ListedSpace>();
 				for (const item of page.spaces as unknown[]) {
 					const view = object(item);
 					const parsed = typeof view.space === 'string' ? parseSpaceUri(view.space) : undefined;
 					if (!parsed || parsed.authority !== did || parsed.spaceType !== spaceType)
 						invalid('The server listed a space that was not asked for.');
+					if (spaces.has(view.space as string)) invalid('Duplicate space in listing.');
 					spaces.set(view.space as string, {
 						// No commit data: the account has not written to its repo in the space.
 						digest: view.data === undefined ? EMPTY_DIGEST : commitDigest(view.data)
 					});
 				}
+				if (page.cursor !== undefined && (typeof page.cursor !== 'string' || !page.cursor))
+					invalid('Malformed space listing cursor.');
 				cursor = nextCursor(page.cursor, seen);
+				yield spaces;
 			} while (cursor);
-			return spaces;
 		},
 		/**
 		 * Returns `false` when a space with this key already exists. Such a space is not known
@@ -249,22 +266,37 @@ export function createRemote(auth: SpacesAuth, spaceType: Nsid) {
 		 * the policy and member list as records inside the space, readable by its members) do
 		 * not widen who can read the space, and are accepted.
 		 */
-		async checkPolicy(space: string, signal: AbortSignal): Promise<void> {
+		async checkPolicy(
+			space: string,
+			signal: AbortSignal,
+			requireHiddenMembers = false
+		): Promise<void> {
 			const policy = await getSpace(space, signal);
 			if (policy.$type !== MEMBER_POLICY)
 				throw new SpacesError(
 					'unsafe-space',
 					'This space has another kind of policy than this app uses. It was left untouched.'
 				);
-			if (policy.publicRead === true || policy.publicWrite === true)
+			if (
+				requireHiddenMembers &&
+				policy.publishMembers !== undefined &&
+				policy.publishMembers !== false
+			)
+				throw new SpacesError('unsafe-space', 'This Space does not keep membership private.');
+			if (
+				(policy.publicRead !== undefined && policy.publicRead !== false) ||
+				(policy.publicWrite !== undefined && policy.publicWrite !== false)
+			)
 				throw new SpacesError('unsafe-space', 'This space is public. Nothing was written to it.');
 		},
-		async deleteSpace(space: string, signal: AbortSignal): Promise<void> {
+		async deleteSpace(space: string, signal: AbortSignal): Promise<boolean> {
 			try {
 				await post('com.atproto.space.deleteSpace', { space }, signal, null);
+				return true;
 			} catch (error) {
-				// Already gone is what was asked for.
+				// Already gone is what the owner asked for, but isn't confirmation for a shared cache.
 				if (!(error instanceof SpacesError) || error.code !== 'space-missing') throw error;
+				return false;
 			}
 		},
 		/**
@@ -438,22 +470,10 @@ export function createRemote(auth: SpacesAuth, spaceType: Nsid) {
 			return members;
 		},
 		async putMembers(space: string, members: readonly Member[], signal: AbortSignal) {
-			for (let i = 0; i < members.length; i += 100)
-				await post(
-					'com.atproto.memberspace.putMembers',
-					{ space, members: members.slice(i, i + 100) },
-					signal,
-					null
-				);
+			await post('com.atproto.memberspace.putMembers', { space, members }, signal, null);
 		},
 		async removeMembers(space: string, dids: readonly Did[], signal: AbortSignal) {
-			for (let i = 0; i < dids.length; i += 100)
-				await post(
-					'com.atproto.memberspace.removeMembers',
-					{ space, dids: dids.slice(i, i + 100) },
-					signal,
-					null
-				);
+			await post('com.atproto.memberspace.removeMembers', { space, dids }, signal, null);
 		}
 	};
 }

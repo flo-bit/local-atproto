@@ -1,0 +1,12 @@
+diff --git a/dist/intercept-C4SROuri.mjs b/dist/intercept-C4SROuri.mjs
+index 29932f8037c46dbfe56f22697f4d95705192e5b9..6c96244e2e3c149d72375e4620ecc191a7a6d42a 100644
+--- a/dist/intercept-C4SROuri.mjs
++++ b/dist/intercept-C4SROuri.mjs
+@@ -58,6 +58,7 @@ const intercept = async ({ control, unowned }) => {
+ 		if (jetstreamUrl) jetstreamUrl.hostname = sandbox.hostname;
+ 		const forward = async (request) => {
+ 			const headers = new Headers(request.headers);
++			headers.delete("content-length");
+ 			headers.set(PROXY_URL_HEADER, request.url);
+ 			const body = request.method === "GET" || request.method === "HEAD" ? void 0 : await request.arrayBuffer();
+ 			try {
