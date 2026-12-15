@@ -149,7 +149,19 @@ export type BatchOperation =
 	  }
 	| { type: 'delete'; space: string; collection: Nsid; rkey: string; options?: WriteOptions };
 
+/** Local-only user content recovered on confirmed loss, never read by sync. */
+export interface RecoveredDraft {
+	id: string;
+	space: string;
+	author: Did;
+	collection: Nsid;
+	rkey: string;
+	value: Record<string, unknown>;
+}
+
 export interface ConflictCopy {
+	/** The local change may already have reached its writer. */
+	attempted?: boolean;
 	id: string;
 	space: string;
 	key: string;

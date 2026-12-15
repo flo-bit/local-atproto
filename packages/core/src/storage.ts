@@ -6,6 +6,7 @@ import {
 	storageError,
 	type ConflictCopy,
 	type RepoSnapshot,
+	type RecoveredDraft,
 	type SpaceInfo,
 	type SpaceRef,
 	type SpacesErrorInfo,
@@ -30,6 +31,7 @@ export interface Joined {
 	status: NonNullable<SpaceInfo['shared']>;
 	writable?: boolean;
 	collections: Nsid[];
+	refetch?: boolean;
 	writers: Record<string, { revision: string; digest: string }>;
 }
 export function visible(row: SpaceRow) {
@@ -90,6 +92,8 @@ export interface RecordRow {
 	 * server is this browser's own write, not another device's.
 	 */
 	sent?: string | null;
+	/** The current edit was handed to the network. A later local edit starts fresh. */
+	attempted?: boolean;
 }
 export interface BlobRow {
 	cid: string;
@@ -111,6 +115,7 @@ interface Meta extends Identity {
 	lease?: { owner: string; expires: number };
 }
 interface Schema extends DBSchema {
+	drafts: { key: string; value: RecoveredDraft; indexes: { space: string } };
 	shared: { key: string; value: LegacyRow };
 	meta: { key: string; value: Meta };
 	spaces: { key: string; value: SpaceRow };
@@ -122,7 +127,7 @@ interface Schema extends DBSchema {
 	blobs: { key: string; value: BlobRow };
 	conflicts: { key: string; value: ConflictCopy; indexes: { space: string } };
 }
-type Store = 'meta' | 'spaces' | 'records' | 'blobs' | 'conflicts' | 'shared';
+type Store = 'drafts' | 'meta' | 'spaces' | 'records' | 'blobs' | 'conflicts' | 'shared';
 type Tx = IDBPTransaction<Schema, Store[], 'readwrite'>;
 
 /** @internal */
@@ -173,6 +178,31 @@ function checkOwner(owner: Meta | undefined, identity: Identity) {
 		);
 }
 
+function createDraftStore(db: IDBPDatabase<Schema>) {
+	db.createObjectStore('drafts', { keyPath: 'id' }).createIndex('space', 'space');
+}
+
+/** Copy only authored values, never a remote base, a queued deletion or an uncertain send. */
+async function recover(tx: Tx, uri: string, did: Did, except: readonly Nsid[] = []) {
+	const store = tx.objectStore('drafts');
+	const keep = (
+		{ author, collection, rkey }: Pick<RecordRow, 'author' | 'collection' | 'rkey'>,
+		value: Record<string, unknown>
+	) => {
+		if (author === did && !except.includes(collection))
+			return store.put({ id: crypto.randomUUID(), space: uri, author, collection, rkey, value });
+	};
+	for (const row of await tx.objectStore('records').index('space').getAll(uri)) {
+		if (row.dirty && !row.deleted && !(row.attempted ?? hasSent(row))) await keep(row, row.value);
+	}
+	for (const copy of await tx.objectStore('conflicts').index('space').getAll(uri)) {
+		if (copy.local && !copy.attempted) await keep(copy, copy.local);
+	}
+	const legacy = await tx.objectStore('shared').get(uri);
+	for (const entry of Object.values(legacy?.entries ?? {}))
+		if (entry.pending) await keep(entry, entry.value);
+}
+
 async function eraseRows(tx: Tx, uri: string) {
 	for (const name of ['records', 'conflicts'] as const) {
 		const store = tx.objectStore(name);
@@ -180,25 +210,25 @@ async function eraseRows(tx: Tx, uri: string) {
 	}
 }
 
-/** Never create or upgrade another account's DB, even if an erase races the lookup. */
+/** Never create another account's DB. Upgrade old shared DBs only to preserve their drafts. */
 async function restrictExisting(identity: Identity, uri: string, action: 'pause' | 'purge') {
 	let absent = false;
 	try {
 		const name = databaseName(identity);
-		const db = await openDB<Schema>(name, undefined, {
-			upgrade(_db, old, _next, tx) {
-				absent = old === 0;
+		const db = await openDB<Schema>(name, 4, {
+			upgrade(db, old, _next, tx) {
+				if (old === 2 || old === 3) {
+					createDraftStore(db);
+					return;
+				}
+				absent = old < 2;
 				void tx.done.catch(() => {}); // idb rejects both the opening request and the upgrade
 				tx.abort();
 			}
 		});
 		try {
-			if (db.version === 1) return;
-			if (db.version !== 2 && db.version !== 3)
-				throw new SpacesError('unsupported', 'Unexpected dataset version.');
 			checkOwner(await db.get('meta', 'owner'), identity);
 			if (action === 'pause') {
-				if (db.version === 2) return; // v2 drafts only migrate as manual conflict copies.
 				const tx = db.transaction('spaces', 'readwrite');
 				const row = await tx.store.get(uri);
 				if (row?.joined && visible(row)) {
@@ -208,13 +238,6 @@ async function restrictExisting(identity: Identity, uri: string, action: 'pause'
 				}
 				await tx.done;
 				notice(db.name);
-			} else if (db.version === 2) {
-				await db.delete('shared', uri);
-				if (typeof BroadcastChannel !== 'undefined') {
-					const channel = new BroadcastChannel(JSON.stringify([name, 'shared', uri]));
-					channel.postMessage(null);
-					channel.close();
-				}
 			} else await new Storage(db, identity).forget(uri);
 		} finally {
 			db.close();
@@ -236,7 +259,7 @@ export async function restrictSharedCopies(
 	try {
 		const names = new Set(
 			(await indexedDB.databases())
-				.filter((db) => db.version === 2 || db.version === 3)
+				.filter((db) => db.version === 2 || db.version === 3 || db.version === 4)
 				.map((db) => db.name)
 		);
 		for (const did of new Set(viewers)) {
@@ -272,8 +295,9 @@ export class Storage {
 			);
 		let storage: Storage | undefined;
 		try {
-			const db = await openDB<Schema>(databaseName(identity), 3, {
+			const db = await openDB<Schema>(databaseName(identity), 4, {
 				upgrade(db, old, _new, tx) {
+					createDraftStore(db);
 					if (old < 2) db.createObjectStore('shared');
 					if (old) return;
 					db.createObjectStore('meta', { keyPath: 'key' });
@@ -335,12 +359,35 @@ export class Storage {
 	}
 
 	join(ref: SpaceRef, collections: Nsid[]) {
-		return this.tx(['meta', 'spaces', 'records', 'conflicts', 'shared'], async (tx) => {
+		return this.tx(['meta', 'spaces', 'records', 'conflicts', 'shared', 'drafts'], async (tx) => {
 			const spaces = tx.objectStore('spaces'),
 				row = (await spaces.get(ref.uri)) ?? discovered(ref);
 			if (row.joined && row.joined.status !== 'lost') {
-				if (String(row.joined.collections) !== String(collections))
-					throw new SpacesError('unsafe-space', 'Shared collections differ.');
+				if (String(row.joined.collections) !== String(collections)) {
+					// A changed projection must not reuse unchanged checkpoints. Retire
+					// removed collections without ever sending their outbox under new grants.
+					if (row.joined.collections.some((c) => !collections.includes(c))) {
+						await recover(tx, row.uri, this.identity.did, collections);
+						for (const name of ['records', 'conflicts'] as const) {
+							const store = tx.objectStore(name);
+							let cursor = await store.index('space').openCursor(row.uri);
+							while (cursor) {
+								if (!collections.includes(cursor.value.collection)) await cursor.delete();
+								cursor = await cursor.continue();
+							}
+						}
+					}
+					row.joined = {
+						...row.joined,
+						generation: crypto.randomUUID(),
+						collections,
+						refetch: true
+					};
+					delete row.digest;
+					delete row.lastSyncedAt;
+					delete row.retryAt;
+					await spaces.put(row);
+				}
 				return row;
 			}
 			const meta = (await tx.objectStore('meta').get('owner'))!;
@@ -372,11 +419,22 @@ export class Storage {
 			return row;
 		});
 	}
+	drafts() {
+		return this.read(() => this.db.getAll('drafts'));
+	}
+	discardDraft(id: string) {
+		return this.read(() => this.db.delete('drafts', id));
+	}
 	async forget(uri: string, generation?: string) {
-		await this.tx(['spaces', 'records', 'conflicts', 'shared'], async (tx) => {
+		await this.tx(['spaces', 'records', 'conflicts', 'shared', 'drafts'], async (tx) => {
 			const row = await tx.objectStore('spaces').get(uri);
 			if (generation && row?.joined?.generation !== generation)
 				throw new SpacesError('closed', 'Stale shared Space.');
+			if (!generation) await recover(tx, uri, this.identity.did);
+			else {
+				const store = tx.objectStore('drafts');
+				for (const key of await store.index('space').getAllKeys(uri)) await store.delete(key);
+			}
 			await tx.objectStore('shared').delete(uri);
 			if (!row?.joined) return;
 			await eraseRows(tx, uri);
@@ -385,13 +443,14 @@ export class Storage {
 		notice(this.db.name);
 	}
 	async sharedResult(owner: string, ref: SpaceRow, error?: SpacesErrorInfo, retryAt?: number) {
-		await this.tx(['meta', 'spaces', 'records', 'conflicts'], async (tx) => {
+		await this.tx(['meta', 'spaces', 'records', 'conflicts', 'drafts', 'shared'], async (tx) => {
 			await this.#leased(tx, owner);
 			const store = tx.objectStore('spaces'),
 				row = await store.get(ref.uri);
 			if (!row?.joined || row.joined.generation !== ref.joined?.generation)
 				throw new SpacesError('closed', 'Stale shared Space.');
 			if (error?.code === 'access-lost') {
+				await recover(tx, row.uri, this.identity.did);
 				await eraseRows(tx, row.uri);
 				row.joined.status = 'lost';
 				row.joined.writers = {};
@@ -407,7 +466,8 @@ export class Storage {
 			if (error) {
 				row.error = error;
 				row.attempts++;
-				if (retryAt) row.retryAt = retryAt;
+				if (error.code === 'permission-required') delete row.retryAt;
+				else if (retryAt) row.retryAt = retryAt;
 			} else {
 				delete row.error;
 				delete row.retryAt;
@@ -446,7 +506,7 @@ export class Storage {
 				current = await store.get(recordKey(record));
 			if (!current?.dirty || current.revision !== record.revision || current.cid !== record.cid)
 				return false;
-			await store.put({ ...current, sent });
+			await store.put({ ...current, sent, attempted: true });
 			return true;
 		});
 	}
@@ -486,7 +546,10 @@ export class Storage {
 			const pending = (await tx.objectStore('records').index('space').getAll(row.uri)).some(
 				(r) => r.dirty
 			);
-			if (writable !== undefined) row.joined.writable = writable;
+			if (writable !== undefined) {
+				row.joined.writable = writable;
+				delete row.joined.refetch;
+			}
 			const paused =
 				pending &&
 				(!row.joined.writable || (!resume && ['blocked', 'paused'].includes(row.joined.status)));
@@ -658,7 +721,9 @@ export class Storage {
 						value: op.value ?? {},
 						...(previous?.cid !== undefined ? { cid: previous.cid } : {}),
 						// A newer edit does not change what is on its way.
-						...(previous && hasSent(previous) ? { sent: previous.sent } : {})
+						...(previous && hasSent(previous)
+							? { sent: previous.sent, ...(space.joined ? { attempted: false } : {}) }
+							: {})
 					};
 					await records.put(row);
 					touched.add(op.space);
@@ -945,7 +1010,11 @@ export class Storage {
 		const created: ConflictCopy[] = [];
 		let changed = false;
 		for (const row of await records.index('space').getAll(spaceRange(uri))) {
-			if (row.author !== author) continue;
+			if (
+				row.author !== author ||
+				(space.joined && !space.joined.collections.includes(row.collection))
+			)
+				continue;
 			const path = `${row.collection}/${row.rkey}`,
 				next = remote.get(path);
 			remote.delete(path);
@@ -975,6 +1044,7 @@ export class Storage {
 						row.deleted ? null : row.value,
 						next?.record ?? null
 					);
+					if (space.joined && (row.attempted ?? hasSent(row))) copy.attempted = true;
 					await conflicts.put(copy);
 					created.push(copy);
 				}

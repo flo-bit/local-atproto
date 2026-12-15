@@ -167,6 +167,7 @@ export class Spaces {
 	readonly spaceType: Nsid;
 	#storage: Storage;
 	#joined = new Map<string, string>();
+	#erasable = new Map<string, string>();
 	#collections: Nsid[];
 	#syncDelay: number;
 	#syncInterval: number;
@@ -310,6 +311,8 @@ export class Spaces {
 			this.#storage.meta()
 		]);
 		if (this.#closed || request !== this.#refreshRequest) return;
+		if (request === 1)
+			for (const row of rows) if (row.joined) this.#erasable.set(row.uri, row.joined.generation);
 		const failedDeletions: NonNullable<SyncState['failedDeletions']> = [];
 		let pendingCount = 0,
 			pendingSpaces = 0,
@@ -519,8 +522,10 @@ export class Spaces {
 		});
 		if (!local.length) return { rows: [], created: [], touched: [] };
 		const result = await this.#storage.apply(local);
-		await this.#changed(result.touched, 'local');
-		this.#schedulePush();
+		if (result.touched.length) {
+			await this.#changed(result.touched, 'local');
+			this.#schedulePush();
+		}
 		return result;
 	}
 
@@ -555,7 +560,7 @@ export class Spaces {
 			false
 		);
 	}
-	async #visible<T extends { space: string }>(rows: T[], conflicts = true) {
+	async #visible<T extends { space: string; collection: Nsid }>(rows: T[], conflicts = true) {
 		const keys = new Set(rows.map((row) => row.space));
 		const spaces = new Map<string, SpaceRow>();
 		if (keys.size === 1) {
@@ -563,11 +568,13 @@ export class Spaces {
 			if (row) spaces.set(row.uri, row);
 		} else if (keys.size) for (const row of await this.#storage.spaces()) spaces.set(row.uri, row);
 		this.#assertOpen();
-		return rows.filter(({ space }) => {
+		return rows.filter(({ space, collection }) => {
 			const row = spaces.get(space);
 			return !row
 				? conflicts && !this.#joined.has(space) && this.#resolve(space).authority === this.did
-				: visible(row) && row.joined?.generation === this.#joined.get(space);
+				: visible(row) &&
+						row.joined?.generation === this.#joined.get(space) &&
+						(!row.joined || conflicts || row.joined.collections.includes(collection));
 		});
 	}
 	/** @internal */
@@ -661,6 +668,22 @@ export class Spaces {
 		this.#assertOpen();
 		return blob;
 	}
+
+	/** Explicit recovery only. No sync, rejoin or collection query reads this store. */
+	readonly drafts = {
+		list: async () => {
+			this.#assertOpen();
+			const rows = await this.#storage.drafts();
+			this.#assertOpen();
+			return rows;
+		},
+		discard: async (id: string) => {
+			this.#assertOpen();
+			await this.#storage.discardDraft(id);
+			await this.#changed([], 'local');
+			this.#emit({ type: 'changed', spaces: [], origin: 'local' });
+		}
+	};
 
 	// ---- conflict copies ----
 	readonly conflicts = {
@@ -760,10 +783,11 @@ export class Spaces {
 	/** Explicit local erasure, including unsent changes. No remote effects. */
 	async forgetSpace(uri: string) {
 		this.#assertOpen();
-		const generation = this.#joined.get(uri);
-		if (!generation) throw new SpacesError('closed', 'Join this Space before forgetting it.');
+		const generation = this.#joined.get(uri) ?? this.#erasable.get(uri);
+		if (!generation) throw new SpacesError('closed', 'No current shared copy for this URI.');
 		await this.#storage.forget(uri, generation);
 		if (this.#joined.get(uri) === generation) this.#joined.delete(uri);
+		this.#erasable.delete(uri);
 		await this.#changed([uri], 'local');
 	}
 	/** Verified writers, not members or a proof of access. */

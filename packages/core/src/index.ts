@@ -14,6 +14,7 @@ export type {
 	Member,
 	OpenSpacesOptions,
 	RecordSchema,
+	RecoveredDraft,
 	SpaceInfo,
 	SpaceRef,
 	SpacesAuth,

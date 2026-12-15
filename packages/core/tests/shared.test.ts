@@ -280,6 +280,8 @@ it('applies acknowledged same-origin membership changes even between viewer pass
 	await members.remove([BOB]);
 	expect(await bob.notes.list()).toEqual([]);
 	expect(await bob.data.getSpace(space)).toBeUndefined();
+	expect(await bob.data.drafts.list()).toMatchObject([{ author: BOB, value: note('pending') }]);
+	expect(await alice.drafts.list()).toEqual([]);
 });
 it('purges confirmed denial and requires a fresh join', async () => {
 	const { data, notes, sync } = await device();
@@ -296,7 +298,65 @@ it('purges confirmed denial and requires a fresh join', async () => {
 	await sync();
 	expect(await notes.list()).toHaveLength(1);
 });
-it.each([1, 2])(
+it('recovers unsent own edits only, outside queries, replay and other viewers', async () => {
+	const { data, notes, sync } = await device();
+	const tab = await device();
+	change(ALICE, 'private');
+	change(BOB, 'original');
+	change(BOB, 'gone', NOTE, 'deleted');
+	await sync();
+	await notes.put(space, 'same', note('draft'));
+	await notes.delete(space, 'deleted');
+	await notes.put(space, 'new', note('mine'));
+	vi.mocked(authorize).mockRejectedValueOnce(new SpacesError('access-lost', 'removed'));
+	await sync();
+	const drafts = await tab.data.drafts.list();
+	expect(drafts.map((d) => d.value.text).sort()).toEqual(['draft', 'mine']);
+	expect(JSON.stringify(drafts)).not.toContain('private');
+	expect(JSON.stringify(drafts)).not.toContain('original');
+	await data.joinSpace(space);
+	await sync(true);
+	expect(write).not.toHaveBeenCalled();
+	await data.drafts.discard(drafts[0]!.id);
+	expect(await tab.data.drafts.list()).toHaveLength(1);
+	await data.forgetSpace(space);
+	expect(await tab.data.drafts.list()).toEqual([]);
+});
+it('does not recover acknowledged or uncertain writes after loss', async () => {
+	const { data, notes, sync } = await device();
+	await sync();
+	await notes.put(space, 'sent', note('sent'));
+	await sync();
+	await notes.put(space, 'lost', note('lost'));
+	write.mockRejectedValueOnce(new SpacesError('network', 'lost reply'));
+	await sync();
+	vi.mocked(authorize).mockRejectedValueOnce(new SpacesError('access-lost', 'removed'));
+	await sync();
+	expect(await data.drafts.list()).toEqual([]);
+});
+it('refetches additions, detaches dropped drafts and fences forget without a selection', async () => {
+	const { data, second, sync } = await device();
+	change(ALICE, 'other', OTHER);
+	await sync();
+	await second.put(space, 'new', { text: 'draft' });
+	const reopen = async () => {
+		const copy = await openSpaces({ ...identity, sharedCollections: [NOTE] });
+		opened.push(copy);
+		return copy;
+	};
+	const stale = await reopen(),
+		narrow = await reopen();
+	await narrow.joinSpace(space);
+	expect(await narrow.drafts.list()).toMatchObject([{ value: { text: 'draft' } }]);
+	expect((await data.joinSpace(space)).state).toBe('loading');
+	await sync();
+	expect(await second.list()).toHaveLength(1);
+	await expect(stale.forgetSpace(space)).rejects.toMatchObject({ code: 'closed' });
+	const fresh = await reopen();
+	await fresh.forgetSpace(space);
+	expect(await data.getSpace(space)).toBeUndefined();
+});
+it.each([1, 2, 3])(
 	'upgrades v%i without replacing personal edits; quarantines experimental drafts as conflicts',
 	async (version) => {
 		const previous = await openDB(databaseName(identity), version, {
@@ -309,7 +369,7 @@ it.each([1, 2])(
 				for (const name of ['collection', 'space', 'dirty']) records.createIndex(name, name);
 				db.createObjectStore('blobs', { keyPath: 'cid' });
 				db.createObjectStore('conflicts', { keyPath: 'id' }).createIndex('space', 'space');
-				if (version === 2) db.createObjectStore('shared');
+				if (version >= 2) db.createObjectStore('shared');
 			}
 		});
 		const owned = uri('book', BOB);
