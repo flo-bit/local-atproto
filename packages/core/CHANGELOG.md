@@ -1,5 +1,13 @@
 # @atmo-dev/local-atproto
 
+## 0.2.0
+
+### Minor Changes
+
+- 901172f: Load confirmed spaces while discovery continues. Use `Spaces.prioritize(keys)` to prefer queued spaces and try bounded, verified early reads of uncached keys during a full sync.
+- 901172f: Use the existing collection API, offline queue, subscriptions and sync for explicitly joined small private Spaces. Configure `sharedCollections` and call `joinSpace(fullUri)` per instance. Verified incremental reads require a published private policy, not a published member list. Check `unconfirmedWriters` for discovery status and `data.drafts.list()` for recoverable unsent work after loss. Personal defaults and scopes are unchanged. Close old builds before upgrading to IndexedDB v4.
+- 901172f: Grant read-only membership without replacing the owner's policy. Select verified authority records and cache referenced blobs offline, with separate personal sync counts. Reconcile interrupted sends, preserve uncertain drafts and retire explicitly withdrawn writer projections.
+
 ## 0.1.2
 
 ### Patch Changes
