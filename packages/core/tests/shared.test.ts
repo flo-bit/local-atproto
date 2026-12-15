@@ -55,6 +55,7 @@ const write = vi.fn(async (row: RecordRow) => {
 	return snapshot(row.author);
 });
 const read = vi.fn(async () => new Map([ALICE, BOB].map((did) => [did, snapshot(did)])));
+const authorityBlob = vi.fn(async () => new TextEncoder().encode('image'));
 let pds: MockPds;
 beforeEach(() => {
 	useDevice();
@@ -63,6 +64,7 @@ beforeEach(() => {
 	pds = new MockPds();
 	vi.mocked(authorize).mockResolvedValue({
 		writable: true,
+		authorityBlob,
 		read,
 		write,
 		own: async () => snapshot(BOB)
@@ -71,7 +73,7 @@ beforeEach(() => {
 afterEach(async () => {
 	await Promise.all(opened.splice(0).map((data) => data.close()));
 });
-async function device(did = BOB) {
+async function device(did = BOB, authorityOnly = false) {
 	const data = await openSpaces({
 		did,
 		spaceType: SPACE_TYPE,
@@ -79,7 +81,7 @@ async function device(did = BOB) {
 		syncDelay: 3600000
 	});
 	opened.push(data);
-	await data.joinSpace(space);
+	await data.joinSpace(space, { authorityOnly });
 	return {
 		data,
 		notes: data.collection(schema),
@@ -95,6 +97,50 @@ async function device(did = BOB) {
 		}
 	};
 }
+it('isolates verified authority bytes, including offline reopen, changed references and late denial', async () => {
+	const owner = await device(ALICE);
+	const ref = await owner.data.blobs.add(new Blob(['image'], { type: 'image/png' }));
+	const { data, notes, sync } = await device(BOB, true);
+	const options = { space, author: ALICE };
+	change(ALICE, 'owner');
+	remote.get(key(ALICE, NOTE, 'same'))!.image = ref;
+	await sync();
+	await expect(notes.put(space, 'same', note('edit'))).rejects.toMatchObject({
+		code: 'permission-required'
+	});
+	await expect(data.blobs.get(ref, { space, author: BOB })).rejects.toMatchObject({
+		code: 'access-unconfirmed'
+	});
+	await expect(data.blobs.get({ ...ref, size: 4 }, options)).rejects.toMatchObject({
+		code: 'missing-blob'
+	});
+	await data.connect({ did: BOB, client: pds.client(BOB) });
+	authorityBlob.mockResolvedValueOnce(new TextEncoder().encode('xxxxx'));
+	await expect(data.blobs.get(ref, options)).rejects.toMatchObject({ code: 'invalid-snapshot' });
+	expect(await (await data.blobs.get(ref, options))!.text()).toBe('image');
+	expect(await data.blobs.get(ref, { cachedOnly: true })).toBeUndefined();
+	await data.close();
+	const reopened = await device(BOB, true);
+	expect(await (await reopened.data.blobs.get(ref, options))!.text()).toBe('image');
+	change(ALICE, 'without image');
+	await reopened.sync();
+	await expect(reopened.data.blobs.get(ref, options)).rejects.toMatchObject({
+		code: 'missing-blob'
+	});
+	await reopened.data.forgetSpace(space);
+	const next = await device(BOB, true);
+	change(ALICE, 'image');
+	remote.get(key(ALICE, NOTE, 'same'))!.image = ref;
+	await next.sync();
+	expect(await next.data.blobs.get(ref, { ...options, cachedOnly: true })).toBeUndefined();
+	await next.data.connect({ did: BOB, client: pds.client(BOB) });
+	vi.mocked(authorize).mockRejectedValueOnce(new SpacesError('access-unconfirmed', 'removed'));
+	await expect(next.data.blobs.get(ref, options)).rejects.toMatchObject({
+		code: 'access-unconfirmed'
+	});
+	expect((await next.data.getSpace(space))?.shared).toBe('blocked');
+	expect(await next.notes.list()).toEqual([]);
+});
 it('uses one store for multiple collections, colliding authors and an unrelated owned space', async () => {
 	const { data, notes, second, sync } = await device();
 	await data.createSpace({ key: 'book' });
@@ -183,6 +229,7 @@ it('does not send without a verified member grant, even when regranted during a 
 	await notes.put(space, 'same', note('local'));
 	vi.mocked(authorize).mockResolvedValueOnce({
 		writable: false,
+		authorityBlob,
 		read,
 		write,
 		own: async () => snapshot(BOB)

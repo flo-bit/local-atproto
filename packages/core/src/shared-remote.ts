@@ -308,6 +308,13 @@ export async function authorize(
 	}
 	return {
 		writable,
+		async authorityBlob(cid: string, size: number) {
+			if (!row.joined?.authorityOnly) throw blocked();
+			const response = await request(authority, home.origin, 'getBlob', { repo: authority, cid });
+			if ([401, 403].includes(response.status)) throw blocked();
+			if (!response.ok) throw new SpacesError('missing-blob', 'The shared blob is unavailable.');
+			return bytes(response, size);
+		},
 		async own(first: boolean) {
 			const state = await snapshot(did, first);
 			if (state.revision) state.unconfirmed = !matches((await directory()).get(did), state);

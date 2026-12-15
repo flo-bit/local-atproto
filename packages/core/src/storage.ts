@@ -4,6 +4,7 @@ import { collectBlobRefs, equalRecords } from './normalize.js';
 import {
 	SpacesError,
 	storageError,
+	type AtprotoBlob,
 	type ConflictCopy,
 	type RepoSnapshot,
 	type RecoveredDraft,
@@ -15,6 +16,7 @@ import {
 
 export interface Joined {
 	authorityOnly?: boolean;
+	accessEpoch?: number;
 	generation: string;
 	status: NonNullable<SpaceInfo['shared']>;
 	writable?: boolean;
@@ -84,8 +86,9 @@ export interface RecordRow {
 	/** The current edit was handed to the network. A later local edit starts fresh. */
 	attempted?: boolean;
 }
+type BlobKey = string | [string, Did, string];
 export interface BlobRow {
-	cid: string;
+	cid: BlobKey;
 	bytes: ArrayBuffer;
 	mimeType: string;
 	/** The server has these bytes attached to a record. */
@@ -112,7 +115,7 @@ interface Schema extends DBSchema {
 		value: RecordRow;
 		indexes: { collection: string; space: string; dirty: number };
 	};
-	blobs: { key: string; value: BlobRow };
+	blobs: { key: BlobKey; value: BlobRow };
 	conflicts: { key: string; value: ConflictCopy; indexes: { space: string } };
 }
 type Store = 'drafts' | 'meta' | 'spaces' | 'records' | 'blobs' | 'conflicts';
@@ -189,6 +192,9 @@ async function recover(tx: Tx, uri: string, did: Did, except: readonly Nsid[] = 
 }
 
 async function eraseRows(tx: Tx, uri: string) {
+	const blobs = tx.objectStore('blobs');
+	for (const key of await blobs.getAllKeys())
+		if (Array.isArray(key) && key[0] === uri) await blobs.delete(key);
 	for (const name of ['records', 'conflicts'] as const) {
 		const store = tx.objectStore(name);
 		for (const key of await store.index('space').getAllKeys(uri)) await store.delete(key);
@@ -418,7 +424,7 @@ export class Storage {
 		});
 	}
 	async forget(uri: string, generation?: string) {
-		await this.tx(['spaces', 'records', 'conflicts', 'drafts'], async (tx) => {
+		await this.tx(['spaces', 'records', 'conflicts', 'drafts', 'blobs'], async (tx) => {
 			const row = await tx.objectStore('spaces').get(uri);
 			if (generation && row?.joined?.generation !== generation)
 				throw new SpacesError('closed', 'Stale shared Space.');
@@ -433,13 +439,24 @@ export class Storage {
 		});
 		notice(this.db.name);
 	}
-	async sharedResult(owner: string, ref: SpaceRow, error?: SpacesErrorInfo, retryAt?: number) {
-		await this.tx(['meta', 'spaces', 'records', 'conflicts', 'drafts'], async (tx) => {
-			await this.#leased(tx, owner);
+	async sharedResult(
+		owner: string | undefined,
+		ref: SpaceRow,
+		error?: SpacesErrorInfo,
+		retryAt?: number
+	) {
+		await this.tx(['meta', 'spaces', 'records', 'conflicts', 'drafts', 'blobs'], async (tx) => {
+			if (owner) await this.#leased(tx, owner);
+			else if (error?.code !== 'access-lost' && error?.code !== 'access-unconfirmed')
+				throw new SpacesError('busy', 'Expected a denied blob authorization.');
 			const store = tx.objectStore('spaces'),
 				row = await store.get(ref.uri);
 			if (!row?.joined || row.joined.generation !== ref.joined?.generation)
 				throw new SpacesError('closed', 'Stale shared Space.');
+			if (row.joined.accessEpoch !== ref.joined?.accessEpoch)
+				throw new SpacesError('closed', 'Access changed.');
+			if (error?.code === 'access-unconfirmed' || error?.code === 'access-lost')
+				row.joined.accessEpoch = (row.joined.accessEpoch ?? 0) + 1;
 			if (error?.code === 'access-lost') {
 				await recover(tx, row.uri, this.identity.did);
 				await eraseRows(tx, row.uri);
@@ -529,6 +546,8 @@ export class Storage {
 			const row = await tx.objectStore('spaces').get(ref.uri);
 			if (!row?.joined || row.joined.generation !== ref.joined?.generation)
 				throw new SpacesError('closed', 'Stale shared Space.');
+			if (row.joined.accessEpoch !== ref.joined?.accessEpoch)
+				throw new SpacesError('closed', 'Access changed.');
 			const copies: ConflictCopy[] = [];
 			const unconfirmed = new Set(row.joined.unconfirmed);
 			const store = tx.objectStore('records');
@@ -653,7 +672,41 @@ export class Storage {
 		return this.read(() => this.db.count('conflicts'));
 	}
 	blob(cid: string) {
+		if (typeof cid !== 'string') throw new SpacesError('invalid-record', 'Invalid CID.');
 		return this.read(() => this.db.get('blobs', cid));
+	}
+	/** Bind both cache hits and installs to the selected, still visible authority record. */
+	authorityBlob(source: SpaceRow, ref: AtprotoBlob, active: () => void, bytes?: ArrayBuffer) {
+		return this.tx(['spaces', 'records', 'blobs'], async (tx) => {
+			const { uri, authority } = source;
+			const row = await tx.objectStore('spaces').get(uri);
+			if (
+				!row?.joined?.authorityOnly ||
+				row.joined.status !== 'active' ||
+				row.joined.generation !== source.joined?.generation ||
+				row.joined.accessEpoch !== source.joined.accessEpoch
+			)
+				throw new SpacesError('access-unconfirmed', 'This shared copy is no longer available.');
+			const records = await tx.objectStore('records').index('space').getAll(uri);
+			if (
+				!records.some(
+					(r) =>
+						r.author === authority &&
+						!r.deleted &&
+						!r.dirty &&
+						row.joined!.collections.includes(r.collection) &&
+						collectBlobRefs(r.value).some((b) => equalRecords(b, ref))
+				)
+			)
+				throw new SpacesError('missing-blob', 'No matching reference in the authority records.');
+			const cid: BlobKey = [uri, authority, ref.ref.$link];
+			const store = tx.objectStore('blobs');
+			active();
+			if (!bytes) return (await store.get(cid))?.bytes;
+			await store.put({ cid, bytes, mimeType: ref.mimeType, remote: true, addedAt: Date.now() });
+			active();
+			return bytes;
+		});
 	}
 
 	// ---- local writes ----
@@ -812,14 +865,21 @@ export class Storage {
 		return this.tx(['records', 'conflicts', 'blobs'], async (tx) => {
 			const keep = new Set<string>();
 			for (const row of await tx.objectStore('records').getAll())
-				for (const cid of referenced(row.value)) keep.add(cid);
+				for (const cid of referenced(row.value)) {
+					if (row.author === this.identity.did) keep.add(cid);
+					else keep.add(JSON.stringify([row.space, row.author, cid]));
+				}
 			for (const copy of await tx.objectStore('conflicts').getAll())
 				for (const cid of [...referenced(copy.local), ...referenced(copy.remote)]) keep.add(cid);
 			let removed = 0;
 			const blobs = tx.objectStore('blobs');
 			let cursor = await blobs.openCursor();
 			while (cursor) {
-				if (!keep.has(cursor.value.cid) && cursor.value.addedAt < olderThan) {
+				const key = cursor.value.cid;
+				if (
+					!keep.has(typeof key === 'string' ? key : JSON.stringify(key)) &&
+					cursor.value.addedAt < olderThan
+				) {
 					await cursor.delete();
 					removed++;
 				}

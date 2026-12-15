@@ -3,7 +3,7 @@ import type { Did, Nsid } from '@atcute/lexicons';
 import { isDid, isNsid, isRecordKey } from '@atcute/lexicons/syntax';
 import * as v from '@atcute/lexicons/validations';
 import * as TID from '@atcute/tid';
-import { collectBlobRefs, normalizeRecord, replaceBlobRefs } from './normalize.js';
+import { collectBlobRefs, isBlobRef, normalizeRecord, replaceBlobRefs } from './normalize.js';
 import {
 	BlobMissing,
 	BlobRateLimited,
@@ -635,13 +635,86 @@ export class Spaces {
 			);
 		}
 	};
+	async #authorityBlob(row: SpaceRow, ref: AtprotoBlob, cachedOnly: boolean) {
+		const generation = this.#generation;
+		const active = () => {
+			this.#assertOpen();
+			if (generation !== this.#generation || !this.#selected(row))
+				throw new SpacesError('disconnected', 'The selection changed.');
+		};
+		if (
+			!isBlobRef(ref) ||
+			!Number.isSafeInteger(ref.size) ||
+			ref.size < 0 ||
+			ref.size > MAX_BLOB_BYTES
+		)
+			throw new SpacesError('invalid-record', 'Invalid shared blob reference.');
+		ref = structuredClone(ref);
+		const cached = await this.#storage.authorityBlob(row, ref, active);
+		active();
+		if (cached) return new Blob([cached], { type: ref.mimeType });
+		if (cachedOnly) return undefined;
+		const connection = this.#connection;
+		if (!connection) throw new SpacesError('disconnected', 'Connect to download this blob.');
+		const { authorize, budget } = await import('./shared-remote.js');
+		const guard = async () => {
+			active();
+			const current = await this.#storage.space(row.uri);
+			if (
+				!current?.joined ||
+				!this.#selected(current) ||
+				current.joined.status !== 'active' ||
+				current.joined.accessEpoch !== row.joined?.accessEpoch
+			)
+				throw new SpacesError('closed', 'Stale shared Space.');
+			active();
+		};
+		try {
+			const access = await authorize(
+				row,
+				connection.remote.auth,
+				connection.controller.signal,
+				guard,
+				budget()
+			);
+			const bytes = await access.authorityBlob(ref.ref.$link, ref.size);
+			await verifyBlob(ref, bytes);
+			active();
+			const blob = new Blob([bytes], { type: ref.mimeType });
+			await this.#storage.authorityBlob(row, ref, active, await blob.arrayBuffer());
+			active();
+			return blob;
+		} catch (cause) {
+			active();
+			const error = toError(cause);
+			if (error.code === 'access-lost' || error.code === 'access-unconfirmed') {
+				await this.#storage.sharedResult(undefined, row, {
+					code: error.code,
+					message: error.message
+				});
+				await this.#changed([row.uri], 'remote');
+			}
+			throw error;
+		}
+	}
 	async #getBlob(
 		ref: AtprotoBlob,
 		options: { space?: string; author?: Did; cachedOnly?: boolean }
 	): Promise<Blob | undefined> {
 		this.#assertOpen();
-		if (options.space && (await this.#storage.space(this.#resolve(options.space).uri))?.joined)
-			throw new SpacesError('unsupported', 'Shared blobs are not supported.');
+		if (options.space) {
+			const generation = this.#generation;
+			const { uri, authority } = this.#resolve(options.space);
+			const row = await this.#storage.space(uri);
+			if (authority !== this.did) {
+				if (generation !== this.#generation)
+					throw new SpacesError('disconnected', 'Connection changed.');
+				if (!row?.joined?.authorityOnly || options.author !== authority || !this.#selected(row))
+					throw new SpacesError('access-unconfirmed', 'Select the authority and Space first.');
+				return this.#authorityBlob(row, ref, !!options.cachedOnly);
+			}
+			if (row?.joined) throw new SpacesError('unsupported', 'Use personal mode for owner blobs.');
+		}
 		const cid = ref.ref.$link;
 		const cached = await this.#storage.blob(cid);
 		this.#assertOpen();
@@ -1827,7 +1900,7 @@ const isLoading = (row: SpaceRow) =>
 	!row.create &&
 	!row.error &&
 	(row.joined
-		? row.joined.status === 'new'
+		? row.joined.status === 'new' || !!row.joined.refetch
 		: row.digest === undefined || row.policyCheckedAt === undefined);
 /** Freeze a value and everything in it. */
 function deepFreeze<T>(value: T): T {
