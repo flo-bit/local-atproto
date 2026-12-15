@@ -63,9 +63,6 @@ beforeEach(() => {
 	pds = new MockPds();
 	vi.mocked(authorize).mockResolvedValue({
 		writable: true,
-		get owner() {
-			return snapshot(ALICE);
-		},
 		read,
 		write,
 		own: async () => snapshot(BOB)
@@ -127,6 +124,39 @@ it('uses one store for multiple collections, colliding authors and an unrelated 
 	expect(await notes.get('book', 'same')).toMatchObject({ value: note('personal') });
 	expect(write.mock.calls.every(([row]) => row.author === BOB)).toBe(true);
 });
+it('installs 12 verified authors atomically and keeps all rows on a budget failure', async () => {
+	const { data, notes, sync } = await device();
+	const authors = [
+		ALICE,
+		BOB,
+		...Array.from({ length: 10 }, (_, i) => `did:plc:writer${i}` as Did)
+	];
+	for (const did of authors) change(did, 'shared');
+	const repos = new Map(authors.map((did) => [did, snapshot(did)]));
+	read.mockResolvedValueOnce(repos);
+	expect(await sync()).toBeUndefined();
+	expect(await notes.list()).toHaveLength(12);
+	expect(await data.writers(space)).toHaveLength(12);
+	read.mockRejectedValueOnce(new SpacesError('resource-limit', 'Budget exhausted.'));
+	expect(await sync()).toBe('resource-limit');
+	expect(await notes.list()).toHaveLength(12);
+});
+it('rejects a directory over 100 pages without returning a prefix', async () => {
+	let i = 0;
+	await expect(
+		listWriters(async () => ({
+			repos: [
+				{
+					$type: 'com.atproto.space.defs#repoRemoved',
+					repo: `did:example:author${++i}`,
+					spaceRev: '3mwcj3b6uak2f'
+				}
+			],
+			cursor: String(i)
+		}))
+	).rejects.toMatchObject({ code: 'resource-limit' });
+	expect(i).toBe(100);
+});
 it('rejects missing and regressed repositories atomically, retaining offline work', async () => {
 	const { notes, sync } = await device();
 	change(ALICE, 'verified');
@@ -153,7 +183,6 @@ it('does not send without a verified member grant, even when regranted during a 
 	await notes.put(space, 'same', note('local'));
 	vi.mocked(authorize).mockResolvedValueOnce({
 		writable: false,
-		owner: snapshot(ALICE),
 		read,
 		write,
 		own: async () => snapshot(BOB)
@@ -321,6 +350,20 @@ it('recovers unsent own edits only, outside queries, replay and other viewers', 
 	expect(await tab.data.drafts.list()).toHaveLength(1);
 	await data.forgetSpace(space);
 	expect(await tab.data.drafts.list()).toEqual([]);
+});
+it('recovers only the local half of an edit conflict, not a remote deletion or base', async () => {
+	const { notes, data, sync } = await device();
+	change(BOB, 'original');
+	await sync();
+	await notes.put(space, 'same', note('authored'));
+	change(BOB, 'other device');
+	await sync();
+	expect(await data.conflicts.list()).toHaveLength(1);
+	vi.mocked(authorize).mockRejectedValueOnce(new SpacesError('access-lost', 'removed'));
+	await sync();
+	const drafts = await data.drafts.list();
+	expect(drafts).toMatchObject([{ value: note('authored') }]);
+	expect(JSON.stringify(drafts)).not.toContain('other device');
 });
 it('does not recover acknowledged or uncertain writes after loss', async () => {
 	const { data, notes, sync } = await device();

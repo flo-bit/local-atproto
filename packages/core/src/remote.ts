@@ -82,7 +82,8 @@ export async function recordCid(record: Record<string, unknown>): Promise<string
 export async function readBoundedStream(
 	stream: ReadableStream<Uint8Array>,
 	maxBytes: number,
-	signal: AbortSignal
+	signal: AbortSignal,
+	limited = false
 ): Promise<Uint8Array<ArrayBuffer>> {
 	const reader = stream.getReader();
 	const abort = () => {
@@ -98,7 +99,11 @@ export async function readBoundedStream(
 			signal.throwIfAborted();
 			if (done) break;
 			length += value.length;
-			if (length > maxBytes) invalid(`Response exceeds the ${maxBytes}-byte download limit.`);
+			if (length > maxBytes) {
+				if (limited)
+					throw new SpacesError('resource-limit', 'The shared download exceeds the byte budget.');
+				invalid(`Response exceeds the ${maxBytes}-byte download limit.`);
+			}
 			chunks.push(value);
 		}
 		const bytes = new Uint8Array(length);
@@ -126,7 +131,9 @@ export async function readBoundedStream(
 export async function decodeRepo(
 	bytes: Uint8Array,
 	expected: { did: string; space: string },
-	proof?: VerifySpaceRepoParams
+	proof?: VerifySpaceRepoParams,
+	limit = Infinity,
+	signal?: AbortSignal
 ): Promise<RepoSnapshot> {
 	try {
 		const repo = proof ? await verifyRepoStar([bytes], proof) : await readRepoStar([bytes]);
@@ -135,7 +142,12 @@ export async function decodeRepo(
 			if (commit.repo !== expected.did || commit.space !== expected.space)
 				return invalid('The archive is for another repo or space.');
 			const records: RepoSnapshot['records'] = [];
+			const checkpoint = proof ? new RepoCommit() : undefined;
 			for await (const { collection, rkey, record, cid } of repo.records) {
+				if (signal?.aborted) throw new SpacesError('disconnected', 'Interrupted archive.');
+				if (records.length >= limit)
+					throw new SpacesError('resource-limit', 'The shared pass exceeds the record budget.');
+				checkpoint?.add(collection, rkey, cid);
 				// The reader hashes the bytes as sent. Require them to be the canonical encoding
 				// too, so the CID is the one any writer would compute for this value.
 				const canonical = encode(record);
@@ -150,7 +162,12 @@ export async function decodeRepo(
 				});
 			}
 			// Only reached when the iterator ended without a set-hash mismatch.
-			return { digest: commitDigest(commit.data), revision: commit.rev, records };
+			return {
+				digest: commitDigest(commit.data),
+				revision: commit.rev,
+				records,
+				...(checkpoint ? { state: checkpoint.setHash.state() } : {})
+			};
 		} finally {
 			await repo[Symbol.asyncDispose]();
 		}

@@ -314,6 +314,7 @@ export class Spaces {
 		if (request === 1)
 			for (const row of rows) if (row.joined) this.#erasable.set(row.uri, row.joined.generation);
 		const failedDeletions: NonNullable<SyncState['failedDeletions']> = [];
+		let unconfirmedSpaces = 0;
 		let pendingCount = 0,
 			pendingSpaces = 0,
 			spaceCount = 0,
@@ -321,6 +322,7 @@ export class Spaces {
 			errorSpaces = 0;
 		for (const row of rows) {
 			if (!this.#selected(row)) continue;
+			if (row.joined?.unconfirmed?.length) unconfirmedSpaces++;
 			const writes = row.remove ? 0 : (counts.get(row.uri) ?? 0);
 			const own = writes + (row.create || row.remove ? 1 : 0);
 			pendingCount += own;
@@ -341,6 +343,7 @@ export class Spaces {
 		}
 		const next: SyncState = {
 			...this.#state,
+			unconfirmedSpaces,
 			pendingCount,
 			pendingSpaces,
 			spaceCount,
@@ -413,6 +416,9 @@ export class Spaces {
 			key: row.key,
 			owned: row.authority === this.did,
 			...(row.joined ? { shared: row.joined.status } : {}),
+			...(visible(row) && row.joined?.unconfirmed?.length
+				? { unconfirmedWriters: row.joined.unconfirmed }
+				: {}),
 			...(visible(row) && row.joined?.writable !== undefined
 				? { writable: row.joined.writable }
 				: {}),
@@ -422,7 +428,7 @@ export class Spaces {
 					? 'local'
 					: isLoading(row)
 						? 'loading'
-						: pendingCount
+						: pendingCount || row.joined?.unconfirmed?.length
 							? 'pending'
 							: 'synced',
 			pendingCount,
@@ -679,9 +685,8 @@ export class Spaces {
 		},
 		discard: async (id: string) => {
 			this.#assertOpen();
-			await this.#storage.discardDraft(id);
-			await this.#changed([], 'local');
-			this.#emit({ type: 'changed', spaces: [], origin: 'local' });
+			const uri = await this.#storage.discardDraft(id);
+			if (uri) await this.#changed([uri], 'local');
 		}
 	};
 
@@ -1017,10 +1022,14 @@ export class Spaces {
 			const now = Date.now();
 			const local = new Map(rows.map((row) => [row.uri, row]));
 			const jobs = new Map<string, SpaceRow>();
+			// Only one shared projection is staged at a time, even in a four-worker pass.
+			let sharedQueue = Promise.resolve();
 			const enqueue = (row: SpaceRow) => {
 				if (
 					row.joined &&
-					(row.joined.status === 'lost' || this.#joined.get(row.uri) !== row.joined.generation)
+					(row.joined.status === 'lost' ||
+						(!listed && row.joined.status === 'paused') ||
+						this.#joined.get(row.uri) !== row.joined.generation)
 				)
 					return;
 				const digest = listed?.get(row.uri)?.digest;
@@ -1164,15 +1173,19 @@ export class Spaces {
 						active();
 						if (row.joined) {
 							const { syncJoined } = await import('./shared.js');
-							await syncJoined(
-								this.#storage,
-								owner,
-								row,
-								remote.auth,
-								signal,
-								options.resumePending === row.uri,
-								(copies) => this.#note(row.uri, copies)
+							const run = sharedQueue.then(() =>
+								syncJoined(
+									this.#storage,
+									owner,
+									row,
+									remote.auth,
+									signal,
+									options.resumePending === row.uri,
+									(copies) => this.#note(row.uri, copies)
+								)
 							);
+							sharedQueue = run.catch(() => {});
+							await run;
 							active();
 							await this.#storage.sharedResult(owner, row);
 							this.#note(row.uri);

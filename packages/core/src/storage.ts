@@ -19,7 +19,8 @@ export interface Joined {
 	writable?: boolean;
 	collections: Nsid[];
 	refetch?: boolean;
-	writers: Record<string, { revision: string; digest: string }>;
+	writers: Record<string, import('./shared-delta.js').Checkpoint>;
+	unconfirmed?: Did[];
 }
 export function visible(row: SpaceRow) {
 	return !row.joined || ['active', 'paused'].includes(row.joined.status);
@@ -397,19 +398,24 @@ export class Storage {
 		return this.read(() => this.db.getAll('drafts'));
 	}
 	discardDraft(id: string) {
-		return this.read(() => this.db.delete('drafts', id));
+		return this.tx(['drafts'], async (tx) => {
+			const store = tx.objectStore('drafts');
+			const draft = await store.get(id);
+			if (draft) await store.delete(id);
+			return draft?.space;
+		});
 	}
 	async forget(uri: string, generation?: string) {
 		await this.tx(['spaces', 'records', 'conflicts', 'drafts'], async (tx) => {
 			const row = await tx.objectStore('spaces').get(uri);
 			if (generation && row?.joined?.generation !== generation)
 				throw new SpacesError('closed', 'Stale shared Space.');
+			if (!row?.joined) return;
 			if (!generation) await recover(tx, uri, this.identity.did);
 			else {
 				const store = tx.objectStore('drafts');
 				for (const key of await store.index('space').getAllKeys(uri)) await store.delete(key);
 			}
-			if (!row?.joined) return;
 			await eraseRows(tx, uri);
 			await tx.objectStore('spaces').delete(uri);
 		});
@@ -427,6 +433,7 @@ export class Storage {
 				await eraseRows(tx, row.uri);
 				row.joined.status = 'lost';
 				row.joined.writers = {};
+				delete row.joined.unconfirmed;
 				delete row.joined.writable;
 				delete row.digest;
 				delete row.lastSyncedAt;
@@ -437,6 +444,7 @@ export class Storage {
 			} else if (error?.code === 'permission-required' && visible(row))
 				row.joined.status = 'paused';
 			if (error) {
+				if (error.code === 'invalid-snapshot') row.joined.refetch = true;
 				row.error = error;
 				row.attempts++;
 				if (error.code === 'permission-required') delete row.retryAt;
@@ -483,6 +491,18 @@ export class Storage {
 			return true;
 		});
 	}
+	async refusedJoined(owner: string, ref: SpaceRow, record: RecordRow) {
+		await this.tx(['meta', 'spaces', 'records'], async (tx) => {
+			await this.#leased(tx, owner);
+			const row = await tx.objectStore('spaces').get(ref.uri);
+			if (!row?.joined || row.joined.generation !== ref.joined?.generation)
+				throw new SpacesError('closed', 'Stale shared Space.');
+			const store = tx.objectStore('records'),
+				current = await store.get(recordKey(record));
+			if (current?.dirty && current.revision === record.revision && !record.attempted)
+				await store.put({ ...answered(current), attempted: false });
+		});
+	}
 	/** All writers verified before the first change. Only replace the authors actually supplied. */
 	sharedSnapshot(
 		owner: string,
@@ -490,7 +510,7 @@ export class Storage {
 		repos: Map<Did, RepoSnapshot>,
 		resume: boolean,
 		active: () => void,
-		writable?: boolean
+		grant?: { writable: boolean | undefined }
 	) {
 		return this.tx(['meta', 'spaces', 'records', 'conflicts'], async (tx) => {
 			const meta = await this.#leased(tx, owner);
@@ -498,7 +518,13 @@ export class Storage {
 			if (!row?.joined || row.joined.generation !== ref.joined?.generation)
 				throw new SpacesError('closed', 'Stale shared Space.');
 			const copies: ConflictCopy[] = [];
+			const unconfirmed = new Set(row.joined.unconfirmed);
+			const store = tx.objectStore('records');
+			let cached: Map<Did, RecordRow[]> | undefined;
 			for (const [did, snapshot] of repos) {
+				if (snapshot.unconfirmed) unconfirmed.add(did);
+				else if (snapshot.unconfirmed === false) unconfirmed.delete(did);
+				if (snapshot.retain) continue;
 				const previous = row.joined.writers[did];
 				if (
 					previous &&
@@ -508,29 +534,67 @@ export class Storage {
 				)
 					throw new SpacesError('invalid-snapshot', 'Writer repository moved backwards.');
 				if (snapshot.revision)
-					row.joined.writers[did] = { revision: snapshot.revision, digest: snapshot.digest };
+					row.joined.writers[did] = {
+						revision: snapshot.revision,
+						digest: snapshot.digest,
+						...(snapshot.state ? { state: snapshot.state } : {})
+					};
+				let local: RecordRow[] = [];
+				if (snapshot.changes) {
+					for (const [path, prev] of snapshot.changes) {
+						const [collection, rkey] = path.split('/') as [Nsid, string];
+						if (!row.joined.collections.includes(collection)) continue;
+						const existing = await store.get([row.uri, did, collection, rkey]);
+						if ((existing?.cid ?? null) !== prev)
+							throw new SpacesError('invalid-snapshot', 'Incremental base mismatch.');
+						if (existing) local.push(existing);
+					}
+					if (!snapshot.changes.size) continue;
+				} else {
+					if (!cached) {
+						cached = new Map();
+						for (const r of await store.index('space').getAll(row.uri)) {
+							let group = cached.get(r.author);
+							if (!group) cached.set(r.author, (group = []));
+							group.push(r);
+						}
+					}
+					local = cached.get(did) ?? [];
+				}
 				const records = snapshot.records.filter((record) =>
 					row.joined!.collections.includes(record.collection)
 				);
-				const result = await this.#snapshot(tx, meta, row, did, { ...snapshot, records });
+				const result = await this.#snapshot(tx, meta, row, did, { ...snapshot, records }, local);
 				copies.push(...result.conflicts);
 				if (did === meta.did) row.digest = snapshot.digest;
 			}
-			const pending = (await tx.objectStore('records').index('space').getAll(row.uri)).some(
-				(r) => r.dirty
-			);
-			if (writable !== undefined) {
-				row.joined.writable = writable;
-				delete row.joined.refetch;
+			row.joined.unconfirmed = [...unconfirmed];
+			const dirty = (await store.index('dirty').getAllKeys(1)).filter(([uri]) => uri === row.uri);
+			let uncertain = false;
+			if (grant) {
+				if (grant.writable !== undefined) row.joined.writable = grant.writable;
+				else if (row.joined.writable !== false || resume) delete row.joined.writable;
+				if (!unconfirmed.size) delete row.joined.refetch;
+				for (const key of dirty) {
+					const r = await store.get(key);
+					if (r?.attempted) {
+						uncertain = true;
+						break;
+					}
+				}
 			}
 			const paused =
-				pending &&
-				(!row.joined.writable || (!resume && ['blocked', 'paused'].includes(row.joined.status)));
+				dirty.length > 0 &&
+				(row.joined.writable === false ||
+					(!resume &&
+						(uncertain ||
+							unconfirmed.has(meta.did) ||
+							['blocked', 'paused'].includes(row.joined.status))));
 			row.joined.status = paused ? 'paused' : 'active';
 			row.policyCheckedAt = Date.now();
 			active();
 			await tx.objectStore('spaces').put(row);
-			return { copies, paused };
+			return { copies, paused, joined: row.joined };
 		});
 	}
 	// ---- reads ----
@@ -640,7 +704,7 @@ export class Storage {
 						throw new SpacesError('closed', 'Stale shared Space.');
 					if (space.joined) {
 						if (space.joined.writable === false)
-							throw new SpacesError('permission-required', 'A published write grant is required.');
+							throw new SpacesError('permission-required', 'This Space is read-only.');
 						if (!visible(space))
 							throw new SpacesError('access-unconfirmed', 'Verify shared access first.');
 						if (
@@ -975,14 +1039,21 @@ export class Storage {
 			return this.#snapshot(tx, meta, space, author, snapshot);
 		});
 	}
-	async #snapshot(tx: Tx, meta: Meta, space: SpaceRow, author: Did, snapshot: RepoSnapshot) {
+	async #snapshot(
+		tx: Tx,
+		meta: Meta,
+		space: SpaceRow,
+		author: Did,
+		snapshot: RepoSnapshot,
+		local?: RecordRow[]
+	) {
 		const uri = space.uri;
 		const records = tx.objectStore('records'),
 			conflicts = tx.objectStore('conflicts');
 		const remote = new Map(snapshot.records.map((r) => [`${r.collection}/${r.rkey}`, r]));
 		const created: ConflictCopy[] = [];
 		let changed = false;
-		for (const row of await records.index('space').getAll(spaceRange(uri))) {
+		for (const row of local ?? (await records.index('space').getAll(spaceRange(uri)))) {
 			if (
 				row.author !== author ||
 				(space.joined && !space.joined.collections.includes(row.collection))
@@ -1052,7 +1123,7 @@ export class Storage {
 				revision: ++meta.sequence
 			});
 		}
-		await tx.objectStore('spaces').put({ ...space, digest: snapshot.digest });
+		if (!space.joined) await tx.objectStore('spaces').put({ ...space, digest: snapshot.digest });
 		await tx.objectStore('meta').put(meta);
 		return { changed, conflicts: created };
 	}

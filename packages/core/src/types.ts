@@ -53,6 +53,7 @@ export type SpacesErrorCode =
 	| 'rate-limited'
 	| 'network'
 	| 'invalid-snapshot'
+	| 'resource-limit'
 	| 'storage-error'
 	| 'quota'
 	| 'busy'
@@ -90,7 +91,9 @@ export interface SpaceInfo {
 	owned: boolean;
 	/** Only explicitly joined spaces. A blocked copy is hidden; paused drafts require consent. */
 	shared?: 'new' | 'active' | 'blocked' | 'paused' | 'lost';
-	/** Last verified member write grant. Not a guarantee that a write will be accepted. */
+	/** Writer heads not currently confirmed by the authority. Never a membership list. */
+	unconfirmedWriters?: Did[];
+	/** Last verified member write grant. Absent for an unpublished member list. */
 	writable?: boolean;
 	/**
 	 * `local`: created here, not on the server yet. `loading`: listed by the server, its
@@ -188,6 +191,8 @@ export interface SyncState {
 	/** Record writes plus space creates and deletes waiting. */
 	pendingCount: number;
 	pendingSpaces: number;
+	/** Spaces with one or more writer heads not confirmed by the authority. */
+	unconfirmedSpaces?: number;
 	/** Spaces in the dataset. */
 	spaceCount: number;
 	/** Of those, listed by the server but not downloaded yet. */
@@ -232,5 +237,12 @@ export interface RepoSnapshot {
 	/** Hex SHA-256 digest of the repo's set hash (the commit's `data`). */
 	digest: string;
 	revision?: string;
+	/** Shared: complete repository set hash, including collections not projected. */
+	state?: Uint8Array;
+	/** For a delta, path -> previous CID (null for a create). No other paths change. */
+	changes?: Map<string, string | null>;
+	unconfirmed?: boolean;
+	/** Keep the last confirmed projection rather than projecting a newer unlisted head. */
+	retain?: boolean;
 	records: Array<{ collection: Nsid; rkey: string; cid: string; record: Record<string, unknown> }>;
 }
