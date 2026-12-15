@@ -28,7 +28,10 @@ configureOAuth({
 		didDocumentResolver: new PlcDidDocumentResolver()
 	})
 });
-const schema = v.record(v.string(), v.object({ $type: v.literal(collection), text: v.string() }));
+const schema = v.record(
+	v.string(),
+	v.object({ $type: v.literal(collection), text: v.string(), image: v.optional(v.blob()) })
+);
 let session, book;
 function attach(data) {
 	const agent = new OAuthUserAgent(data);
@@ -75,6 +78,67 @@ window.notebook = {
 	},
 	async delete(uri) {
 		await deleteSpace(session, uri);
+	},
+	async page(uri, did = session?.did) {
+		await book?.data.close();
+		book = await deviceCopy(
+			{
+				session: session ?? {
+					did,
+					handle() {
+						throw Error('offline');
+					}
+				},
+				page: true
+			},
+			spaceType,
+			uri,
+			schema
+		);
+	},
+	async savePage(uri, text) {
+		if (!uri) uri = (await book.data.createSpace()).uri;
+		const image =
+			(await book.notes.get(uri, 'self'))?.value.image ??
+			(await book.data.blobs.add(
+				new Blob(
+					[
+						Uint8Array.from(
+							atob(
+								'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+							),
+							(c) => c.charCodeAt(0)
+						)
+					],
+					{ type: 'image/png' }
+				)
+			));
+		await book.notes.put(uri, 'self', { text, image });
+		await book.connect();
+		await book.data.sync();
+		const info = await book.data.getSpace(uri);
+		if (info.state !== 'synced' || info.shared) throw Error(JSON.stringify(info));
+		return uri;
+	},
+	async share(uri, did, add) {
+		const m = book.data.members(uri);
+		if (add) await m.shareReadOnly(did);
+		else await m.remove([did]);
+		return m.list();
+	},
+	async readPage(uri, author, cachedOnly = false) {
+		const entry = await book.notes.get(uri, 'self', { author });
+		if (!entry) return null;
+		if (!cachedOnly) await book.connect();
+		try {
+			const blob = await book.data.blobs.get(entry.value.image, { space: uri, author, cachedOnly });
+			return {
+				text: entry.value.text,
+				image: blob ? btoa(String.fromCharCode(...new Uint8Array(await blob.arrayBuffer()))) : null
+			};
+		} finally {
+			await book.data.disconnect();
+		}
 	},
 	async open(uri) {
 		await book?.data.close();

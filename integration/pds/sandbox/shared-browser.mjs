@@ -6,7 +6,7 @@ import { build } from 'vite';
 import { chromium } from 'playwright-core';
 import { route, signIn } from '@saeris/terrarium/playwright';
 import { createTerrarium, engine } from './network.mjs';
-import { collection, metadata, origin, scope } from './shared-config.mjs';
+import { collection, metadata, origin, scope, pageScope } from './shared-config.mjs';
 
 assert.equal(engine, 'cirrus');
 const { output } = await build({
@@ -48,7 +48,7 @@ const browser = await chromium.launch({
 const call = (page, method, ...args) =>
 	page.evaluate(([name, ...args]) => window.notebook[name](...args), [method, ...args]);
 const requests = [];
-async function login(account, owner, resources) {
+async function login(account, owner, resources, grant = scope(owner)) {
 	const context = await browser.newContext({ serviceWorkers: 'block' });
 	resources.defer(() => context.close());
 	context.setDefaultTimeout(15000);
@@ -63,7 +63,7 @@ async function login(account, owner, resources) {
 	});
 	const page = await context.newPage();
 	await page.goto(origin);
-	await call(page, 'login', account.did, scope(owner));
+	await call(page, 'login', account.did, grant);
 	await page.waitForURL(account.endpoint + '/**');
 	await signIn(page, account);
 	await page.waitForURL(origin + '/#**');
@@ -71,7 +71,7 @@ async function login(account, owner, resources) {
 		did: account.did,
 		origin: account.endpoint,
 		type: 'dpop',
-		scope: scope(owner)
+		scope: grant.replace('?collection=', `?authority=${account.did}&collection=`)
 	});
 	return page;
 }
@@ -227,6 +227,43 @@ try {
 		!requests.some((r) => r.method === 'POST' && r.pathname.startsWith('/xrpc/com.atproto.repo.'))
 	);
 	console.log('ok erase, fresh rejoin, deletion purge, no stale sends or public writes');
+	const owner = await login(a, true, resources, pageScope(true));
+	const reader = await login(b, false, resources, pageScope(false));
+	await call(owner, 'page');
+	const page = await call(owner, 'savePage', null, 'before sharing');
+	await call(reader, 'page', page);
+	await sync(reader, 'access-unconfirmed');
+	assert.deepEqual(await call(owner, 'share', page, b.did, true), [
+		{ did: b.did, read: true, write: false }
+	]);
+	await sync(reader);
+	const image =
+		'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+	assert.deepEqual(await call(reader, 'readPage', page, a.did), { text: 'before sharing', image });
+	await assert.rejects(call(reader, 'edit', page, 'self', 'recipient edit'), /read-only/);
+	await call(owner, 'savePage', page, 'personal edit');
+	await sync(reader);
+	await reader.context().setOffline(true);
+	const freshTab = await reader.context().newPage();
+	await freshTab.goto(origin);
+	await call(freshTab, 'page', page, b.did);
+	assert.deepEqual(await call(freshTab, 'readPage', page, a.did, true), {
+		text: 'personal edit',
+		image
+	});
+	await reader.context().setOffline(false);
+	assert.deepEqual(await call(owner, 'share', page, b.did, false), []);
+	await sync(reader, 'access-unconfirmed');
+	assert.equal(await call(freshTab, 'readPage', page, a.did, true), null);
+	await call(owner, 'share', page, b.did, true);
+	const renewed = await login(b, false, resources, pageScope(false));
+	await call(renewed, 'page', page);
+	await sync(renewed);
+	assert.deepEqual(await call(renewed, 'readPage', page, a.did), { text: 'personal edit', image });
+	assert.ok(!requests.some((r) => r.pathname.endsWith('.updateSpace')));
+	console.log(
+		'ok narrow grants, old unpublished personal page, denial, read-only, PNG, personal edit, offline reopen, removal and fresh consent'
+	);
 } finally {
 	await browser.close();
 }

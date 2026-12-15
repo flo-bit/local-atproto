@@ -11,12 +11,14 @@ export const scope = (owner) =>
 		actions: [], // All four record actions, in the provider's canonical form.
 		manage: owner ? ['create', 'update', 'delete'] : []
 	});
+export const pageScope = (owner) =>
+	`atproto space:${spaceType}?collection=${collection}&action=read_self&action=create&action=update&action=delete&manage=create${owner ? '&manage=update' : ''}&manage=delete blob:image/* space:${spaceType}?authority=*&collection=${collection}&action=read`;
 export const metadata = {
 	client_id: origin + '/metadata.json',
 	client_name: 'Local shared pages',
 	client_uri: origin,
 	redirect_uris: [origin + '/'],
-	scope: scope(true),
+	scope: scope(true) + ' ' + pageScope(true).slice(8) + ' ' + pageScope(false).split(' ')[1],
 	grant_types: ['authorization_code', 'refresh_token'],
 	response_types: ['code'],
 	token_endpoint_auth_method: 'none',

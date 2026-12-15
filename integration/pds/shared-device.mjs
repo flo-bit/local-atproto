@@ -2,14 +2,14 @@
 import { Client } from '@atcute/client';
 import { openSpaces, SpacesError } from '@atmo-dev/local-atproto';
 
-export async function deviceCopy({ session, fetch }, spaceType, uri, schema) {
+export async function deviceCopy({ session, fetch, page = false }, spaceType, uri, schema) {
 	const { did } = session;
 	const data = await openSpaces({
 		did,
 		spaceType,
 		sharedCollections: [schema.object.shape.$type.expected]
 	});
-	await data.joinSpace(uri);
+	if (!page || uri) await data.joinSpace(uri, { authorityOnly: page });
 	const notes = data.collection(schema);
 	const client = new Client({ handler: session });
 	const info = async () => {
@@ -20,6 +20,7 @@ export async function deviceCopy({ session, fetch }, spaceType, uri, schema) {
 	return {
 		data,
 		notes,
+		connect: () => data.connect({ did, client, fetch }),
 		async sync(resume = false) {
 			await info();
 			await data.connect({ did, client, fetch });
