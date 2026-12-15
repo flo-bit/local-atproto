@@ -13,19 +13,6 @@ import {
 	type WriteOptions
 } from './types.js';
 
-// v2 experimental cache. Only pending appends are imported, never as sendable work.
-interface LegacyRow {
-	entries: Record<
-		string,
-		{
-			pending: boolean;
-			author: Did;
-			collection: Nsid;
-			rkey: string;
-			value: Record<string, unknown>;
-		}
-	>;
-}
 export interface Joined {
 	generation: string;
 	status: NonNullable<SpaceInfo['shared']>;
@@ -116,7 +103,6 @@ interface Meta extends Identity {
 }
 interface Schema extends DBSchema {
 	drafts: { key: string; value: RecoveredDraft; indexes: { space: string } };
-	shared: { key: string; value: LegacyRow };
 	meta: { key: string; value: Meta };
 	spaces: { key: string; value: SpaceRow };
 	records: {
@@ -127,7 +113,7 @@ interface Schema extends DBSchema {
 	blobs: { key: string; value: BlobRow };
 	conflicts: { key: string; value: ConflictCopy; indexes: { space: string } };
 }
-type Store = 'drafts' | 'meta' | 'spaces' | 'records' | 'blobs' | 'conflicts' | 'shared';
+type Store = 'drafts' | 'meta' | 'spaces' | 'records' | 'blobs' | 'conflicts';
 type Tx = IDBPTransaction<Schema, Store[], 'readwrite'>;
 
 /** @internal */
@@ -198,9 +184,6 @@ async function recover(tx: Tx, uri: string, did: Did, except: readonly Nsid[] = 
 	for (const copy of await tx.objectStore('conflicts').index('space').getAll(uri)) {
 		if (copy.local && !copy.attempted) await keep(copy, copy.local);
 	}
-	const legacy = await tx.objectStore('shared').get(uri);
-	for (const entry of Object.values(legacy?.entries ?? {}))
-		if (entry.pending) await keep(entry, entry.value);
 }
 
 async function eraseRows(tx: Tx, uri: string) {
@@ -217,11 +200,11 @@ async function restrictExisting(identity: Identity, uri: string, action: 'pause'
 		const name = databaseName(identity);
 		const db = await openDB<Schema>(name, 4, {
 			upgrade(db, old, _next, tx) {
-				if (old === 2 || old === 3) {
+				if (old === 3) {
 					createDraftStore(db);
 					return;
 				}
-				absent = old < 2;
+				absent = old < 3;
 				void tx.done.catch(() => {}); // idb rejects both the opening request and the upgrade
 				tx.abort();
 			}
@@ -259,7 +242,7 @@ export async function restrictSharedCopies(
 	try {
 		const names = new Set(
 			(await indexedDB.databases())
-				.filter((db) => db.version === 2 || db.version === 3 || db.version === 4)
+				.filter((db) => db.version === 3 || db.version === 4)
 				.map((db) => db.name)
 		);
 		for (const did of new Set(viewers)) {
@@ -298,7 +281,6 @@ export class Storage {
 			const db = await openDB<Schema>(databaseName(identity), 4, {
 				upgrade(db, old, _new, tx) {
 					createDraftStore(db);
-					if (old < 2) db.createObjectStore('shared');
 					if (old) return;
 					db.createObjectStore('meta', { keyPath: 'key' });
 					db.createObjectStore('spaces', { keyPath: 'uri' });
@@ -359,7 +341,7 @@ export class Storage {
 	}
 
 	join(ref: SpaceRef, collections: Nsid[]) {
-		return this.tx(['meta', 'spaces', 'records', 'conflicts', 'shared', 'drafts'], async (tx) => {
+		return this.tx(['meta', 'spaces', 'records', 'conflicts', 'drafts'], async (tx) => {
 			const spaces = tx.objectStore('spaces'),
 				row = (await spaces.get(ref.uri)) ?? discovered(ref);
 			if (row.joined && row.joined.status !== 'lost') {
@@ -402,14 +384,6 @@ export class Storage {
 			}
 			if (await tx.objectStore('conflicts').index('space').count(ref.uri))
 				throw new SpacesError('busy', 'Resolve personal conflicts before sharing.');
-			const legacy = await tx.objectStore('shared').get(ref.uri);
-			for (const entry of Object.values(legacy?.entries ?? {})) {
-				if (entry.pending && entry.author === meta.did)
-					await tx
-						.objectStore('conflicts')
-						.put(this.#copy(row, entry, 'update', entry.value, null));
-			}
-			await tx.objectStore('shared').delete(ref.uri);
 			row.joined = { generation: crypto.randomUUID(), status: 'new', collections, writers: {} };
 			delete row.digest;
 			delete row.error;
@@ -426,7 +400,7 @@ export class Storage {
 		return this.read(() => this.db.delete('drafts', id));
 	}
 	async forget(uri: string, generation?: string) {
-		await this.tx(['spaces', 'records', 'conflicts', 'shared', 'drafts'], async (tx) => {
+		await this.tx(['spaces', 'records', 'conflicts', 'drafts'], async (tx) => {
 			const row = await tx.objectStore('spaces').get(uri);
 			if (generation && row?.joined?.generation !== generation)
 				throw new SpacesError('closed', 'Stale shared Space.');
@@ -435,7 +409,6 @@ export class Storage {
 				const store = tx.objectStore('drafts');
 				for (const key of await store.index('space').getAllKeys(uri)) await store.delete(key);
 			}
-			await tx.objectStore('shared').delete(uri);
 			if (!row?.joined) return;
 			await eraseRows(tx, uri);
 			await tx.objectStore('spaces').delete(uri);
@@ -443,7 +416,7 @@ export class Storage {
 		notice(this.db.name);
 	}
 	async sharedResult(owner: string, ref: SpaceRow, error?: SpacesErrorInfo, retryAt?: number) {
-		await this.tx(['meta', 'spaces', 'records', 'conflicts', 'drafts', 'shared'], async (tx) => {
+		await this.tx(['meta', 'spaces', 'records', 'conflicts', 'drafts'], async (tx) => {
 			await this.#leased(tx, owner);
 			const store = tx.objectStore('spaces'),
 				row = await store.get(ref.uri);

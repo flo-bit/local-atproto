@@ -356,65 +356,59 @@ it('refetches additions, detaches dropped drafts and fences forget without a sel
 	await fresh.forgetSpace(space);
 	expect(await data.getSpace(space)).toBeUndefined();
 });
-it.each([1, 2, 3])(
-	'upgrades v%i without replacing personal edits; quarantines experimental drafts as conflicts',
-	async (version) => {
-		const previous = await openDB(databaseName(identity), version, {
-			upgrade(db) {
-				db.createObjectStore('meta', { keyPath: 'key' });
-				db.createObjectStore('spaces', { keyPath: 'uri' });
-				const records = db.createObjectStore('records', {
-					keyPath: ['space', 'author', 'collection', 'rkey']
-				});
-				for (const name of ['collection', 'space', 'dirty']) records.createIndex(name, name);
-				db.createObjectStore('blobs', { keyPath: 'cid' });
-				db.createObjectStore('conflicts', { keyPath: 'id' }).createIndex('space', 'space');
-				if (version >= 2) db.createObjectStore('shared');
-			}
-		});
-		const owned = uri('book', BOB);
-		await previous.put('meta', { ...identity, key: 'owner', version: 1, sequence: 7 });
-		await previous.put('spaces', {
-			uri: owned,
-			authority: BOB,
-			key: 'book',
-			remote: true,
-			create: false,
-			remove: false,
-			createdAt: 1,
-			attempts: 0
-		});
-		const row = {
-			space: owned,
-			author: BOB,
-			collection: NOTE,
-			rkey: 'self',
-			revision: 7,
-			dirty: 1,
-			deleted: false,
-			value: { $type: NOTE, ...note('personal') }
-		};
-		await previous.put('records', row);
-		if (version === 2)
-			await previous.put(
-				'shared',
-				{ entries: { key: { ...row, pending: true, value: { $type: NOTE, ...note('legacy') } } } },
-				space
-			);
-		previous.close();
-		const { data, notes, sync } = await device();
-		expect(await notes.get('book', 'self')).toMatchObject({
-			revision: 7,
-			pending: true,
-			value: note('personal')
-		});
-		if (version === 2) {
-			await sync();
-			expect(await data.conflicts.list({ space })).toMatchObject([{ local: note('legacy') }]);
-			expect(write).not.toHaveBeenCalled();
+it.each([1, 3])('upgrades v%i without replacing personal edits or conflicts', async (version) => {
+	const previous = await openDB(databaseName(identity), version, {
+		upgrade(db) {
+			db.createObjectStore('meta', { keyPath: 'key' });
+			db.createObjectStore('spaces', { keyPath: 'uri' });
+			const records = db.createObjectStore('records', {
+				keyPath: ['space', 'author', 'collection', 'rkey']
+			});
+			for (const name of ['collection', 'space', 'dirty']) records.createIndex(name, name);
+			db.createObjectStore('blobs', { keyPath: 'cid' });
+			db.createObjectStore('conflicts', { keyPath: 'id' }).createIndex('space', 'space');
 		}
-	}
-);
+	});
+	const owned = uri('book', BOB);
+	await previous.put('meta', { ...identity, key: 'owner', version: 1, sequence: 7 });
+	await previous.put('spaces', {
+		uri: owned,
+		authority: BOB,
+		key: 'book',
+		remote: true,
+		create: false,
+		remove: false,
+		createdAt: 1,
+		attempts: 0
+	});
+	const row = {
+		space: owned,
+		author: BOB,
+		collection: NOTE,
+		rkey: 'self',
+		revision: 7,
+		dirty: 1,
+		deleted: false,
+		value: { $type: NOTE, ...note('personal') }
+	};
+	await previous.put('records', row);
+	await previous.put('conflicts', {
+		id: 'saved',
+		space: owned,
+		author: BOB,
+		collection: NOTE,
+		local: note('conflict'),
+		at: 1
+	});
+	previous.close();
+	const { data, notes } = await device();
+	expect(await notes.get('book', 'self')).toMatchObject({
+		revision: 7,
+		pending: true,
+		value: note('personal')
+	});
+	expect(await data.conflicts.list({ space: owned })).toMatchObject([{ local: note('conflict') }]);
+});
 it('follows short writer pages and rejects loops, malformed responses and unknown variants', async () => {
 	const page = {
 		repos: [{ $type: 'com.atproto.space.defs#repoRemoved', repo: BOB, spaceRev: '3mwcj3b6uak2f' }],

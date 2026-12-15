@@ -1366,7 +1366,7 @@ export class Spaces {
 				if (refused) throw refused;
 				return;
 			}
-			if (await remote.deleteSpace(uri, signal)) await this.#storage.db.delete('shared', uri);
+			await remote.deleteSpace(uri, signal);
 			await this.#storage.spaceRemoved(owner, uri, 'local');
 			return;
 		}
