@@ -85,8 +85,15 @@ function queryStore<T>(
 			} else if (
 				event.type === 'changed' &&
 				(uri === undefined || !event.spaces.length || event.spaces.some((ref) => ref.uri === uri))
-			)
+			) {
+				// An unscoped invalidation can be a shared revocation or erasure. Never
+				// keep rendering the old result while reloading or if that read fails.
+				if (!event.spaces.length) {
+					latest = initial;
+					set({ loading: true, data: initial });
+				}
 				void refresh();
+			}
 		});
 		if (closed()) set({ loading: false, data: initial });
 		else void refresh();

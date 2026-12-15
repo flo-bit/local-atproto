@@ -12,6 +12,8 @@ export interface OpenSpacesOptions {
 	did: Did;
 	/** The application's space type. Every space in the dataset has this type. */
 	spaceType: Nsid;
+	/** Collections to replicate in explicitly joined private Spaces. No additional OAuth grants are requested. */
+	sharedCollections?: readonly Nsid[];
 	/** Quiet time after a local write before it is sent. Default 2000 ms; a steady stream of edits is sent every five delays. */
 	syncDelay?: number;
 	/** Time between full passes while connected and visible. Default 30000 ms. */
@@ -20,7 +22,9 @@ export interface OpenSpacesOptions {
 export interface SpacesAuth {
 	did: Did;
 	/** The account's authenticated atcute client, e.g. from `@svelte-atproto/oauth/browser`. */
-	client: Pick<Client, 'get' | 'post'>;
+	client: Pick<Client, 'get' | 'post'> & Partial<Pick<Client, 'handler'>>;
+	/** Anonymous transport for DID resolution and signed shared reads. Never pass an OAuth handler. */
+	fetch?: (url: string | URL, init?: RequestInit) => Promise<Response>;
 }
 export interface SyncOptions {
 	/**
@@ -28,6 +32,8 @@ export interface SyncOptions {
 	 * Without it such a pass stops with `remote-missing` and removes nothing.
 	 */
 	acceptRemoteDeletions?: boolean;
+	/** Explicit consent to resume quarantined writes for this full URI only. */
+	resumePending?: string;
 }
 
 export type SpacesErrorCode =
@@ -80,8 +86,12 @@ export interface SpaceInfo {
 	uri: string;
 	authority: Did;
 	key: string;
-	/** The account is the space's authority. Always true until member spaces are implemented. */
+	/** The account is the space's authority. */
 	owned: boolean;
+	/** Only explicitly joined spaces. A blocked copy is hidden; paused drafts require consent. */
+	shared?: 'new' | 'active' | 'blocked' | 'paused' | 'lost';
+	/** Last verified member write grant. Not a guarantee that a write will be accepted. */
+	writable?: boolean;
 	/**
 	 * `local`: created here, not on the server yet. `loading`: listed by the server, its
 	 * records not downloaded yet. `pending`: on the server, with local writes waiting.

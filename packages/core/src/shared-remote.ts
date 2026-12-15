@@ -1,131 +1,267 @@
-import { createGroups } from '@atmo-dev/groups';
+import { createGroups, kemKey, pdsOrigin } from '@atmo-dev/groups';
 import {
 	AUTHORIZE_SPACE_SYNC,
-	GET_RECORD,
 	LIST_WRITERS,
+	Transport,
 	createSpaceRepo,
+	credentialHeaders,
+	exchangeSpaceCredential,
 	isGroupsError,
 	isRefusal
 } from '@atmo-dev/groups/space';
-import { isDid, isRecordKey } from '@atcute/lexicons/syntax';
-import { SpacesError, type SpaceRef } from './types.js';
 import {
-	MAX_RECORD_BYTES,
-	MAX_RECORDS,
-	MAX_WRITERS,
-	type SharedRecord,
-	type SharedSyncOptions
-} from './shared.js';
+	COMMIT_MAC_PROFILE,
+	encapsulate,
+	formatMacRequest,
+	verifySpaceToken
+} from '@atproto/space';
+import type { Did } from '@atcute/lexicons';
+import { isDid, isTid } from '@atcute/lexicons/syntax';
+import { commitDigest, decodeRepo, EMPTY_DIGEST, readBoundedStream } from './remote.js';
+import type { RecordRow } from './storage.js';
+import { SpacesError, type RepoSnapshot, type SpaceRef, type SpacesAuth } from './types.js';
 
-// Groups 0.6 lists 100 values per page. Allow six JSON bytes per CBOR byte
-// (e.g. escaped controls), plus collection, key, CID and envelope per row.
-const MAX_ANSWER_BYTES = MAX_RECORDS * (6 * MAX_RECORD_BYTES + 1024);
-
-// Only the authority answering a fresh exchange can confirm loss of access. An error
-// from a writer (including one's own server on a create) cannot erase the cache.
-function failure(error: unknown, authorityRead?: typeof GET_RECORD | typeof LIST_WRITERS): never {
+const MAX_WRITERS = 8;
+const MAX_BYTES = 4 * 1024 * 1024;
+const invalid = () =>
+	new SpacesError('invalid-snapshot', 'Incomplete or invalid shared repository.');
+const blocked = () => new SpacesError('access-unconfirmed', 'Shared access could not be verified.');
+function failure(error: unknown): never {
 	if (error instanceof SpacesError) throw error;
-	if (isGroupsError(error, 'too-large'))
-		throw new SpacesError('invalid-snapshot', 'Shared response exceeds the reader limit.');
-	if (isGroupsError(error, 'reauthorize'))
-		throw new SpacesError('auth-required', 'Sign in again to sync.');
+	if (isGroupsError(error, 'too-large')) throw invalid();
+	if (isGroupsError(error, 'reauthorize')) throw new SpacesError('auth-required', 'Sign in again.');
 	if (isGroupsError(error) && error.source === 'host' && error.nsid === AUTHORIZE_SPACE_SYNC) {
-		if (
-			isRefusal(error) &&
-			(error.error === 'SpaceDeleted' || error.error === 'AccountNotAuthorized')
-		)
+		if (isRefusal(error) && ['SpaceDeleted', 'AccountNotAuthorized'].includes(error.error ?? ''))
 			throw new SpacesError('access-lost', 'The authority confirmed loss of access.');
-		if (error.kind === 'refused' || [401, 403, 404].includes(error.status ?? 0))
-			throw new SpacesError('access-unconfirmed', 'The authority did not confirm access.');
-	}
-	if (authorityRead && isGroupsError(error) && error.nsid === authorityRead) {
-		// Groups' policy URI, CID and MAC verification errors have no HTTP status.
-		const invalidPolicy =
-			authorityRead === GET_RECORD &&
-			error.source === 'host' &&
-			error.kind === 'unavailable' &&
-			error.error === 'InvalidResponse' &&
-			error.status === undefined;
-		if (invalidPolicy || error.kind === 'refused' || [401, 403, 404].includes(error.status ?? 0))
-			throw new SpacesError('access-unconfirmed', 'The authority read could not be verified.');
+		if (error.kind === 'refused' || [401, 403, 404].includes(error.status ?? 0)) throw blocked();
 	}
 	if (isRefusal(error))
-		throw new SpacesError('permission-required', 'The server refused the operation.');
+		throw new SpacesError('permission-required', 'The server refused this change.');
 	throw new SpacesError('network', 'Shared sync failed. Try again later.');
 }
 
-/** A new reader per authorization: never carry its credential across passes or queued sends. */
+/** A short-lived credential and fresh KEM exchange per STAR request. No bearer crosses hosts. */
 export async function authorize(
 	{ uri: space, authority }: SpaceRef,
-	{ session, fetch: send = fetch }: SharedSyncOptions,
-	guard: (reading?: boolean) => Promise<void>
+	auth: SpacesAuth,
+	signal: AbortSignal,
+	guard: () => Promise<void>
 ) {
+	const {
+		did,
+		client: { handler },
+		fetch: send = fetch
+	} = auth;
+	if (!handler)
+		throw new SpacesError('unsupported', 'Shared sync requires an atcute client with a handler.');
+	const safe = (init?: RequestInit): RequestInit => ({
+		...init,
+		redirect: 'error',
+		credentials: 'omit',
+		cache: 'no-store',
+		signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal
+	});
 	const account = {
-		did: session.did,
+		did,
 		async handle(path: string, init: RequestInit) {
 			await guard();
-			return session.handle(path, {
-				...init,
-				redirect: 'error',
-				cache: 'no-store',
-				credentials: 'omit'
-			});
+			signal.throwIfAborted();
+			return handler(path, safe(init));
 		}
 	};
-	const reader = createGroups({
-		maxAnswerBytes: MAX_ANSWER_BYTES,
+	const options = {
 		cacheTtlMs: 0,
 		dohUrl: null,
-		fetch: async (url, init) => {
-			await guard(true);
-			return send(url, { ...init, redirect: 'error', cache: 'no-store', credentials: 'omit' });
+		async fetch(url: string | URL, init?: RequestInit) {
+			await guard();
+			signal.throwIfAborted();
+			return send(url, safe(init));
 		}
-	})
-		.person(account)
-		.reader();
-	const record = await reader
-		.get({ space, repo: authority, collection: 'com.atproto.space.policy', rkey: 'self' })
-		.catch((error) => failure(error, GET_RECORD));
-	const policy = record?.value.policy as Record<string, unknown> | undefined;
+	};
+	const transport = new Transport(options);
+	const { identity } = createGroups(options);
+	async function host(repo: Did) {
+		const doc = await identity.resolveDid(repo).catch(failure);
+		const origin = pdsOrigin(doc),
+			key = kemKey(doc);
+		if (doc.id !== repo || !origin || !key || !transport.allowedOrigin(origin, 'repo-host'))
+			throw invalid();
+		return { origin, key, doc };
+	}
+	const home = await host(authority);
+	const credential = await exchangeSpaceCredential(transport, account, space, home.origin).catch(
+		failure
+	);
+	try {
+		const { payload } = await verifySpaceToken('credential', credential.token, {
+			sub: space,
+			getSigningKey(iss) {
+				const key = home.doc.verificationMethod?.find(
+					(m) => m.id === `${iss}#atproto` || m.id === '#atproto'
+				);
+				if (iss !== authority || key?.controller !== iss || !key.publicKeyMultibase)
+					throw blocked();
+				return `did:key:${key.publicKeyMultibase}`;
+			}
+		});
+		if (payload.cnf.kid !== (await credential.signer.exportPublicKey('did'))) throw blocked();
+	} catch {
+		throw blocked();
+	}
+	async function snapshot(repo: Did, firstWrite = false): Promise<RepoSnapshot> {
+		const { origin, key } = repo === authority ? home : await host(repo);
+		const kem = await encapsulate(key as `did:key:${string}`);
+		const url = new URL('/xrpc/com.atproto.space.getRepo', origin);
+		url.search = new URLSearchParams({ space, repo }).toString();
+		const response = await transport
+			.send(
+				url,
+				{
+					headers: {
+						...(await credentialHeaders(credential, repo)),
+						accept: 'application/vnd.dasl.star',
+						'accept-signature': formatMacRequest(COMMIT_MAC_PROFILE, kem.keyShare)
+					}
+				},
+				{ purpose: 'repo-host' }
+			)
+			.catch(failure);
+		if (!response.ok || !response.body) {
+			if (firstWrite && response.body && [400, 404].includes(response.status)) {
+				const error = await readBoundedStream(response.body, 4096, signal);
+				if (JSON.parse(new TextDecoder().decode(error)).error === 'RepoNotFound')
+					return { digest: EMPTY_DIGEST, records: [] };
+			}
+			if (response.status === 429 || response.status >= 500)
+				throw new SpacesError('network', 'Writer unavailable.');
+			if (repo === authority && [400, 401, 403, 404].includes(response.status)) throw blocked();
+			throw invalid();
+		}
+		const bytes = await readBoundedStream(response.body, MAX_BYTES, signal);
+		const result = await decodeRepo(
+			bytes,
+			{ did: repo, space },
+			{
+				...kem,
+				headers: response.headers,
+				repo,
+				space: space as `at:space/${Did}/${string}.${string}.${string}/${string}`
+			}
+		);
+		if (result.records.length > 1000) throw invalid();
+		return result;
+	}
+	const owner = await snapshot(authority).catch((error) => {
+		if (error instanceof SpacesError && error.code === 'invalid-snapshot') throw blocked();
+		throw error;
+	});
+	const published = owner.records.find(
+		(r) => r.collection === 'com.atproto.space.policy' && r.rkey === 'self'
+	)?.record;
+	const policy = published?.policy as Record<string, unknown> | undefined;
 	if (
-		record?.value.$type !== 'com.atproto.space.policy' ||
+		published?.$type !== 'com.atproto.space.policy' ||
 		policy?.$type !== 'com.atproto.memberspace.policy' ||
 		(policy.publicRead !== undefined && policy.publicRead !== false) ||
 		(policy.publicWrite !== undefined && policy.publicWrite !== false)
 	)
-		throw new SpacesError(
-			'access-unconfirmed',
-			'A verified, private member-list policy is required.'
-		);
+		throw blocked();
+	// A credential proves only read access. A writer's PDS can accept a write
+	// after a downgrade, even if the authority refuses its notification.
+	const member = owner.records.find(
+		(r) => r.collection === 'com.atproto.memberspace.member' && r.rkey === did.replace(/%3A/g, ':')
+	)?.record;
+	if (
+		did !== authority &&
+		policy.publishMembers === true &&
+		(member?.$type !== 'com.atproto.memberspace.member' || member.read !== true)
+	)
+		throw blocked();
+	const writable = did === authority || (policy.publishMembers === true && member?.write === true);
 	return {
-		async create(entry: SharedRecord) {
-			if (entry.author !== account.did) throw new SpacesError('unsafe-space', 'Wrong author.');
+		writable,
+		owner,
+		own: (first: boolean) => (did === authority ? Promise.resolve(owner) : snapshot(did, first)),
+		async read(known: readonly Did[]) {
+			const writers = await listWriters(async (cursor) => {
+				const answer = await transport
+					.xrpc(
+						home.origin,
+						LIST_WRITERS,
+						{
+							query: { space, limit: '100', ...(cursor ? { cursor } : {}) },
+							headers: await credentialHeaders(credential, authority)
+						},
+						'repo-host'
+					)
+					.catch(failure);
+				if (!answer.ok) {
+					if ([401, 403, 404].includes(answer.status)) throw blocked();
+					throw invalid();
+				}
+				return answer.data;
+			});
+			// A published policy requires an authority repo. Its absence is a detectable gap.
+			if (!writers.has(authority)) throw invalid();
+			const repos = new Map<Did, RepoSnapshot>();
+			// An omitted writer can still have records. Read known writers directly even
+			// after a repoRemoved hint. A missing repo is not an authenticated empty repo.
+			const targets = new Set([authority, ...known, ...writers.keys(), did]);
+			if (targets.size > MAX_WRITERS) throw invalid();
+			for (const repo of targets) {
+				const hint = writers.get(repo);
+				const state =
+					repo === authority
+						? owner
+						: await snapshot(repo, repo === did && !known.includes(repo) && !hint);
+				if (
+					hint &&
+					(!state.revision ||
+						state.revision < hint.rev ||
+						(state.revision === hint.rev && state.digest !== hint.digest))
+				)
+					throw invalid();
+				repos.set(repo, state);
+			}
+			return repos;
+		},
+		async write(row: RecordRow) {
+			if (row.author !== did || row.space !== space) throw invalid();
+			if (!writable)
+				throw new SpacesError('permission-required', 'A published write grant is required.');
+			const repo = createSpaceRepo(account);
 			try {
-				await createSpaceRepo(account).create(space, entry.collection, entry.value, entry.rkey);
+				if (row.deleted) await repo.delete(space, row.collection, row.rkey);
+				else if (row.cid) await repo.put(space, row.collection, row.rkey, row.value);
+				else await repo.create(space, row.collection, row.value, row.rkey);
 			} catch (error) {
-				// A reply may have been lost. Only the verified read-back below acknowledges it.
 				if (!isRefusal(error, 'already-exists')) failure(error);
 			}
-		},
-		async read(collection: SharedRecord['collection'], receive: (entry: SharedRecord) => void) {
-			const writers = await reader.writers(space).catch((error) => failure(error, LIST_WRITERS));
-			if (writers.length > MAX_WRITERS)
-				throw new SpacesError('invalid-snapshot', 'Too many shared writers.');
-			for (const { did: author, empty } of writers) {
-				if (empty) continue;
-				if (!isDid(author)) throw new SpacesError('invalid-snapshot', 'Invalid writer.');
-				const query = { space, repo: author, collection };
-				const page = await reader.list({ ...query, max: MAX_RECORDS }).catch(failure);
-				if (page.cutOff) throw new SpacesError('invalid-snapshot', 'Too many shared records.');
-				for (const { cid, rkey } of page.records) {
-					// A list has no MAC. Never project its values, or acknowledge based on it.
-					if (!isRecordKey(rkey)) throw new SpacesError('invalid-snapshot', 'Invalid record key.');
-					const verified = await reader.get({ ...query, rkey }).catch(failure);
-					if (!verified || verified.cid !== cid)
-						throw new SpacesError('invalid-snapshot', 'Record changed during sync.');
-					receive({ author, collection, rkey, cid, value: verified.value, pending: false });
-				}
-			}
+			return snapshot(did);
 		}
 	};
+}
+
+/** listWriters is an unsigned discovery index, not a proof of absence. Follow even short pages. */
+export async function listWriters(page: (cursor?: string) => Promise<Record<string, unknown>>) {
+	const writers = new Map<Did, { rev: string; digest: string }>();
+	const seen = new Set<string>();
+	const cursors = new Set<string>();
+	let cursor: string | undefined;
+	for (let i = 0; i < 10; i++) {
+		const { repos, cursor: next } = await page(cursor);
+		if (!Array.isArray(repos) || repos.length > 100) throw invalid();
+		for (const row of repos) {
+			if (!isDid(row?.repo) || !isTid(row.spaceRev) || seen.has(row.repo)) throw invalid();
+			seen.add(row.repo);
+			if (row.$type === 'com.atproto.space.defs#repoRemoved') continue;
+			if (row.$type !== 'com.atproto.space.defs#repoWrite' || !isTid(row.repoRev)) throw invalid();
+			writers.set(row.repo, { rev: row.repoRev, digest: commitDigest(row.data) });
+		}
+		if (next === undefined) return writers;
+		if (typeof next !== 'string' || !next || !repos.length || cursors.has(next)) throw invalid();
+		cursors.add(next);
+		cursor = next;
+	}
+	throw invalid();
 }

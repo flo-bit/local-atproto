@@ -1,627 +1,355 @@
 import 'fake-indexeddb/auto';
 import { openDB } from 'idb';
-import { databaseName } from '../src/storage.js';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { AUTHORIZE_SPACE_SYNC, GET_RECORD, GroupsError } from '@atmo-dev/groups/space';
-import { eraseSpaces, SpacesError } from '../src/index.js';
-import { openSharedSpace, forgetSharedSpace } from '../src/shared-entry.js';
-import { MockPds } from '../src/testing.js';
-import { createSharedFixture } from '../src/shared-testing.js';
+import * as v from '@atcute/lexicons/validations';
+import type { Did, Nsid } from '@atcute/lexicons';
+import { eraseSpaces, openSpaces, SpacesError, type Spaces } from '../src/index.js';
+import { databaseName, type RecordRow } from '../src/storage.js';
+import { listWriters, authorize } from '../src/shared-remote.js';
 import {
 	ALICE,
 	BOB,
 	NOTE,
 	SPACE_TYPE,
-	closeAll,
+	MockPds,
 	note,
-	open,
 	schema,
 	uri,
 	useDevice,
 	until
 } from './helpers.js';
 
-// Mock the SDK boundary, not the cache/transport adapter. The PDS lane verifies real crypto.
-const sdk = vi.hoisted(() => ({
-	get: vi.fn(),
-	list: vi.fn(),
-	writers: vi.fn(),
-	create: vi.fn(),
-	reader: vi.fn()
+// Fake the verified repository boundary; the adapter itself runs on two disposable PDSes.
+vi.mock('../src/shared-remote.js', async (original) => ({
+	...(await original<typeof import('../src/shared-remote.js')>()),
+	authorize: vi.fn()
 }));
-vi.mock('@atmo-dev/groups', () => ({
-	createGroups: () => ({ person: () => ({ reader: sdk.reader }) })
-}));
-vi.mock('@atmo-dev/groups/space', async (importOriginal) => ({
-	...(await importOriginal<typeof import('@atmo-dev/groups/space')>()),
-	createSpaceRepo: () => ({ create: sdk.create })
-}));
-function gate() {
-	let resolve!: () => void;
-	const promise = new Promise<void>((done) => {
-		resolve = done;
-	});
-	return { promise, resolve };
+const OTHER = 'com.example.other' as Nsid;
+const other = v.record(v.string(), v.object({ $type: v.literal(OTHER), text: v.string() }));
+const space = uri('book');
+const identity = { did: BOB, spaceType: SPACE_TYPE };
+const opened: Spaces[] = [];
+const remote = new Map<string, Record<string, unknown>>();
+const key = (did: Did, collection: Nsid, rkey: string) => [did, collection, rkey].join('/');
+let revision = 1;
+function snapshot(did: Did) {
+	const records = [...remote]
+		.filter(([id]) => id.startsWith(did + '/'))
+		.map(([id, record]) => ({
+			collection: id.split('/')[1] as Nsid,
+			rkey: id.split('/')[2]!,
+			record,
+			cid: JSON.stringify(record)
+		}));
+	return { records, revision: String(revision).padStart(6, '0'), digest: JSON.stringify(records) };
 }
-const policy = {
-	value: { $type: 'com.atproto.space.policy', policy: { $type: 'com.atproto.memberspace.policy' } }
-};
-const space = uri('shared');
-const options = { experimental: true, schema } as const;
-const auth = (did = BOB) => ({ session: { did, handle: vi.fn() } });
-const denial = (error = 'SpaceNotFound', nsid = AUTHORIZE_SPACE_SYNC as string) =>
-	new GroupsError('refused', 'private detail', { nsid, error, source: 'host', status: 400 });
-const device = async (target = space, did = BOB) => {
-	const data = await open('browser', { did });
-	const shared = await data.joinSpace(target, options);
-	return { data, shared, sync: () => shared.sync(auth(did)) };
-};
-const record = (text: string, rkey = 'same') => ({
-	value: { ...note(text), $type: NOTE },
-	rkey,
-	cid: `cid-${text}`
+function change(did: Did, text?: string, collection = NOTE, rkey = 'same') {
+	revision++;
+	if (text === undefined) remote.delete(key(did, collection, rkey));
+	else remote.set(key(did, collection, rkey), { $type: collection, ...note(text) });
+}
+const write = vi.fn(async (row: RecordRow) => {
+	revision++;
+	if (row.deleted) remote.delete(key(row.author, row.collection, row.rkey));
+	else remote.set(key(row.author, row.collection, row.rkey), row.value);
+	return snapshot(row.author);
 });
+const read = vi.fn(async () => new Map([ALICE, BOB].map((did) => [did, snapshot(did)])));
+let pds: MockPds;
 beforeEach(() => {
-	vi.resetAllMocks();
-	sdk.reader.mockReturnValue(sdk);
-	sdk.writers.mockResolvedValue([]);
-	sdk.get.mockResolvedValue(policy);
-	sdk.list.mockResolvedValue({ records: [], cutOff: false });
-	sdk.create.mockResolvedValue({});
+	useDevice();
+	remote.clear();
+	vi.clearAllMocks();
+	pds = new MockPds();
+	vi.mocked(authorize).mockResolvedValue({
+		writable: true,
+		get owner() {
+			return snapshot(ALICE);
+		},
+		read,
+		write,
+		own: async () => snapshot(BOB)
+	});
 });
-afterEach(closeAll);
-
-it('separates viewer, full URI, local owner data and author even with identical keys', async () => {
-	const { data, shared, sync } = await device();
-	await expect(
-		data.joinSpace(`at:space/${ALICE}/com.example.wrong/shared`, options)
-	).rejects.toMatchObject({ code: 'invalid-record' });
-	await expect(shared.append(note('before join'))).rejects.toMatchObject({
+afterEach(async () => {
+	await Promise.all(opened.splice(0).map((data) => data.close()));
+});
+async function device(did = BOB) {
+	const data = await openSpaces({
+		did,
+		spaceType: SPACE_TYPE,
+		sharedCollections: [NOTE, OTHER],
+		syncDelay: 3600000
+	});
+	opened.push(data);
+	await data.joinSpace(space);
+	return {
+		data,
+		notes: data.collection(schema),
+		second: data.collection(other),
+		async sync(resume = false) {
+			await data.connect({ did, client: pds.client(did) });
+			try {
+				await data.sync(resume ? { resumePending: space } : {});
+			} finally {
+				await data.disconnect();
+			}
+			return (await data.getSpace(space))?.error?.code;
+		}
+	};
+}
+it('uses one store for multiple collections, colliding authors and an unrelated owned space', async () => {
+	const { data, notes, second, sync } = await device();
+	await data.createSpace({ key: 'book' });
+	await notes.put('book', 'same', note('personal'));
+	await expect(notes.put(space, 'same', note('early'))).rejects.toMatchObject({
 		code: 'access-unconfirmed'
 	});
-	await expect(shared.sync(auth(ALICE))).rejects.toMatchObject({ code: 'unsafe-space' });
-	expect(sdk.reader).not.toHaveBeenCalled();
-	await data.createSpace({ key: 'shared' });
-	await data.collection(schema).put('shared', 'self', note('private'));
-	const own = await device(uri('shared', BOB));
-	const alice = await device(space, ALICE);
-	await own.sync();
-	await alice.sync();
-	await own.shared.append(note('same key other authority'));
-	await alice.shared.append(note('other viewer'));
-	sdk.writers.mockResolvedValue([{ did: ALICE }, { did: BOB }]);
-	sdk.list.mockImplementation(async ({ repo }) => ({
-		records: [{ ...record(repo), value: note('unauthenticated list') }]
-	}));
-	sdk.get.mockImplementation(async ({ repo, collection }) =>
-		collection === NOTE ? record(repo) : policy
-	);
-	await sync();
-	expect((await shared.view()).entries.map((e) => [e.author, e.value.text])).toEqual([
-		[ALICE, ALICE],
-		[BOB, BOB]
+	change(ALICE, 'owner');
+	change(ALICE, 'label', OTHER);
+	expect(await sync()).toBeUndefined();
+	await data.batch([
+		notes.putOp(space, 'same', note('mine')),
+		second.putOp(space, 'same', { text: 'also mine' })
 	]);
+	expect(await sync()).toBeUndefined();
 	expect(await data.writers(space)).toEqual([ALICE, BOB]);
-	sdk.writers.mockResolvedValue([]);
+	expect(await notes.list()).toHaveLength(3);
+	expect(await second.list({ space })).toHaveLength(2);
+	expect(await notes.get(space, 'same', { author: ALICE })).toMatchObject({ value: note('owner') });
+	await notes.delete(space, 'same');
+	change(ALICE, 'edited');
 	await sync();
-	expect(await data.writers(space)).toEqual([ALICE, BOB]);
-	await shared.append(note('offline'));
-	sdk.get.mockRejectedValueOnce(denial('AccountNotAuthorized'));
-	await expect(sync()).rejects.toMatchObject({ code: 'access-lost' });
-	await expect(shared.view()).rejects.toMatchObject({ code: 'closed' });
-	expect(await data.writers(space)).toEqual([]);
-	expect((await own.shared.view()).entries[0]?.value.text).toBe('same key other authority');
-	expect((await alice.shared.view()).entries[0]?.value.text).toBe('other viewer');
-	expect(await data.collection(schema).list()).toMatchObject([{ value: note('private') }]);
-	const fresh = await device();
-	await fresh.sync();
-	expect((await fresh.shared.view()).entries).toEqual([]);
-	expect(sdk.create).not.toHaveBeenCalled();
+	expect(await notes.list({ space })).toMatchObject([{ author: ALICE, value: note('edited') }]);
+	change(ALICE);
+	await sync();
+	expect(await notes.list({ space })).toEqual([]);
+	expect(await notes.get('book', 'same')).toMatchObject({ value: note('personal') });
+	expect(write.mock.calls.every(([row]) => row.author === BOB)).toBe(true);
 });
-
-it('offline reopen, failed auth, denied writes and ambiguous access retain drafts; no implicit replay after regrant', async () => {
-	const first = await device();
-	await first.sync();
-	const rkey = await first.shared.append(note('offline'));
-	await first.data.close();
-	const { shared, sync } = await device();
-	expect(sdk.reader).toHaveBeenCalledTimes(1);
-	for (const error of [new TypeError('timeout'), new GroupsError('reauthorize', 'expired')]) {
-		sdk.get.mockRejectedValueOnce(error);
-		await expect(sync()).rejects.toMatchObject({
-			code: error instanceof TypeError ? 'network' : 'auth-required'
-		});
-		expect((await shared.view()).entries).toMatchObject([{ pending: true, rkey }]);
-	}
-	sdk.get.mockRejectedValueOnce(denial());
-	await expect(sync()).rejects.toMatchObject({ code: 'access-unconfirmed' });
-	expect(await shared.view()).toEqual({ status: 'blocked', entries: [] });
-	await expect(shared.append(note('blocked'))).rejects.toMatchObject({
-		code: 'access-unconfirmed'
-	});
-	await expect(sync()).rejects.toMatchObject({ code: 'access-unconfirmed' });
-	expect(sdk.create).not.toHaveBeenCalled();
-	sdk.create.mockRejectedValueOnce(
-		denial('AccountNotAuthorized', 'com.atproto.space.createRecord')
+it('rejects missing and regressed repositories atomically, retaining offline work', async () => {
+	const { notes, sync } = await device();
+	change(ALICE, 'verified');
+	await sync();
+	await notes.put(space, 'same', note('mine'));
+	change(ALICE);
+	read.mockResolvedValueOnce(new Map([[BOB, snapshot(BOB)]]));
+	expect(await sync()).toBe('invalid-snapshot');
+	read.mockResolvedValueOnce(
+		new Map([
+			[ALICE, snapshot(ALICE)],
+			[BOB, { ...snapshot(BOB), revision: '0' }]
+		])
 	);
-	await expect(shared.sync({ ...auth(), resumePending: true })).rejects.toMatchObject({
+	expect(await sync()).toBe('invalid-snapshot');
+	expect(await notes.list()).toHaveLength(2);
+	expect(write).not.toHaveBeenCalled();
+	expect(await sync()).toBeUndefined();
+	expect(await notes.list()).toHaveLength(1);
+});
+it('does not send without a verified member grant, even when regranted during a pass', async () => {
+	const { data, notes, sync } = await device();
+	await sync();
+	await notes.put(space, 'same', note('local'));
+	vi.mocked(authorize).mockResolvedValueOnce({
+		writable: false,
+		owner: snapshot(ALICE),
+		read,
+		write,
+		own: async () => snapshot(BOB)
+	});
+	expect(await sync()).toBe('permission-required');
+	expect((await data.getSpace(space))?.writable).toBe(false);
+	await expect(notes.put(space, 'another', note('new'))).rejects.toMatchObject({
 		code: 'permission-required'
 	});
-	sdk.create.mockRejectedValueOnce(
-		new GroupsError('refused', 'lost reply', { reason: 'already-exists' })
-	);
-	sdk.writers.mockResolvedValue([{ did: BOB }]);
-	sdk.list.mockResolvedValue({ records: [record('offline', rkey)] });
-	sdk.get.mockResolvedValueOnce(policy).mockResolvedValueOnce(record('offline', rkey));
-	await shared.sync({ ...auth(), resumePending: true });
-	expect((await shared.view()).entries).toMatchObject([{ author: BOB, pending: false, rkey }]);
-	expect(sdk.create).toHaveBeenCalledWith(space, NOTE, record('offline').value, rkey);
+	expect(await sync()).toBe('permission-required');
+	expect(write).not.toHaveBeenCalled();
+	expect(await sync(true)).toBeUndefined();
+	expect(write).toHaveBeenCalledOnce();
 });
-
-it('quarantines an unverifiable policy, not a transport failure, login or writer verification error', async () => {
-	const { shared, sync } = await device();
+it('keeps local edits and deletes as conflict copies on a changed server base', async () => {
+	const { data, notes, sync } = await device();
+	change(BOB, 'original');
 	await sync();
-	const invalid = (status?: number) =>
-		new GroupsError('unavailable', 'invalid answer', {
-			source: 'host',
-			nsid: GET_RECORD,
-			error: 'InvalidResponse',
-			...(status === undefined ? {} : { status })
-		});
-	sdk.writers.mockResolvedValue([{ did: ALICE }]);
-	sdk.list.mockResolvedValue({ records: [record('other')] });
-	sdk.get.mockResolvedValueOnce(policy).mockRejectedValueOnce(invalid());
-	await expect(sync()).rejects.toMatchObject({ code: 'network' });
-	const rkey = await shared.append(note('mine'));
-	for (const error of [
-		invalid(503),
-		new GroupsError('unavailable', 'offline', { nsid: GET_RECORD }),
-		new GroupsError('reauthorize', 'login', { nsid: GET_RECORD, status: 401 })
-	]) {
-		sdk.get.mockRejectedValueOnce(error);
-		await expect(sync()).rejects.toMatchObject({
-			code: error.kind === 'reauthorize' ? 'auth-required' : 'network'
-		});
-		expect(await shared.view()).toMatchObject({
-			status: 'active',
-			entries: [{ pending: true, rkey }]
-		});
-	}
-	sdk.get.mockRejectedValueOnce(invalid());
-	await expect(sync()).rejects.toMatchObject({ code: 'access-unconfirmed' });
-	expect(await shared.view()).toEqual({ status: 'blocked', entries: [] });
-	await expect(sync()).rejects.toMatchObject({ code: 'access-unconfirmed' });
-	expect(sdk.create).not.toHaveBeenCalled();
-	sdk.writers.mockResolvedValue([]);
-	await shared.sync({ ...auth(), resumePending: true });
-	expect(sdk.create).toHaveBeenCalledWith(space, NOTE, record('mine').value, rkey);
+	await notes.put(space, 'same', note('draft'));
+	change(BOB, 'other device');
+	await sync();
+	await notes.delete(space, 'same');
+	change(BOB, 'newer');
+	await sync();
+	expect(await notes.get(space, 'same')).toMatchObject({ value: note('newer') });
+	expect(await data.conflicts.list({ space })).toMatchObject([
+		{ kind: 'update', local: note('draft') },
+		{ kind: 'delete', local: null }
+	]);
+	expect(write).not.toHaveBeenCalled();
 });
-
-it('never sends under an absent, public or foreign policy, even for the second queued create', async () => {
-	const { shared, sync } = await device();
-	await sync();
-	await shared.append(note('one'));
-	await shared.append(note('two'));
-	for (const unsafe of [
-		null,
-		{ $type: 'other' },
-		{ ...policy.value.policy, publicWrite: true },
-		{ ...policy.value.policy, publicRead: true }
-	]) {
-		sdk.get.mockResolvedValueOnce({ value: { ...policy.value, policy: unsafe } });
-		await expect(sync()).rejects.toMatchObject({ code: 'access-unconfirmed' });
-	}
-	expect(sdk.create).not.toHaveBeenCalled();
-	sdk.get.mockResolvedValueOnce(policy).mockRejectedValueOnce(denial('SpaceDeleted'));
-	await expect(shared.sync({ ...auth(), resumePending: true })).rejects.toMatchObject({
-		code: 'access-lost'
+it('offline reopen, account isolation, transient failure, denial across tabs and explicit recovery', async () => {
+	const first = await device();
+	change(ALICE, 'private');
+	await first.sync();
+	await first.notes.put(space, 'same', note('pending'));
+	await first.data.close();
+	const { data, notes, sync } = await device(),
+		tab = await device();
+	expect(await notes.list()).toHaveLength(2);
+	const other = await device('did:plc:third');
+	expect(await other.notes.list()).toEqual([]);
+	await expect(data.connect({ did: ALICE, client: pds.client(ALICE) })).rejects.toMatchObject({
+		code: 'unsafe-space'
 	});
-	expect(sdk.create).toHaveBeenCalledTimes(1);
-	await expect(shared.view()).rejects.toMatchObject({ code: 'closed' });
-});
-
-it('rejects partial, changed or conflicting reads atomically; does not trust a writer to revoke access', async () => {
-	const { shared, sync } = await device();
-	await sync();
-	sdk.writers.mockResolvedValue([{ did: ALICE }]);
-	sdk.list.mockRejectedValueOnce(new GroupsError('too-large', 'answer limit', { status: 200 }));
-	await expect(sync()).rejects.toMatchObject({ code: 'invalid-snapshot' });
-	sdk.list.mockResolvedValueOnce({ cutOff: true, records: [] });
-	await expect(sync()).rejects.toMatchObject({ code: 'invalid-snapshot' });
-	sdk.list.mockResolvedValue({ records: [record('verified'), record('second', 'two')] });
-	sdk.get
-		.mockResolvedValueOnce(policy)
-		.mockResolvedValueOnce(record('verified'))
-		.mockResolvedValueOnce(record('changed', 'two'));
-	await expect(sync()).rejects.toMatchObject({ code: 'invalid-snapshot' });
-	expect((await shared.view()).entries).toEqual([]);
-	sdk.list.mockResolvedValue({ records: [record('verified')] });
-	sdk.get.mockResolvedValueOnce(policy).mockResolvedValueOnce(record('verified'));
-	await sync();
-	sdk.list.mockRejectedValueOnce(denial('SpaceDeleted', 'com.atproto.space.listRecords'));
-	await expect(sync()).rejects.toMatchObject({ code: 'permission-required' });
-	sdk.list.mockResolvedValue({ records: [record('changed')] });
-	sdk.get.mockResolvedValueOnce(policy).mockResolvedValueOnce(record('changed'));
-	await expect(sync()).rejects.toMatchObject({ code: 'conflict' });
-	expect((await shared.view()).entries).toMatchObject([{ value: note('verified') }]);
-});
-
-it.each(['authorize', 'read', 'denial', 'first write', 'wrapped network'])(
-	'fences a late %s after another tab purges and rejoins',
-	async (phase) => {
-		const { shared, sync } = await device();
-		await sync();
-		const other = await device();
-		if (phase !== 'read') await shared.append(note('stale'));
-		if (phase === 'first write') await shared.append(note('also stale'));
-		const started = gate(),
-			finish = gate();
-		async function pause() {
-			started.resolve();
-			await finish.promise;
-			if (phase === 'denial') throw denial('SpaceDeleted');
-			if (phase === 'wrapped network') throw new TypeError('Transport failed');
-			return phase === 'read' ? [] : policy;
-		}
-		(phase === 'read'
-			? sdk.writers
-			: phase === 'first write'
-				? sdk.create
-				: sdk.get
-		).mockImplementationOnce(pause);
-		const late = sync();
-		await started.promise;
-		let invalidated = false;
-		shared.subscribe(() => {
-			invalidated = true;
-		});
-		await other.shared.forget();
-		await until(() => invalidated);
-		const fresh = await device();
-		await fresh.sync();
-		await fresh.shared.append(note('new'));
-		finish.resolve();
-		await expect(late).rejects.toMatchObject({ code: 'closed' });
-		expect(sdk.create).toHaveBeenCalledTimes(phase === 'first write' ? 1 : 0);
-		expect((await fresh.shared.view()).entries).toMatchObject([{ value: note('new') }]);
-	}
-);
-
-it.each(['success', 'SpaceNotFound', 'SpaceDeleted'])(
-	'delayed refresh of a blocked draft after another tab resumes: %s',
-	async (outcome) => {
-		const a = await device(),
-			b = await device();
-		await a.sync();
-		const rkey = await a.shared.append(note('draft'));
-		sdk.get.mockRejectedValueOnce(denial());
-		await expect(a.sync()).rejects.toMatchObject({ code: 'access-unconfirmed' });
-		const invalidate = vi.fn();
-		const off = a.shared.subscribe(invalidate);
-		await expect(a.sync()).rejects.toMatchObject({ code: 'access-unconfirmed' });
-		expect(invalidate).not.toHaveBeenCalled();
-		off();
-		const started = gate(),
-			finish = gate();
-		sdk.get.mockImplementationOnce(async () => {
-			started.resolve();
-			await finish.promise;
-			if (outcome !== 'success') throw denial(outcome);
-			return policy;
-		});
-		const late = b.sync();
-		await started.promise;
-		const sent = record('draft', rkey);
-		sdk.writers.mockResolvedValue([{ did: BOB }]);
-		sdk.list.mockResolvedValue({ records: [sent] });
-		sdk.get.mockResolvedValueOnce(policy).mockResolvedValueOnce(sent);
-		await a.shared.sync({ ...auth(), resumePending: true });
-		const next = await a.shared.append(note('new'));
-		finish.resolve();
-		if (outcome === 'success') {
-			await expect(late).rejects.toMatchObject({ code: 'busy' });
-			expect(await a.shared.view()).toMatchObject({
-				status: 'active',
-				entries: [
-					{ pending: false, rkey },
-					{ pending: true, rkey: next }
-				]
-			});
-		} else if (outcome === 'SpaceNotFound') {
-			await expect(late).rejects.toMatchObject({ code: 'access-unconfirmed' });
-			expect(await a.shared.view()).toEqual({ status: 'blocked', entries: [] });
-		} else {
-			await expect(late).rejects.toMatchObject({ code: 'access-lost' });
-			await expect(a.shared.view()).rejects.toMatchObject({ code: 'closed' });
-		}
-		expect(sdk.create).toHaveBeenCalledTimes(1);
-	}
-);
-
-it('rejects stale reads after quarantine and keeps concurrent local appends', async () => {
-	const { shared, sync } = await device();
-	const other = await device();
-	await sync();
-	for (const block of [false, true]) {
-		const started = gate(),
-			finish = gate();
-		sdk.writers.mockImplementationOnce(async () => {
-			started.resolve();
-			await finish.promise;
-			return [];
-		});
-		const late = sync();
-		await started.promise;
-		if (block) {
-			sdk.get.mockRejectedValueOnce(denial());
-			await expect(other.sync()).rejects.toMatchObject({ code: 'access-unconfirmed' });
-		} else await other.shared.append(note('during read'));
-		finish.resolve();
-		if (block) {
-			await expect(late).rejects.toMatchObject({ code: 'busy' });
-			expect(await shared.view()).toEqual({ status: 'blocked', entries: [] });
-		} else {
-			await late;
-			expect((await shared.view()).entries).toMatchObject([
-				{ pending: true, value: note('during read') }
-			]);
-		}
-	}
-});
-
-it('automatic erasure follows the final grant per acknowledged chunk and never targets the authority', async () => {
-	const owner = await open('browser');
-	const pds = new MockPds();
-	await owner.createSpace({ key: 'shared' });
-	await owner.connect({ did: ALICE, client: pds.client(ALICE) });
-	await owner.sync();
-	const members = owner.members(space);
-	const grant = { did: BOB, read: true, write: false };
-	const revoke = { ...grant, read: false };
-	await members.put([grant]);
-	const alice = await owner.joinSpace(space, options);
-	const bob = await device();
-	await alice.sync(auth(ALICE));
-	await bob.sync();
-	const mine = await alice.append(note('owner draft'));
-	const theirs = await bob.shared.append(note('reader draft'));
-	await members.put([{ ...revoke, did: ALICE }, revoke, grant]);
-	await members.remove([ALICE]);
-	expect(await members.list()).toEqual([grant]);
-	expect((await alice.view()).entries).toMatchObject([{ pending: true, rkey: mine }]);
-	expect((await bob.shared.view()).entries).toMatchObject([{ pending: true, rkey: theirs }]);
-	// A later chunk regrant cannot undo a real revocation in the first commit.
-	await members.put([...Array(99).fill(grant), revoke, grant]);
-	await expect(bob.shared.view()).rejects.toMatchObject({ code: 'closed' });
-	await forgetSharedSpace({ did: ALICE, spaceType: SPACE_TYPE, uri: space });
-	await expect(alice.view()).rejects.toMatchObject({ code: 'closed' });
-});
-
-it('a confirmed local owner removal purges only the affected viewer, not a read-preserving downgrade', async () => {
-	const owner = await open('browser');
-	const pds = new MockPds();
-	await owner.createSpace({ key: 'shared' });
-	await owner.connect({ did: ALICE, client: pds.client(ALICE) });
-	await owner.sync();
-	const members = owner.members(space);
-	await members.put([{ did: BOB, read: true, write: true }]);
-	const member = await device();
-	await member.sync();
-	await member.shared.append(note('draft'));
-	await members.put([{ did: BOB, read: true, write: false }]);
-	expect((await member.shared.view()).entries).toHaveLength(1);
-	pds.online = false;
-	await expect(members.remove([BOB])).rejects.toMatchObject({ code: 'network' });
-	expect((await member.shared.view()).entries).toHaveLength(1);
-	pds.online = true;
-	await members.remove([BOB]);
-	await expect(member.shared.view()).rejects.toMatchObject({ code: 'closed' });
-	expect(await owner.getSpace('shared')).toBeDefined();
-	const ownerCopy = await owner.joinSpace(space, options);
-	await owner.deleteSpace('shared');
-	await owner.sync();
-	await expect(ownerCopy.view()).rejects.toMatchObject({ code: 'closed' });
-});
-
-it('preserves v1 owner data and pending work on upgrade without joining it', async () => {
-	useDevice('browser');
-	const identity = { did: BOB, spaceType: SPACE_TYPE };
-	const previous = await openDB(databaseName(identity), 1, {
-		upgrade(db) {
-			db.createObjectStore('meta', { keyPath: 'key' });
-			db.createObjectStore('spaces', { keyPath: 'uri' });
-			const records = db.createObjectStore('records', {
-				keyPath: ['space', 'author', 'collection', 'rkey']
-			});
-			for (const name of ['collection', 'space', 'dirty']) records.createIndex(name, name);
-			db.createObjectStore('blobs', { keyPath: 'cid' });
-			db.createObjectStore('conflicts', { keyPath: 'id' }).createIndex('space', 'space');
-		}
+	vi.mocked(authorize).mockRejectedValueOnce(new SpacesError('network', 'offline'));
+	expect(await sync()).toBe('network');
+	expect(await notes.list()).toHaveLength(2);
+	vi.mocked(authorize).mockRejectedValueOnce(new SpacesError('access-unconfirmed', 'unknown'));
+	expect(await sync()).toBe('access-unconfirmed');
+	expect(await tab.notes.list()).toEqual([]);
+	expect(await tab.data.writers(space)).toEqual([]);
+	await expect(tab.notes.delete(space, 'same')).rejects.toMatchObject({
+		code: 'access-unconfirmed'
 	});
-	const owned = uri('shared', BOB);
-	await previous.put('meta', { ...identity, key: 'owner', version: 1, sequence: 7 });
-	await previous.put('spaces', {
-		uri: owned,
-		authority: BOB,
-		key: 'shared',
-		remote: true,
-		create: false,
-		remove: false,
-		createdAt: 1,
-		attempts: 0
+	change(ALICE, 'changed');
+	expect(await sync()).toBe('permission-required');
+	expect(await tab.notes.get(space, 'same', { author: ALICE })).toMatchObject({
+		value: note('changed')
 	});
-	await previous.put('records', {
-		space: owned,
-		author: BOB,
-		collection: NOTE,
-		rkey: 'self',
-		revision: 7,
-		dirty: 1,
-		deleted: false,
-		value: record('v1').value
-	});
-	previous.close();
-	const { data, shared } = await device();
-	expect(await data.collection(schema).get('shared', 'self')).toMatchObject({
-		revision: 7,
-		pending: true,
-		value: note('v1')
-	});
-	expect(data.getSyncState().pendingCount).toBe(1);
-	expect(await shared.view()).toEqual({ status: 'new', entries: [] });
+	expect(write).not.toHaveBeenCalled();
+	expect(await sync(true)).toBeUndefined();
+	expect(write).toHaveBeenCalledOnce();
 });
-
-it('disconnect and viewer changes fence late authorizations without losing drafts', async () => {
-	const { data, shared, sync } = await device();
+it('continues reading through a write downgrade without retrying pending work after regrant', async () => {
+	const { notes, sync } = await device();
 	await sync();
-	await shared.append(note('draft'));
-	for (const accountChange of [false, true]) {
-		const started = gate(),
-			finish = gate();
-		sdk.get.mockImplementationOnce(async () => {
-			started.resolve();
-			await finish.promise;
-			return policy;
-		});
-		const options = auth();
-		const late = shared.sync(options);
-		await started.promise;
-		if (accountChange) options.session.did = ALICE;
-		else await data.disconnect();
-		finish.resolve();
-		await expect(late).rejects.toMatchObject({ code: accountChange ? 'unsafe-space' : 'closed' });
-	}
-	expect(sdk.create).not.toHaveBeenCalled();
-	expect((await shared.view()).entries).toMatchObject([{ pending: true }]);
+	await notes.put(space, 'same', note('draft'));
+	write.mockRejectedValueOnce(new SpacesError('permission-required', 'read only'));
+	expect(await sync()).toBe('permission-required');
+	change(ALICE, 'new');
+	expect(await sync()).toBe('permission-required');
+	expect(await notes.list()).toHaveLength(2);
+	expect(write).toHaveBeenCalledOnce();
+	await sync(true);
+	expect(write).toHaveBeenCalledTimes(2);
 });
-
-it('simulates only a fresh synthetic space, without the network or a real viewer', async () => {
-	useDevice();
-	const authority = 'did:web:alice.invalid',
-		viewer = 'did:web:bob.invalid';
-	const spaceType = SPACE_TYPE;
-	expect(() => createSharedFixture({ authority: ALICE, spaceType })).toThrow(TypeError);
-	const fixture = createSharedFixture({ authority, spaceType });
-	for (const did of [BOB, 'did:web:bob.example', 'did:web:real.example:path.invalid'])
-		await expect(fixture.sync(did)).rejects.toThrow(TypeError);
-	expect(await indexedDB.databases()).toEqual([]);
-	const open = (did: string, uri = fixture.uri) =>
-		openSharedSpace({ ...options, did, spaceType, uri });
-	const alice = await open(authority),
-		bob = await open(viewer),
-		other = await open(viewer, space);
-	try {
-		await fixture.sync(authority);
-		await alice.append(note('simulated'));
-		await fixture.sync(authority);
-		await fixture.sync(viewer);
-		expect((await bob.view()).entries).toMatchObject([
-			{ author: authority, pending: false, value: note('simulated') }
+it('fences stale operations, invalidates a delayed pull after erase, and reopens cleanly', async () => {
+	const { data, notes, sync } = await device();
+	await sync();
+	await notes.put(space, 'same', note('stale'));
+	const tab = await device();
+	let release!: () => void;
+	read.mockImplementationOnce(async () => {
+		await new Promise<void>((r) => {
+			release = r;
+		});
+		return new Map([
+			[ALICE, snapshot(ALICE)],
+			[BOB, snapshot(BOB)]
 		]);
-		expect((await other.view()).status).toBe('new');
-		expect(sdk.reader).not.toHaveBeenCalled();
-	} finally {
-		alice.close();
-		bob.close();
-		other.close();
-	}
+	});
+	const late = sync();
+	await until(() => !!release);
+	await tab.data.forgetSpace(space);
+	await tab.data.joinSpace(space);
+	release();
+	await expect(late).rejects.toMatchObject({ code: 'closed' });
+	expect(write).not.toHaveBeenCalled();
+	await tab.sync();
+	expect(await tab.notes.list()).toEqual([]);
+	await expect(data.forgetSpace(space)).rejects.toMatchObject({ code: 'closed' });
+	await expect(notes.put(space, 'same', note('old'))).rejects.toMatchObject({ code: 'closed' });
+	await eraseSpaces(identity);
+	expect(tab.data.getSyncState().status).toBe('closed');
+	expect((await (await device()).data.getSpace(space))?.shared).toBe('new');
 });
-
-it('standalone and root handles share generations, errors, bounded values and erasure', async () => {
-	const root = await device();
-	const target = { did: BOB, spaceType: SPACE_TYPE, uri: space };
-	const handle = await openSharedSpace({ ...target, ...options });
-	try {
-		await root.sync();
-		await handle.append(note('from standalone'));
-		expect((await root.shared.view()).entries[0]?.value.text).toBe('from standalone');
-		await expect(
-			handle.append({ title: 'oversize', text: '🍵'.repeat(4096) })
-		).rejects.toMatchObject({ code: 'invalid-record' });
-		const image = await root.data.blobs.add(new Blob(['test'], { type: 'image/png' }));
-		await expect(handle.append({ ...note('blob'), image })).rejects.toMatchObject({
-			code: 'invalid-record'
+it('purges confirmed denial and requires a fresh join', async () => {
+	const { data, notes, sync } = await device();
+	change(ALICE, 'private');
+	await sync();
+	await notes.put(space, 'same', note('draft'));
+	vi.mocked(authorize).mockRejectedValueOnce(new SpacesError('access-lost', 'removed'));
+	expect(await sync()).toBe('access-lost');
+	expect(await notes.list()).toEqual([]);
+	expect(data.getSyncState().pendingCount).toBe(0);
+	await sync();
+	expect(await notes.list()).toEqual([]);
+	await data.joinSpace(space);
+	await sync();
+	expect(await notes.list()).toHaveLength(1);
+});
+it.each([1, 2])(
+	'upgrades v%i without replacing personal edits; quarantines experimental drafts as conflicts',
+	async (version) => {
+		const previous = await openDB(databaseName(identity), version, {
+			upgrade(db) {
+				db.createObjectStore('meta', { keyPath: 'key' });
+				db.createObjectStore('spaces', { keyPath: 'uri' });
+				const records = db.createObjectStore('records', {
+					keyPath: ['space', 'author', 'collection', 'rkey']
+				});
+				for (const name of ['collection', 'space', 'dirty']) records.createIndex(name, name);
+				db.createObjectStore('blobs', { keyPath: 'cid' });
+				db.createObjectStore('conflicts', { keyPath: 'id' }).createIndex('space', 'space');
+				if (version === 2) db.createObjectStore('shared');
+			}
 		});
-		let invalidated = false;
-		handle.subscribe(() => {
-			invalidated = true;
+		const owned = uri('book', BOB);
+		await previous.put('meta', { ...identity, key: 'owner', version: 1, sequence: 7 });
+		await previous.put('spaces', {
+			uri: owned,
+			authority: BOB,
+			key: 'book',
+			remote: true,
+			create: false,
+			remove: false,
+			createdAt: 1,
+			attempts: 0
 		});
-		await forgetSharedSpace(target);
-		await until(() => invalidated);
-		await expect(handle.view()).rejects.toBeInstanceOf(SpacesError);
-		await expect(root.shared.view()).rejects.toMatchObject({ code: 'closed' });
-		await forgetSharedSpace(target);
-		const fresh = await openSharedSpace({ ...target, ...options });
-		try {
-			expect(await fresh.view()).toEqual({ status: 'new', entries: [] });
-			await eraseSpaces(target);
-			await expect(fresh.view()).rejects.toMatchObject({ code: 'closed' });
-		} finally {
-			fresh.close();
+		const row = {
+			space: owned,
+			author: BOB,
+			collection: NOTE,
+			rkey: 'self',
+			revision: 7,
+			dirty: 1,
+			deleted: false,
+			value: { $type: NOTE, ...note('personal') }
+		};
+		await previous.put('records', row);
+		if (version === 2)
+			await previous.put(
+				'shared',
+				{ entries: { key: { ...row, pending: true, value: { $type: NOTE, ...note('legacy') } } } },
+				space
+			);
+		previous.close();
+		const { data, notes, sync } = await device();
+		expect(await notes.get('book', 'self')).toMatchObject({
+			revision: 7,
+			pending: true,
+			value: note('personal')
+		});
+		if (version === 2) {
+			await sync();
+			expect(await data.conflicts.list({ space })).toMatchObject([{ local: note('legacy') }]);
+			expect(write).not.toHaveBeenCalled();
 		}
-	} finally {
-		handle.close();
 	}
-});
-
-it('forget never creates, upgrades, or clears a mismatched dataset, even without enumeration', async () => {
-	useDevice();
-	const target = { did: BOB, spaceType: SPACE_TYPE, uri: space };
-	const list = indexedDB.databases.bind(indexedDB);
-	Object.defineProperty(indexedDB, 'databases', { value: undefined });
-	await forgetSharedSpace(target);
-	await expect(forgetSharedSpace({ ...target, uri: 'shared' })).rejects.toMatchObject({
-		code: 'invalid-record'
-	});
-	await expect(
-		forgetSharedSpace({ ...target, spaceType: 'com.example.other' })
-	).rejects.toMatchObject({ code: 'invalid-record' });
-	await expect(forgetSharedSpace({ ...target, did: 'invalid' })).rejects.toMatchObject({
-		code: 'invalid-record'
-	});
-	expect(await list()).toEqual([]);
-	const name = databaseName(target);
-	const old = await openDB(name, 1);
-	old.close();
-	await forgetSharedSpace(target);
-	expect(await list()).toEqual([{ name, version: 1 }]);
-	const db = await openDB(name, 2, {
-		upgrade(db) {
-			db.createObjectStore('meta');
-			db.createObjectStore('shared');
-		}
-	});
-	try {
-		await db.put('meta', { did: ALICE, spaceType: SPACE_TYPE, version: 1 }, 'owner');
-		await db.put('shared', 'keep', space);
-		await expect(forgetSharedSpace(target)).rejects.toMatchObject({ code: 'unsafe-space' });
-		expect(await db.get('shared', space)).toBe('keep');
-	} finally {
-		db.close();
-	}
-});
-
-it('standalone forget is scoped to one viewer, type and full URI, without touching owner records', async () => {
-	const one = await device(),
-		otherViewer = await device(space, ALICE),
-		otherAuthority = await device(uri('shared', BOB));
-	for (const handle of [one, otherViewer, otherAuthority]) await handle.sync();
-	await one.data.createSpace({ key: 'shared' });
-	await one.data.collection(schema).put('shared', 'self', note('owned'));
-	await forgetSharedSpace({ did: BOB, spaceType: SPACE_TYPE, uri: space });
-	await expect(one.shared.view()).rejects.toMatchObject({ code: 'closed' });
-	expect((await otherViewer.shared.view()).status).toBe('active');
-	expect((await otherAuthority.shared.view()).status).toBe('active');
-	expect(await one.data.collection(schema).list()).toMatchObject([{ value: note('owned') }]);
-});
-
-it('dataset erasure closes every shared handle and clears the viewer cache', async () => {
-	const one = await device(),
-		two = await device();
-	await one.sync();
-	await one.shared.append(note('draft'));
-	await eraseSpaces({ did: BOB, spaceType: SPACE_TYPE });
-	for (const { shared } of [one, two])
-		await expect(shared.view()).rejects.toMatchObject({ code: 'closed' });
-	expect(await (await device()).shared.view()).toEqual({ status: 'new', entries: [] });
+);
+it('follows short writer pages and rejects loops, malformed responses and unknown variants', async () => {
+	const page = {
+		repos: [{ $type: 'com.atproto.space.defs#repoRemoved', repo: BOB, spaceRev: '3mwcj3b6uak2f' }],
+		cursor: 'next'
+	};
+	const ask = vi.fn().mockResolvedValueOnce(page).mockResolvedValueOnce({ repos: [] });
+	expect(await listWriters(ask)).toEqual(new Map());
+	expect(ask).toHaveBeenLastCalledWith('next');
+	for (const malformed of [
+		page,
+		{},
+		{ repos: [], cursor: 'x' },
+		{ repos: [{ ...page.repos[0], $type: 'unknown' }] }
+	])
+		await expect(listWriters(async () => malformed)).rejects.toMatchObject({
+			code: 'invalid-snapshot'
+		});
 });

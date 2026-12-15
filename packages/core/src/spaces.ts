@@ -3,7 +3,6 @@ import type { Did, Nsid } from '@atcute/lexicons';
 import { isDid, isNsid, isRecordKey } from '@atcute/lexicons/syntax';
 import * as v from '@atcute/lexicons/validations';
 import * as TID from '@atcute/tid';
-import { joinShared, verifiedWriters, type SharedSpace } from './shared.js';
 import { collectBlobRefs, normalizeRecord, replaceBlobRefs } from './normalize.js';
 import {
 	BlobMissing,
@@ -26,7 +25,7 @@ import {
 import {
 	Storage,
 	databaseName,
-	purgeShared,
+	visible,
 	purgeSharedCopies,
 	type Acknowledgement,
 	type LocalOperation,
@@ -167,10 +166,14 @@ export class Spaces {
 	readonly did: Did;
 	readonly spaceType: Nsid;
 	#storage: Storage;
-	#shared = new Set<() => void>();
+	#joined = new Map<string, string>();
+	#collections: Nsid[];
 	#syncDelay: number;
 	#syncInterval: number;
 	#connection: { remote: Remote; controller: AbortController } | undefined;
+	#selected(row: SpaceRow) {
+		return !row.joined || this.#joined.get(row.uri) === row.joined.generation;
+	}
 	#priorities: string[] = [];
 	#wakeWorkers: (() => void) | undefined;
 	#running: Promise<void> | undefined;
@@ -217,6 +220,9 @@ export class Spaces {
 	/** @internal Open through openSpaces. */
 	constructor(storage: Storage, options: OpenSpacesOptions) {
 		this.#storage = storage;
+		this.#collections = [...new Set(options.sharedCollections)].sort();
+		if (this.#collections.some((c) => !isNsid(c) || c.startsWith('com.atproto.')))
+			throw new SpacesError('invalid-record', 'Expected application collection NSIDs.');
 		this.did = options.did;
 		this.spaceType = options.spaceType;
 		this.#syncDelay = options.syncDelay ?? 2000;
@@ -311,6 +317,7 @@ export class Spaces {
 			loadingSpaces = 0,
 			errorSpaces = 0;
 		for (const row of rows) {
+			if (!this.#selected(row)) continue;
 			const writes = row.remove ? 0 : (counts.get(row.uri) ?? 0);
 			const own = writes + (row.create || row.remove ? 1 : 0);
 			pendingCount += own;
@@ -402,6 +409,10 @@ export class Spaces {
 			authority: row.authority,
 			key: row.key,
 			owned: row.authority === this.did,
+			...(row.joined ? { shared: row.joined.status } : {}),
+			...(visible(row) && row.joined?.writable !== undefined
+				? { writable: row.joined.writable }
+				: {}),
 			state: row.error
 				? 'error'
 				: row.create
@@ -426,7 +437,7 @@ export class Spaces {
 		]);
 		this.#assertOpen();
 		return rows
-			.filter((row) => !row.remove)
+			.filter((row) => !row.remove && this.#selected(row))
 			.sort(byKey)
 			.map((row) => this.#info(row, counts.get(row.uri) ?? 0));
 	}
@@ -434,7 +445,7 @@ export class Spaces {
 		this.#assertOpen();
 		const { uri } = this.#resolve(space);
 		const row = await this.#storage.space(uri);
-		if (!row || row.remove) return undefined;
+		if (!row || row.remove || !this.#selected(row)) return undefined;
 		return this.#info(row, (await this.#storage.pending(uri)).length);
 	}
 	/**
@@ -490,9 +501,12 @@ export class Spaces {
 					'Build record operations with putOp() or deleteOp() on this open dataset.'
 				);
 			const { uri } = this.#resolve(op.space);
+			if (op.options && 'author' in op.options && op.options.author !== this.did)
+				throw new SpacesError('unsafe-space', 'Only your own records can be changed.');
 			return {
 				type: 'write',
 				space: uri,
+				...(generations.has(op) ? { generation: generations.get(op)! } : {}),
 				author: this.did,
 				collection: op.collection,
 				rkey: op.rkey,
@@ -519,6 +533,11 @@ export class Spaces {
 			throw new TypeError('Expected an atcute record schema with a literal $type NSID.');
 		return new SpaceCollection(this, schema, collection);
 	}
+	/** @internal Bind batch operations before an erase or rejoin can make them stale. */
+	bindGeneration(operation: BatchOperation, space: string) {
+		const generation = this.#joined.get(this.#resolve(space).uri);
+		if (generation) generations.set(operation, generation);
+	}
 	/** @internal */
 	async read(collection: Nsid, space?: string, rkey?: string, author?: Did): Promise<RecordRow[]> {
 		this.#assertOpen();
@@ -531,8 +550,25 @@ export class Spaces {
 					? (await this.#storage.recordsBySpace(uri)).filter((row) => row.collection === collection)
 					: [await this.#storage.record(uri, author ?? this.did, collection, rkey)];
 		}
+		return this.#visible(
+			rows.filter((row): row is RecordRow => !!row && !row.deleted),
+			false
+		);
+	}
+	async #visible<T extends { space: string }>(rows: T[], conflicts = true) {
+		const keys = new Set(rows.map((row) => row.space));
+		const spaces = new Map<string, SpaceRow>();
+		if (keys.size === 1) {
+			const row = await this.#storage.space(rows[0]!.space);
+			if (row) spaces.set(row.uri, row);
+		} else if (keys.size) for (const row of await this.#storage.spaces()) spaces.set(row.uri, row);
 		this.#assertOpen();
-		return rows.filter((row): row is RecordRow => !!row && !row.deleted);
+		return rows.filter(({ space }) => {
+			const row = spaces.get(space);
+			return !row
+				? conflicts && !this.#joined.has(space) && this.#resolve(space).authority === this.did
+				: visible(row) && row.joined?.generation === this.#joined.get(space);
+		});
 	}
 	/** @internal */
 	async write(operation: BatchOperation): Promise<RecordRow | undefined> {
@@ -591,6 +627,8 @@ export class Spaces {
 		options: { space?: string; author?: Did; cachedOnly?: boolean }
 	): Promise<Blob | undefined> {
 		this.#assertOpen();
+		if (options.space && (await this.#storage.space(this.#resolve(options.space).uri))?.joined)
+			throw new SpacesError('unsupported', 'Shared blobs are not supported.');
 		const cid = ref.ref.$link;
 		const cached = await this.#storage.blob(cid);
 		this.#assertOpen();
@@ -632,7 +670,7 @@ export class Spaces {
 			const rows = await this.#storage.conflicts(
 				options.space === undefined ? undefined : this.#resolve(options.space).uri
 			);
-			return rows.sort((a, b) => a.at - b.at);
+			return this.#visible(rows.sort((a, b) => a.at - b.at));
 		},
 		/** Discard a copy, after the app has merged or kept what it needs from it. */
 		resolve: async (id: string): Promise<void> => {
@@ -691,37 +729,43 @@ export class Spaces {
 			}
 		};
 	}
-	/** Experimental. Open a shared cache locally. Call its sync() with the viewer's session. */
-	async joinSpace<S extends RecordSchema>(
-		uri: string,
-		options: { experimental: true; schema: S }
-	): Promise<SharedSpace<S>> {
+	/** Select a shared Space for this instance. Never changes policy or membership. */
+	async joinSpace(uri: string): Promise<SpaceInfo> {
 		this.#assertOpen();
-		if (!uri.startsWith('at:space/') || options?.experimental !== true)
-			throw new SpacesError('invalid-record', 'Expected a full Space URI and experimental opt-in.');
+		if (!uri.startsWith('at:space/') || !this.#collections.length)
+			throw new SpacesError(
+				'invalid-record',
+				'Expected a full Space URI and configured sharedCollections.'
+			);
+		if (!this.#channel)
+			throw new SpacesError('unsupported', 'Shared Spaces require BroadcastChannel.');
 		const ref = this.#resolve(uri);
-		const { nsid } = this.collection(options.schema);
-		const shared = await joinShared(
-			this.#storage,
-			ref,
-			options.schema,
-			nsid,
-			() => this.#generation,
-			(close) => {
-				this.#shared.add(close);
-				return () => this.#shared.delete(close);
-			}
-		);
-		if (this.#closed) shared.close();
+		if (ref.authority === this.did && this.#running) await this.#running.catch(() => {});
 		this.#assertOpen();
-		return shared;
+		const row = await this.#storage.join(ref, this.#collections);
+		this.#assertOpen();
+		this.#joined.set(uri, row.joined!.generation);
+		await this.#changed([uri], 'local');
+		if (this.#connection) this.#timer('full', 25);
+		return this.#info(row, (await this.#storage.pending(uri)).length);
 	}
-	/** Experimental. Cached authors with verified entries, not a membership or access check. */
+	/** Explicit local erasure, including unsent changes. No remote effects. */
+	async forgetSpace(uri: string) {
+		this.#assertOpen();
+		const generation = this.#joined.get(uri);
+		if (!generation) throw new SpacesError('closed', 'Join this Space before forgetting it.');
+		await this.#storage.forget(uri, generation);
+		if (this.#joined.get(uri) === generation) this.#joined.delete(uri);
+		await this.#changed([uri], 'local');
+	}
+	/** Verified writers, not members or a proof of access. */
 	async writers(space: string): Promise<Did[]> {
 		this.#assertOpen();
-		const row = await this.#storage.shared(this.#resolve(space).uri);
+		const row = await this.#storage.space(this.#resolve(space).uri);
 		this.#assertOpen();
-		return verifiedWriters(row);
+		return row?.joined && visible(row) && row.joined.generation === this.#joined.get(row.uri)
+			? (Object.keys(row.joined.writers).sort() as Did[])
+			: [];
 	}
 
 	// ---- connection ----
@@ -766,7 +810,7 @@ export class Spaces {
 	close(): Promise<void> {
 		if (this.#closed) return this.#closing ?? Promise.resolve();
 		this.#closed = true;
-		for (const close of this.#shared) close();
+		this.#joined.clear();
 		++this.#generation;
 		clearInterval(this.#interval);
 		this.#channel?.close();
@@ -831,7 +875,7 @@ export class Spaces {
 			const last = (await this.#storage.meta().catch(() => undefined))?.lastFullAt ?? 0;
 			// A negative age means the clock was set back: do not wait for it to catch up.
 			const age = Date.now() - last;
-			if (age >= 0 && age < fresh) return;
+			if (!this.#joined.size && age >= 0 && age < fresh) return;
 			if (this.#closed || !this.#connection || this.#running) return;
 		}
 		await this.#start(kind, false, {}).catch(() => {});
@@ -843,7 +887,17 @@ export class Spaces {
 	 */
 	async sync(options: SyncOptions = {}): Promise<void> {
 		this.#assertOpen();
+		options = { ...options };
+		const consent = options.resumePending && this.#joined.get(options.resumePending);
+		const connection = this.#connection;
 		while (this.#running) await this.#running.catch(() => {});
+		if (
+			options.resumePending &&
+			(!consent ||
+				this.#joined.get(options.resumePending) !== consent ||
+				connection !== this.#connection)
+		)
+			throw new SpacesError('closed', 'Stale shared consent.');
 		this.#assertOpen();
 		if (!this.#connection)
 			throw new SpacesError(
@@ -932,8 +986,14 @@ export class Spaces {
 			const local = new Map(rows.map((row) => [row.uri, row]));
 			const jobs = new Map<string, SpaceRow>();
 			const enqueue = (row: SpaceRow) => {
+				if (
+					row.joined &&
+					(row.joined.status === 'lost' || this.#joined.get(row.uri) !== row.joined.generation)
+				)
+					return;
 				const digest = listed?.get(row.uri)?.digest;
 				const work =
+					(row.joined && listed) ||
 					row.create ||
 					row.remove ||
 					counts.has(row.uri) ||
@@ -1006,7 +1066,8 @@ export class Spaces {
 					if (
 						!options.acceptRemoteDeletions &&
 						!listed.size &&
-						[...local.values()].filter((row) => row.remote && !row.remove).length >= 2
+						[...local.values()].filter((row) => row.remote && !row.remove && !row.joined).length >=
+							2
 					)
 						throw new SpacesError(
 							'remote-missing',
@@ -1069,11 +1130,43 @@ export class Spaces {
 					jobs.delete(row.uri);
 					try {
 						active();
+						if (row.joined) {
+							const { syncJoined } = await import('./shared.js');
+							await syncJoined(
+								this.#storage,
+								owner,
+								row,
+								remote.auth,
+								signal,
+								options.resumePending === row.uri,
+								(copies) => this.#note(row.uri, copies)
+							);
+							active();
+							await this.#storage.sharedResult(owner, row);
+							this.#note(row.uri);
+							continue;
+						}
 						await this.#syncSpace(row, listed, owner, remote, signal);
 						active();
 						await this.#storage.spaceResult(owner, row.uri, undefined);
 					} catch (cause) {
 						const error = toError(cause);
+						if (
+							row.joined &&
+							!signal.aborted &&
+							!['busy', 'closed', 'disconnected', 'storage-error', 'quota'].includes(error.code)
+						) {
+							// SDK transport wrappers can turn an interrupted generation guard into network.
+							if (error.code === 'network') await this.#storage.guardJoined(owner, row);
+							await this.#storage.sharedResult(
+								owner,
+								row,
+								{ code: error.code, message: error.message },
+								Date.now() + Math.min(30_000 * 2 ** row.attempts, 3600000)
+							);
+							this.#note(row.uri);
+							continue;
+						}
 						// The upload limit concerns only records with new blobs: the pass goes on.
 						const uploads = error instanceof BlobRateLimited;
 						if ((DATASET_ERRORS.has(error.code) && !uploads) || signal.aborted) {
@@ -1241,7 +1334,7 @@ export class Spaces {
 				if (refused) throw refused;
 				return;
 			}
-			if (await remote.deleteSpace(uri, signal)) await purgeShared(this.#storage.db, uri);
+			if (await remote.deleteSpace(uri, signal)) await this.#storage.db.delete('shared', uri);
 			await this.#storage.spaceRemoved(owner, uri, 'local');
 			return;
 		}
@@ -1630,6 +1723,7 @@ export class SpaceCollection<S extends RecordSchema> {
 			...(operation.options ? { options: { ...operation.options } } : {})
 		});
 		built.set(frozen, this.data);
+		if ('space' in frozen) this.data.bindGeneration(frozen, frozen.space);
 		if (!frozen.options?.replaceInvalid)
 			guards.set(frozen, (previous) => {
 				if (!isValid(this.schema, previous.value))
@@ -1665,6 +1759,7 @@ export class SpaceCollection<S extends RecordSchema> {
 
 /** Record operations a collection built, and so validated. `batch()` takes no others. */
 const built = new WeakMap<BatchOperation, Spaces>();
+const generations = new WeakMap<BatchOperation, string>();
 /**
  * Known to the server, but not safe to show as complete: not downloaded or not checked yet.
  * A space whose last attempt failed (a refused policy, a bad archive) is an error, not loading.

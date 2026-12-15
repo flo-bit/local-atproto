@@ -1,22 +1,47 @@
 import { openDB, type DBSchema, type IDBPDatabase, type IDBPTransaction } from 'idb';
 import type { Did, Nsid } from '@atcute/lexicons';
-import { equalRecords } from './normalize.js';
-import type { SharedRow } from './shared.js';
+import { collectBlobRefs, equalRecords } from './normalize.js';
 import {
 	SpacesError,
 	storageError,
 	type ConflictCopy,
 	type RepoSnapshot,
+	type SpaceInfo,
 	type SpaceRef,
 	type SpacesErrorInfo,
 	type WriteOptions
 } from './types.js';
+
+// v2 experimental cache. Only pending appends are imported, never as sendable work.
+interface LegacyRow {
+	entries: Record<
+		string,
+		{
+			pending: boolean;
+			author: Did;
+			collection: Nsid;
+			rkey: string;
+			value: Record<string, unknown>;
+		}
+	>;
+}
+export interface Joined {
+	generation: string;
+	status: NonNullable<SpaceInfo['shared']>;
+	writable?: boolean;
+	collections: Nsid[];
+	writers: Record<string, { revision: string; digest: string }>;
+}
+export function visible(row: SpaceRow) {
+	return !row.joined || ['active', 'paused'].includes(row.joined.status);
+}
 
 export interface Identity {
 	did: Did;
 	spaceType: Nsid;
 }
 export interface SpaceRow {
+	joined?: Joined;
 	uri: string;
 	authority: Did;
 	key: string;
@@ -86,7 +111,7 @@ interface Meta extends Identity {
 	lease?: { owner: string; expires: number };
 }
 interface Schema extends DBSchema {
-	shared: { key: string; value: SharedRow };
+	shared: { key: string; value: LegacyRow };
 	meta: { key: string; value: Meta };
 	spaces: { key: string; value: SpaceRow };
 	records: {
@@ -106,6 +131,7 @@ export type LocalOperation =
 	| { type: 'delete-space'; uri: string }
 	| {
 			type: 'write';
+			generation?: string;
 			space: string;
 			author: Did;
 			collection: Nsid;
@@ -127,8 +153,12 @@ export interface Acknowledgement {
 
 export const databaseName = ({ did, spaceType }: Identity) =>
 	`local-atproto:spaces:v1:${JSON.stringify([spaceType, did])}`;
-export const sharedChannel = (name: string, uri: string) =>
-	new BroadcastChannel(JSON.stringify([name, 'shared', uri]));
+function notice(name: string) {
+	if (typeof BroadcastChannel === 'undefined') return;
+	const channel = new BroadcastChannel(name);
+	channel.postMessage({ spaces: [] });
+	channel.close();
+}
 
 function checkOwner(owner: Meta | undefined, identity: Identity) {
 	if (
@@ -143,12 +173,10 @@ function checkOwner(owner: Meta | undefined, identity: Identity) {
 		);
 }
 
-export async function purgeShared(db: IDBPDatabase<Schema>, uri: string) {
-	await db.delete('shared', uri);
-	if (typeof BroadcastChannel !== 'undefined') {
-		const channel = sharedChannel(db.name, uri);
-		channel.postMessage(null);
-		channel.close();
+async function eraseRows(tx: Tx, uri: string) {
+	for (const name of ['records', 'conflicts'] as const) {
+		const store = tx.objectStore(name);
+		for (const key of await store.index('space').getAllKeys(uri)) await store.delete(key);
 	}
 }
 
@@ -166,9 +194,17 @@ export async function purgeExisting(identity: Identity, uri: string) {
 		});
 		try {
 			if (db.version === 1) return;
-			if (db.version !== 2) throw new SpacesError('unsupported', 'Unexpected dataset version.');
+			if (db.version !== 2 && db.version !== 3)
+				throw new SpacesError('unsupported', 'Unexpected dataset version.');
 			checkOwner(await db.get('meta', 'owner'), identity);
-			await purgeShared(db, uri);
+			if (db.version === 2) {
+				await db.delete('shared', uri);
+				if (typeof BroadcastChannel !== 'undefined') {
+					const channel = new BroadcastChannel(JSON.stringify([name, 'shared', uri]));
+					channel.postMessage(null);
+					channel.close();
+				}
+			} else await new Storage(db, identity).forget(uri);
 		} finally {
 			db.close();
 		}
@@ -183,7 +219,9 @@ export async function purgeSharedCopies(spaceType: Nsid, uri: string, viewers: r
 	if (!viewers.length || !indexedDB.databases) return;
 	try {
 		const names = new Set(
-			(await indexedDB.databases()).filter((db) => db.version === 2).map((db) => db.name)
+			(await indexedDB.databases())
+				.filter((db) => db.version === 2 || db.version === 3)
+				.map((db) => db.name)
 		);
 		for (const did of new Set(viewers)) {
 			if (names.has(databaseName({ did, spaceType }))) await purgeExisting({ did, spaceType }, uri);
@@ -201,14 +239,12 @@ const hasSent = (row: RecordRow) => row.sent !== undefined;
 /** The row without the bookkeeping of an answered request. */
 const answered = ({ sent: _sent, ...row }: RecordRow): RecordRow => row;
 
-/** Schema, identity and the shared store only. /shared never starts the owner outbox. */
-export class SharedStorage {
+export class Storage {
 	constructor(
 		readonly db: IDBPDatabase<Schema>,
 		readonly identity: Identity
 	) {}
-	static async open<T extends SharedStorage>(
-		this: new (db: IDBPDatabase<Schema>, identity: Identity) => T,
+	static async open(
 		identity: Identity,
 		lifecycle: (type: 'storage-blocked' | 'storage-closed') => void
 	) {
@@ -217,12 +253,12 @@ export class SharedStorage {
 				'storage-error',
 				'IndexedDB is unavailable. Open spaces in the browser.'
 			);
-		let storage: T | undefined;
+		let storage: Storage | undefined;
 		try {
-			const db = await openDB<Schema>(databaseName(identity), 2, {
+			const db = await openDB<Schema>(databaseName(identity), 3, {
 				upgrade(db, old, _new, tx) {
-					db.createObjectStore('shared');
-					if (old === 1) return;
+					if (old < 2) db.createObjectStore('shared');
+					if (old) return;
 					db.createObjectStore('meta', { keyPath: 'key' });
 					db.createObjectStore('spaces', { keyPath: 'uri' });
 					const records = db.createObjectStore('records', {
@@ -281,20 +317,169 @@ export class SharedStorage {
 		}
 	}
 
-	/** The generation check and the write (including a purge) must serialize across tabs. */
-	shared(uri: string, change?: (row?: SharedRow) => SharedRow | undefined) {
-		if (!change) return this.read(() => this.db.get('shared', uri));
-		return this.tx(['shared'], async (tx) => {
-			const store = tx.objectStore('shared');
-			const next = change(await store.get(uri));
-			if (next) await store.put(next, uri);
-			else await store.delete(uri);
-			return next;
+	join(ref: SpaceRef, collections: Nsid[]) {
+		return this.tx(['meta', 'spaces', 'records', 'conflicts', 'shared'], async (tx) => {
+			const spaces = tx.objectStore('spaces'),
+				row = (await spaces.get(ref.uri)) ?? discovered(ref);
+			if (row.joined && row.joined.status !== 'lost') {
+				if (String(row.joined.collections) !== String(collections))
+					throw new SpacesError('unsafe-space', 'Shared collections differ.');
+				return row;
+			}
+			const meta = (await tx.objectStore('meta').get('owner'))!;
+			if (
+				row.create ||
+				row.remove ||
+				(ref.authority === meta.did && meta.lease && meta.lease.expires > Date.now())
+			)
+				throw new SpacesError('busy', 'Finish owner sync first.');
+			for (const record of await tx.objectStore('records').index('space').getAll(ref.uri)) {
+				if (record.dirty) throw new SpacesError('busy', 'Sync personal edits before sharing.');
+			}
+			if (await tx.objectStore('conflicts').index('space').count(ref.uri))
+				throw new SpacesError('busy', 'Resolve personal conflicts before sharing.');
+			const legacy = await tx.objectStore('shared').get(ref.uri);
+			for (const entry of Object.values(legacy?.entries ?? {})) {
+				if (entry.pending && entry.author === meta.did)
+					await tx
+						.objectStore('conflicts')
+						.put(this.#copy(row, entry, 'update', entry.value, null));
+			}
+			await tx.objectStore('shared').delete(ref.uri);
+			row.joined = { generation: crypto.randomUUID(), status: 'new', collections, writers: {} };
+			delete row.digest;
+			delete row.error;
+			delete row.retryAt;
+			delete row.lastSyncedAt;
+			await spaces.put(row);
+			return row;
 		});
 	}
-}
-
-export class Storage extends SharedStorage {
+	async forget(uri: string, generation?: string) {
+		await this.tx(['spaces', 'records', 'conflicts', 'shared'], async (tx) => {
+			const row = await tx.objectStore('spaces').get(uri);
+			if (generation && row?.joined?.generation !== generation)
+				throw new SpacesError('closed', 'Stale shared Space.');
+			await tx.objectStore('shared').delete(uri);
+			if (!row?.joined) return;
+			await eraseRows(tx, uri);
+			await tx.objectStore('spaces').delete(uri);
+		});
+		notice(this.db.name);
+	}
+	async sharedResult(owner: string, ref: SpaceRow, error?: SpacesErrorInfo, retryAt?: number) {
+		await this.tx(['meta', 'spaces', 'records', 'conflicts'], async (tx) => {
+			await this.#leased(tx, owner);
+			const store = tx.objectStore('spaces'),
+				row = await store.get(ref.uri);
+			if (!row?.joined || row.joined.generation !== ref.joined?.generation)
+				throw new SpacesError('closed', 'Stale shared Space.');
+			if (error?.code === 'access-lost') {
+				await eraseRows(tx, row.uri);
+				row.joined.status = 'lost';
+				row.joined.writers = {};
+				delete row.joined.writable;
+				delete row.digest;
+				delete row.lastSyncedAt;
+				delete row.policyCheckedAt;
+			} else if (error?.code === 'access-unconfirmed') {
+				row.joined.status = 'blocked';
+				delete row.joined.writable;
+			} else if (error?.code === 'permission-required' && visible(row))
+				row.joined.status = 'paused';
+			if (error) {
+				row.error = error;
+				row.attempts++;
+				if (retryAt) row.retryAt = retryAt;
+			} else {
+				delete row.error;
+				delete row.retryAt;
+				row.attempts = 0;
+				row.lastSyncedAt = Date.now();
+			}
+			await store.put(row);
+		});
+		if (error?.code === 'access-lost' || error?.code === 'access-unconfirmed') notice(this.db.name);
+	}
+	guardJoined(owner: string, ref: SpaceRow, sending?: RecordRow) {
+		return this.tx(['meta', 'spaces', 'records'], async (tx) => {
+			await this.#leased(tx, owner);
+			const row = await tx.objectStore('spaces').get(ref.uri);
+			if (!row?.joined || row.joined.generation !== ref.joined?.generation)
+				throw new SpacesError('closed', 'Stale shared Space.');
+			if (
+				sending &&
+				(row.joined.status !== 'active' ||
+					(await tx.objectStore('records').get(recordKey(sending)))?.revision !== sending.revision)
+			)
+				throw new SpacesError('busy', 'The pending change was replaced.');
+		});
+	}
+	markJoined(owner: string, ref: SpaceRow, record: RecordRow, sent: string | null) {
+		return this.tx(['meta', 'spaces', 'records'], async (tx) => {
+			await this.#leased(tx, owner);
+			const row = await tx.objectStore('spaces').get(ref.uri);
+			if (
+				!row?.joined ||
+				row.joined.generation !== ref.joined?.generation ||
+				row.joined.status !== 'active'
+			)
+				throw new SpacesError('closed', 'Stale shared Space.');
+			const store = tx.objectStore('records'),
+				current = await store.get(recordKey(record));
+			if (!current?.dirty || current.revision !== record.revision || current.cid !== record.cid)
+				return false;
+			await store.put({ ...current, sent });
+			return true;
+		});
+	}
+	/** All writers verified before the first change. Only replace the authors actually supplied. */
+	sharedSnapshot(
+		owner: string,
+		ref: SpaceRow,
+		repos: Map<Did, RepoSnapshot>,
+		resume: boolean,
+		active: () => void,
+		writable?: boolean
+	) {
+		return this.tx(['meta', 'spaces', 'records', 'conflicts'], async (tx) => {
+			const meta = await this.#leased(tx, owner);
+			const row = await tx.objectStore('spaces').get(ref.uri);
+			if (!row?.joined || row.joined.generation !== ref.joined?.generation)
+				throw new SpacesError('closed', 'Stale shared Space.');
+			const copies: ConflictCopy[] = [];
+			for (const [did, snapshot] of repos) {
+				const previous = row.joined.writers[did];
+				if (
+					previous &&
+					(!snapshot.revision ||
+						snapshot.revision < previous.revision ||
+						(snapshot.revision === previous.revision && snapshot.digest !== previous.digest))
+				)
+					throw new SpacesError('invalid-snapshot', 'Writer repository moved backwards.');
+				if (snapshot.revision)
+					row.joined.writers[did] = { revision: snapshot.revision, digest: snapshot.digest };
+				const records = snapshot.records.filter((record) =>
+					row.joined!.collections.includes(record.collection)
+				);
+				const result = await this.#snapshot(tx, meta, row, did, { ...snapshot, records });
+				copies.push(...result.conflicts);
+				if (did === meta.did) row.digest = snapshot.digest;
+			}
+			const pending = (await tx.objectStore('records').index('space').getAll(row.uri)).some(
+				(r) => r.dirty
+			);
+			if (writable !== undefined) row.joined.writable = writable;
+			const paused =
+				pending &&
+				(!row.joined.writable || (!resume && ['blocked', 'paused'].includes(row.joined.status)));
+			row.joined.status = paused ? 'paused' : 'active';
+			row.policyCheckedAt = Date.now();
+			active();
+			await tx.objectStore('spaces').put(row);
+			return { copies, paused };
+		});
+	}
 	// ---- reads ----
 	meta() {
 		return this.read(async () => (await this.db.get('meta', 'owner'))!);
@@ -379,6 +564,11 @@ export class Storage extends SharedStorage {
 					const existing = await spaces.get(op.uri);
 					if (!existing || existing.remove)
 						throw new SpacesError('space-missing', 'No such space.');
+					if (existing.joined)
+						throw new SpacesError(
+							'unsupported',
+							'Forget the shared copy before deleting an owned Space.'
+						);
 					for (const key of await records.index('space').getAllKeys(spaceRange(op.uri)))
 						await records.delete(key);
 					const conflicts = tx.objectStore('conflicts');
@@ -393,6 +583,19 @@ export class Storage extends SharedStorage {
 				} else {
 					const space = await spaces.get(op.space);
 					if (!space || space.remove) throw new SpacesError('space-missing', 'No such space.');
+					if (op.generation !== space.joined?.generation)
+						throw new SpacesError('closed', 'Stale shared Space.');
+					if (space.joined) {
+						if (space.joined.writable === false)
+							throw new SpacesError('permission-required', 'A published write grant is required.');
+						if (!visible(space))
+							throw new SpacesError('access-unconfirmed', 'Verify shared access first.');
+						if (
+							!space.joined.collections.includes(op.collection) ||
+							collectBlobRefs(op.value).length
+						)
+							throw new SpacesError('unsupported', 'Unsupported shared collection or blob.');
+					}
 					// An edit is a reason to try a failing space again without waiting out its backoff.
 					if (space.retryAt !== undefined) {
 						const { retryAt: _retryAt, ...rest } = space;

@@ -6,7 +6,13 @@ import { parseSpaceUri, spaceUri } from './space-uri.js';
 import { encode } from '@atproto/lex-cbor';
 import { cidForCbor, parseCid, type LexValue } from '@atproto/lex-data';
 import { jsonToLex, lexToJson, parseLexBytes } from '@atproto/lex-json';
-import { MAX_RECORD_SIZE, RepoCommit, readRepoStar } from '@atproto/space';
+import {
+	MAX_RECORD_SIZE,
+	RepoCommit,
+	readRepoStar,
+	verifyRepoStar,
+	type VerifySpaceRepoParams
+} from '@atproto/space';
 import {
 	SpacesError,
 	type AtprotoBlob,
@@ -50,7 +56,7 @@ function object(value: unknown): Record<string, unknown> {
 		return invalid('Malformed server response.');
 	return value as Record<string, unknown>;
 }
-function commitDigest(value: unknown): string {
+export function commitDigest(value: unknown): string {
 	// Bytes in an archive, `{ $bytes }` in JSON.
 	const data =
 		value instanceof Uint8Array
@@ -119,10 +125,11 @@ export async function readBoundedStream(
  */
 export async function decodeRepo(
 	bytes: Uint8Array,
-	expected: { did: string; space: string }
+	expected: { did: string; space: string },
+	proof?: VerifySpaceRepoParams
 ): Promise<RepoSnapshot> {
 	try {
-		const repo = await readRepoStar([bytes]);
+		const repo = proof ? await verifyRepoStar([bytes], proof) : await readRepoStar([bytes]);
 		try {
 			const { commit } = repo;
 			if (commit.repo !== expected.did || commit.space !== expected.space)
@@ -185,6 +192,7 @@ export function createRemote(auth: SpacesAuth, spaceType: Nsid) {
 	};
 	return {
 		did,
+		auth,
 		/** Every space of this type the account is the authority of, with its repo digest. */
 		async *listSpaces(signal: AbortSignal): AsyncGenerator<Map<string, ListedSpace>> {
 			const seen = new Set<string>();

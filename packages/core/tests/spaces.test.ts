@@ -89,7 +89,7 @@ describe('local dataset', () => {
 			data.createSpace({ key: 'q', members: [{ did: BOB, read: true, write: false }] }),
 			'not-implemented'
 		);
-		await rejects(data.joinSpace('p', { experimental: true, schema }), 'invalid-record');
+		await rejects(data.joinSpace('p'), 'invalid-record');
 		expect(await data.writers('p')).toEqual([]);
 	});
 	it('batch is all or nothing', async () => {

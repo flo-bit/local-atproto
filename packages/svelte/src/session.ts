@@ -32,11 +32,13 @@ type Selection = { version: 1; did: SpacesAuth['did'] | null; generation: string
 export function createSpacesSession({
 	auth,
 	spaceType,
+	sharedCollections,
 	syncDelay,
 	syncInterval
 }: {
 	auth: Pick<AtprotoBrowserAuth, 'user' | 'metadata' | 'init' | 'logout'>;
 	spaceType: OpenSpacesOptions['spaceType'];
+	sharedCollections?: OpenSpacesOptions['sharedCollections'];
 	syncDelay?: number;
 	syncInterval?: number;
 }): SpacesSession {
@@ -98,6 +100,7 @@ export function createSpacesSession({
 					const opened = await openSpaces({
 						did: selection.did,
 						spaceType,
+						...(sharedCollections ? { sharedCollections } : {}),
 						...(syncDelay === undefined ? {} : { syncDelay }),
 						...(syncInterval === undefined ? {} : { syncInterval })
 					});
