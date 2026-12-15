@@ -154,6 +154,8 @@ export type BatchOperation =
 
 /** Local-only user content recovered on confirmed loss, never read by sync. */
 export interface RecoveredDraft {
+	/** Delivery was not confirmed before access was lost. Never automatically replayed. */
+	possiblySent?: boolean;
 	id: string;
 	space: string;
 	author: Did;

@@ -5,6 +5,7 @@ import * as v from '@atcute/lexicons/validations';
 import type { Did, Nsid } from '@atcute/lexicons';
 import { eraseSpaces, openSpaces, SpacesError, type Spaces } from '../src/index.js';
 import { databaseName, type RecordRow } from '../src/storage.js';
+import type { RepoSnapshot } from '../src/types.js';
 import { listWriters, authorize } from '../src/shared-remote.js';
 import {
 	ALICE,
@@ -54,7 +55,10 @@ const write = vi.fn(async (row: RecordRow) => {
 	else remote.set(key(row.author, row.collection, row.rkey), row.value);
 	return snapshot(row.author);
 });
-const read = vi.fn(async () => new Map([ALICE, BOB].map((did) => [did, snapshot(did)])));
+const read = vi.fn(
+	async (): Promise<Map<Did, RepoSnapshot>> =>
+		new Map([ALICE, BOB].map((did) => [did, snapshot(did)]))
+);
 const authorityBlob = vi.fn(async () => new TextEncoder().encode('image'));
 let pds: MockPds;
 beforeEach(() => {
@@ -428,7 +432,34 @@ it('recovers only the local half of an edit conflict, not a remote deletion or b
 	expect(drafts).toMatchObject([{ value: note('authored') }]);
 	expect(JSON.stringify(drafts)).not.toContain('other device');
 });
-it('does not recover acknowledged or uncertain writes after loss', async () => {
+it('reconciles an unacknowledged send before retrying and does not strand another draft', async () => {
+	const { data, notes, sync } = await device();
+	await sync();
+	await notes.put(space, 'first', note('one'));
+	await notes.put(space, 'second', note('two'));
+	write.mockRejectedValueOnce(new SpacesError('network', 'offline'));
+	expect(await sync()).toBe('network');
+	expect(write).toHaveBeenCalledTimes(1);
+	read.mockResolvedValueOnce(
+		new Map<Did, RepoSnapshot>([
+			[ALICE, snapshot(ALICE)],
+			[BOB, { ...snapshot(BOB), changes: new Map() }]
+		])
+	);
+	expect(await sync()).toBeUndefined();
+	expect(write).toHaveBeenCalledTimes(3);
+	expect(data.getSyncState().pendingCount).toBe(0);
+	await notes.put(space, 'first', note('mine'));
+	write.mockRejectedValueOnce(new SpacesError('network', 'offline'));
+	expect(await sync()).toBe('network');
+	change(BOB, 'concurrent', NOTE, 'first');
+	expect(await sync()).toBeUndefined();
+	expect(write).toHaveBeenCalledTimes(4);
+	expect(await data.conflicts.list()).toMatchObject([
+		{ local: note('mine'), remote: note('concurrent') }
+	]);
+});
+it('recovers only uncertain writes after loss and does not replay them', async () => {
 	const { data, notes, sync } = await device();
 	await sync();
 	await notes.put(space, 'sent', note('sent'));
@@ -438,7 +469,11 @@ it('does not recover acknowledged or uncertain writes after loss', async () => {
 	await sync();
 	vi.mocked(authorize).mockRejectedValueOnce(new SpacesError('access-lost', 'removed'));
 	await sync();
-	expect(await data.drafts.list()).toEqual([]);
+	expect(await data.drafts.list()).toMatchObject([{ possiblySent: true, value: note('lost') }]);
+	await data.joinSpace(space);
+	await sync(true);
+	expect(write).toHaveBeenCalledTimes(2);
+	expect(await notes.get(space, 'lost')).toBeUndefined();
 });
 it('refetches additions, detaches dropped drafts and fences forget without a selection', async () => {
 	const { data, second, sync } = await device();

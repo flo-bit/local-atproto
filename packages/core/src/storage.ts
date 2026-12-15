@@ -173,21 +173,30 @@ function createDraftStore(db: IDBPDatabase<Schema>) {
 	db.createObjectStore('drafts', { keyPath: 'id' }).createIndex('space', 'space');
 }
 
-/** Copy only authored values, never a remote base, a queued deletion or an uncertain send. */
+/** Copy only authored values, never a remote base or queued deletion. Flag uncertain delivery. */
 async function recover(tx: Tx, uri: string, did: Did, except: readonly Nsid[] = []) {
 	const store = tx.objectStore('drafts');
 	const keep = (
 		{ author, collection, rkey }: Pick<RecordRow, 'author' | 'collection' | 'rkey'>,
-		value: Record<string, unknown>
+		value: Record<string, unknown>,
+		possiblySent?: boolean
 	) => {
 		if (author === did && !except.includes(collection))
-			return store.put({ id: crypto.randomUUID(), space: uri, author, collection, rkey, value });
+			return store.put({
+				id: crypto.randomUUID(),
+				space: uri,
+				author,
+				collection,
+				rkey,
+				value,
+				...(possiblySent ? { possiblySent: true } : {})
+			});
 	};
 	for (const row of await tx.objectStore('records').index('space').getAll(uri)) {
-		if (row.dirty && !row.deleted && !(row.attempted ?? hasSent(row))) await keep(row, row.value);
+		if (row.dirty && !row.deleted) await keep(row, row.value, row.attempted ?? hasSent(row));
 	}
 	for (const copy of await tx.objectStore('conflicts').index('space').getAll(uri)) {
-		if (copy.local && !copy.attempted) await keep(copy, copy.local);
+		if (copy.local) await keep(copy, copy.local, copy.attempted);
 	}
 }
 
@@ -268,7 +277,7 @@ const spaceRange = (uri: string) => uri;
 /** A request for this record went out and its answer has not arrived. */
 const hasSent = (row: RecordRow) => row.sent !== undefined;
 /** The row without the bookkeeping of an answered request. */
-const answered = ({ sent: _sent, ...row }: RecordRow): RecordRow => row;
+const answered = ({ sent: _sent, attempted: _attempted, ...row }: RecordRow): RecordRow => row;
 
 export class Storage {
 	constructor(
@@ -601,27 +610,26 @@ export class Storage {
 			}
 			row.joined.unconfirmed = [...unconfirmed];
 			const dirty = (await store.index('dirty').getAllKeys(1)).filter(([uri]) => uri === row.uri);
-			let uncertain = false;
 			if (grant) {
 				if (row.joined.authorityOnly) row.joined.writable = false;
 				else if (grant.writable !== undefined) row.joined.writable = grant.writable;
 				else if (row.joined.writable !== false || resume) delete row.joined.writable;
 				if (!unconfirmed.size) delete row.joined.refetch;
-				for (const key of dirty) {
-					const r = await store.get(key);
-					if (r?.attempted) {
-						uncertain = true;
-						break;
+				// A verified own snapshot reconciled changed paths above. An authenticated
+				// delta also proves untouched paths still have their prior base. Remaining
+				// dirty values can be retried, subject to the independent access checks.
+				const own = repos.get(meta.did);
+				if (own && !own.retain)
+					for (const key of dirty) {
+						const r = await store.get(key);
+						if (r?.author === meta.did && (r.attempted || hasSent(r))) await store.put(answered(r));
 					}
-				}
 			}
 			const paused =
 				dirty.length > 0 &&
 				(row.joined.writable === false ||
 					(!resume &&
-						(uncertain ||
-							unconfirmed.has(meta.did) ||
-							['blocked', 'paused'].includes(row.joined.status))));
+						(unconfirmed.has(meta.did) || ['blocked', 'paused'].includes(row.joined.status))));
 			row.joined.status = paused ? 'paused' : 'active';
 			if (!row.joined.authorityOnly) row.policyCheckedAt = Date.now();
 			active();
