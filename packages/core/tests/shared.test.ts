@@ -140,11 +140,27 @@ it('isolates verified authority bytes, including offline reopen, changed referen
 	});
 	expect((await next.data.getSpace(space))?.shared).toBe('blocked');
 	expect(await next.notes.list()).toEqual([]);
+	expect(next.data.getSyncState()).toMatchObject({
+		errorSpaces: 1,
+		personal: { spaceCount: 0, errorSpaces: 0 }
+	});
 });
 it('uses one store for multiple collections, colliding authors and an unrelated owned space', async () => {
 	const { data, notes, second, sync } = await device();
 	await data.createSpace({ key: 'book' });
 	await notes.put('book', 'same', note('personal'));
+	expect(data.getSyncState()).toMatchObject({
+		spaceCount: 2,
+		loadingSpaces: 1,
+		personal: {
+			spaceCount: 1,
+			loadingSpaces: 0,
+			pendingCount: 2,
+			pendingSpaces: 1,
+			errorSpaces: 0,
+			failedDeletions: []
+		}
+	});
 	await expect(notes.put(space, 'same', note('early'))).rejects.toMatchObject({
 		code: 'access-unconfirmed'
 	});

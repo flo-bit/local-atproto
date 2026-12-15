@@ -187,6 +187,18 @@ export interface ConflictCopy {
 }
 
 export interface SyncState {
+	/** Same counters excluding all joined Spaces, including failed personal deletions. */
+	personal?: Required<
+		Pick<
+			SyncState,
+			| 'spaceCount'
+			| 'pendingSpaces'
+			| 'pendingCount'
+			| 'errorSpaces'
+			| 'loadingSpaces'
+			| 'failedDeletions'
+		>
+	>;
 	status: 'local-only' | 'idle' | 'syncing' | 'error' | 'closed';
 	/** Record writes plus space creates and deletes waiting. */
 	pendingCount: number;

@@ -196,13 +196,10 @@ export class Spaces {
 	#noted = { spaces: new Set<string>(), conflicts: [] as ConflictCopy[] };
 	#noteTimer: ReturnType<typeof setTimeout> | undefined;
 	#downloads = new Set<Promise<unknown>>();
-	#state: SyncState = {
+	#state: SyncState & { personal: NonNullable<SyncState['personal']> } = {
 		status: 'local-only',
-		pendingCount: 0,
-		pendingSpaces: 0,
-		spaceCount: 0,
-		loadingSpaces: 0,
-		errorSpaces: 0,
+		...emptyCounts(),
+		personal: emptyCounts(),
 		conflictCount: 0
 	};
 	#wake = () => {
@@ -280,7 +277,7 @@ export class Spaces {
 	}
 
 	// ---- status and events ----
-	getSyncState(): SyncState {
+	getSyncState(): SyncState & { personal: NonNullable<SyncState['personal']> } {
 		return structuredClone(this.#state);
 	}
 	subscribe(listener: SpacesListener): () => void {
@@ -313,43 +310,37 @@ export class Spaces {
 		if (this.#closed || request !== this.#refreshRequest) return;
 		if (request === 1)
 			for (const row of rows) if (row.joined) this.#erasable.set(row.uri, row.joined.generation);
-		const failedDeletions: NonNullable<SyncState['failedDeletions']> = [];
+		const total = emptyCounts(),
+			personal = emptyCounts();
 		let unconfirmedSpaces = 0;
-		let pendingCount = 0,
-			pendingSpaces = 0,
-			spaceCount = 0,
-			loadingSpaces = 0,
-			errorSpaces = 0;
 		for (const row of rows) {
 			if (!this.#selected(row)) continue;
 			if (row.joined?.unconfirmed?.length) unconfirmedSpaces++;
 			const writes = row.remove ? 0 : (counts.get(row.uri) ?? 0);
 			const own = writes + (row.create || row.remove ? 1 : 0);
-			pendingCount += own;
-			if (own) pendingSpaces++;
-			if (row.error) errorSpaces++;
-			if (row.remove) {
-				if (row.error)
-					failedDeletions.push({
-						uri: row.uri,
-						key: row.key,
-						authority: row.authority,
-						error: row.error
-					});
-				continue;
+			for (const count of row.joined ? [total] : [total, personal]) {
+				count.pendingCount += own;
+				if (own) count.pendingSpaces++;
+				if (row.error) count.errorSpaces++;
+				if (row.remove) {
+					if (row.error)
+						count.failedDeletions.push({
+							uri: row.uri,
+							key: row.key,
+							authority: row.authority,
+							error: row.error
+						});
+					continue;
+				}
+				count.spaceCount++;
+				if (isLoading(row)) count.loadingSpaces++;
 			}
-			spaceCount++;
-			if (isLoading(row)) loadingSpaces++;
 		}
-		const next: SyncState = {
+		const next = {
 			...this.#state,
 			unconfirmedSpaces,
-			pendingCount,
-			pendingSpaces,
-			spaceCount,
-			loadingSpaces,
-			errorSpaces,
-			failedDeletions,
+			...total,
+			personal,
 			conflictCount,
 			...(meta.lastSyncedAt ? { lastSyncedAt: meta.lastSyncedAt } : {})
 		};
@@ -1891,6 +1882,14 @@ export class SpaceCollection<S extends RecordSchema> {
 /** Record operations a collection built, and so validated. `batch()` takes no others. */
 const built = new WeakMap<BatchOperation, Spaces>();
 const generations = new WeakMap<BatchOperation, string>();
+const emptyCounts = (): NonNullable<SyncState['personal']> => ({
+	pendingCount: 0,
+	pendingSpaces: 0,
+	spaceCount: 0,
+	loadingSpaces: 0,
+	errorSpaces: 0,
+	failedDeletions: []
+});
 /**
  * Known to the server, but not safe to show as complete: not downloaded or not checked yet.
  * A space whose last attempt failed (a refused policy, a bad archive) is an error, not loading.

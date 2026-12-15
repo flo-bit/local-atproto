@@ -422,6 +422,11 @@ describe('sync', () => {
 		};
 		await a.sync();
 		expect(a.getSyncState()).toMatchObject({ pendingCount: 1, failedDeletions: [{ key: 'p' }] });
+		expect(a.getSyncState().personal).toMatchObject({
+			pendingCount: 1,
+			errorSpaces: 1,
+			failedDeletions: [{ key: 'p' }]
+		});
 		expect(pds.spaces.has(uri('p'))).toBe(true);
 		pds.intercept = undefined;
 		await a.sync();
