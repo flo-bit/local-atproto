@@ -16,11 +16,38 @@ import { SPACE_TYPE as spaceType, NOTE as collection, schema, note } from './fix
 await using net = await createTerrarium();
 await using resources = new AsyncDisposableStack();
 const requests = [];
+async function measure(label, run) {
+	const start = requests.length;
+	await run();
+	const rows = requests.slice(start);
+	const methods = rows.map((r) => r[1]);
+	console.log(
+		label,
+		rows.length,
+		'responses',
+		rows.reduce((n, r) => n + r[4], 0),
+		'bytes',
+		methods.filter((m) => m === 'getRepo').length,
+		'STAR',
+		methods.filter((m) => m === 'listRepoOps').length,
+		'ops'
+	);
+	return methods;
+}
 let largestPage = 0;
+const directory = new Map();
 async function record(url, response) {
 	const { origin, pathname } = new URL(url);
 	if (response.ok && pathname.endsWith('.getRepo'))
 		largestPage = Math.max(largestPage, (await response.clone().arrayBuffer()).byteLength);
+	if (response.ok && pathname.endsWith('.listWriters')) {
+		const { repos } = await response.clone().json();
+		const params = new URL(url).searchParams,
+			prefix = params.get('space') + '/';
+		if (!params.has('cursor'))
+			for (const key of directory.keys()) if (key.startsWith(prefix)) directory.delete(key);
+		for (const row of repos) directory.set(prefix + row.repo, row.repoRev);
+	}
 	const code = response.ok
 		? 'ok'
 		: (
@@ -29,7 +56,13 @@ async function record(url, response) {
 					.json()
 					.catch(() => ({}))
 			).error;
-	requests.push([origin, pathname.split('.').at(-1), response.status, code]);
+	requests.push([
+		origin,
+		pathname.split('.').at(-1),
+		response.status,
+		code,
+		(await response.clone().arrayBuffer()).byteLength
+	]);
 	return response;
 }
 const databases = [];
@@ -48,7 +81,8 @@ async function device(name) {
 	const { handler } = await consent(net, user, scopes, resources);
 	let dropNextCreate = false,
 		hold,
-		corrupt;
+		corrupt,
+		gap;
 	const auth = {
 		did,
 		async handle(path, init) {
@@ -70,9 +104,26 @@ async function device(name) {
 			assert(!new Headers(init.headers).get('authorization')?.startsWith('Bearer '));
 			const response = await record(url, await net.fetch(new Request(url, init)));
 			if (
+				gap &&
+				new URL(url).pathname.endsWith('.listRepoOps') &&
+				new URL(url).searchParams.get('repo') === gap
+			) {
+				gap = undefined;
+				const body = await response.json();
+				body.ops = [];
+				return Response.json(body, { headers: response.headers });
+			}
+			if (
+				corrupt &&
+				!corrupt.mac &&
+				new URL(url).pathname.endsWith('.listRepoOps') &&
+				new URL(url).searchParams.get('repo') === corrupt.did
+			)
+				return new Response(null, { status: 501 });
+			if (
 				corrupt &&
 				response.ok &&
-				new URL(url).pathname.endsWith('.getRepo') &&
+				new URL(url).pathname.endsWith(corrupt.mac ? '.getRecord' : '.getRepo') &&
 				new URL(url).searchParams.get('repo') === corrupt.did
 			) {
 				const headers = new Headers(response.headers);
@@ -101,6 +152,9 @@ async function device(name) {
 		endpoint,
 		auth,
 		open,
+		gap(did) {
+			gap = did;
+		},
 		corrupt(did, mac) {
 			corrupt = { did, mac };
 		},
@@ -127,7 +181,7 @@ try {
 		}
 	});
 	const grant = () => putSpaceMember(a.auth, space, b.did, { read: true, write: true });
-	const alice = await a.open(space);
+	let alice = await a.open(space);
 	let bob = await b.open(space);
 	await alice.sync();
 	await assert.rejects(bob.sync(), { code: 'access-unconfirmed' });
@@ -194,9 +248,15 @@ try {
 		assert.deepEqual((await res.json()).records, []);
 	}
 	console.log('ok separate private repositories and empty public listings');
+	await bob.shared.append(note('delta'));
+	await bob.sync();
+	await measure('single', alice.sync);
+	await bob.shared.append(note('fallback'));
+	await bob.sync();
 	a.corrupt(b.did, false);
 	await assert.rejects(alice.sync(), { code: 'invalid-snapshot' });
-	assert.deepEqual((await alice.shared.view()).entries, all);
+	assert.equal((await alice.shared.view()).entries.length, 5);
+	all.splice(0, all.length, ...(await bob.shared.view()).entries);
 	b.corrupt(a.did, true);
 	await assert.rejects(bob.sync(), { code: 'access-unconfirmed' });
 	assert.deepEqual((await bob.shared.view()).entries, []);
@@ -207,7 +267,7 @@ try {
 	);
 	// Groups can wrap a failed generation guard inside a network error. Exercise the
 	// actual SDK between successful HTTP responses, not just its mocked methods.
-	for (const method of ['authorizeSpaceSync', 'getRepo']) {
+	for (const method of ['authorizeSpaceSync', 'listRepoOps']) {
 		if (method === 'authorizeSpaceSync') await bob.shared.append(note('obsolete'));
 		const start = requests.length;
 		const gate = b.pause(method);
@@ -243,7 +303,8 @@ try {
 	assert.deepEqual(
 		requests
 			.slice(before)
-			.filter((e) => ['getDelegationToken', 'authorizeSpaceSync'].includes(e[1])),
+			.filter((e) => ['getDelegationToken', 'authorizeSpaceSync'].includes(e[1]))
+			.map((r) => r.slice(0, 4)),
 		[
 			[b.endpoint, 'getDelegationToken', 200, 'ok'],
 			[a.endpoint, 'authorizeSpaceSync', 404, 'SpaceNotFound']
@@ -264,20 +325,21 @@ try {
 	assert(!fresh.some((e) => e.value.text === 'queued'));
 	// Regrant alone may not re-register Bob's repo in the authority's writer set.
 	await bob.shared.append(note('fresh'));
-	const rejoined = await converge(6);
+	await bob.sync(true);
+	const rejoined = await converge(8);
 	assert(!rejoined.some((e) => e.value.text === 'queued'));
 	console.log('ok removal, quarantine, explicit purge and fresh rejoin without stale sends');
 
-	// Fill Alice's repo in batches, leaving the 100th record for the real
-	// create and verified read-back. The STAR transfer avoids JSON escaping.
+	// Fill a real large repo, then measure one fresh copy, unchanged,
+	// a single change and a simulated log gap on otherwise real responses.
 	assert.equal(rejoined.filter((e) => e.author === a.did).length, 3);
 	const escaped = '\u0001'.repeat(16_000);
-	for (let batch = 0; batch < 12; batch++) {
-		const writes = Array.from({ length: 8 }, (_, i) => ({
+	for (let batch = 0; batch < 43; batch++) {
+		const writes = Array.from({ length: batch < 33 ? 8 : 80 }, (_, i) => ({
 			$type: 'com.atproto.space.applyWrites#create',
 			collection,
 			rkey: `large-${batch}-${i}`,
-			value: { $type: collection, title: 'escaped', text: escaped }
+			value: { $type: collection, title: 'escaped', text: batch < 33 ? escaped : 'small' }
 		}));
 		const res = await a.auth.handle('/xrpc/com.atproto.space.applyWrites', {
 			method: 'POST',
@@ -287,16 +349,28 @@ try {
 		assert.equal(res.status, 200);
 		assert.equal((await res.json()).results.length, writes.length);
 	}
+	await alice.shared.forget();
+	alice = await a.open(space);
+	assert((await measure('initial', alice.sync)).includes('getRepo'));
+	assert(!(await measure('unchanged', alice.sync)).includes('getRepo'));
 	const text = '文'.repeat(5400);
 	const key = await alice.shared.append({ title: 'multibyte', text });
 	await alice.sync();
 	const page = (await alice.shared.view()).entries.filter((e) => e.author === a.did);
-	assert.equal(page.length, 100);
-	assert.equal(page.filter((e) => e.value.text === escaped).length, 96);
+	assert.equal(page.length, 1068);
+	assert.equal(page.filter((e) => e.value.text === escaped).length, 264);
 	assert.equal(page.find((e) => e.rkey === key).value.text, text);
 	assert(page.every((e) => !e.pending && e.cid));
-	assert(largestPage > 1_500_000);
-	console.log(`ok 100 records, ${largestPage} STAR bytes, verified multibyte read-back`);
+	assert(largestPage > 4 * 1024 * 1024);
+	console.log(`ok 1068 records, ${largestPage} STAR bytes, verified multibyte read-back`);
+	await bob.shared.append(note('single'));
+	await bob.sync();
+	assert(!(await measure('one change', alice.sync)).includes('getRepo'));
+	await bob.shared.append(note('gap'));
+	await bob.sync();
+	a.gap(b.did);
+	assert((await measure('gap recovery', alice.sync)).includes('getRepo'));
+	assert((await alice.shared.view()).entries.some((e) => e.value.text === 'gap'));
 
 	await putSpaceMember(a.auth, space, b.did, { read: true, write: false });
 	await bob.shared.append(note('read only'));
@@ -311,10 +385,75 @@ try {
 	await bob.shared.append(note('offline before deletion'));
 	await deleteSpace(a.auth, space);
 	await assert.rejects(bob.sync(), { code: 'access-lost' });
-	assert.deepEqual(requests.at(-1), [a.endpoint, 'authorizeSpaceSync', 400, 'SpaceDeleted']);
+	assert.deepEqual(requests.at(-1).slice(0, 4), [
+		a.endpoint,
+		'authorizeSpaceSync',
+		400,
+		'SpaceDeleted'
+	]);
 	await assert.rejects(bob.shared.view(), { code: 'closed' });
 	assert.deepEqual(await bob.data.writers(space), []);
-	console.log('ok confirmed deletion purges pending work');
+	assert.deepEqual(
+		(await bob.data.drafts.list()).map((d) => d.value.text),
+		['offline before deletion']
+	);
+	console.log('ok confirmed deletion removes the outbox, recovers only unsent text');
+	const { space: hidden } = await createSpace(a.auth, {
+		spaceType,
+		skey: crypto.randomUUID(),
+		policy: { $type: 'com.atproto.memberspace.policy', publishPolicy: true }
+	});
+	const member = (write) => putSpaceMember(a.auth, hidden, b.did, { read: true, write });
+	await member(true);
+	const owner = await a.open(hidden);
+	const contributor = await b.open(hidden);
+	await contributor.sync();
+	const raw = async (text, resume = false) => {
+		await contributor.shared.notes.put(hidden, 'probe', note(text));
+		await contributor.sync(resume);
+		const latest = await b.auth.handle(
+			'/xrpc/com.atproto.space.getLatestCommit?' +
+				new URLSearchParams({ space: hidden, repo: b.did }),
+			{ method: 'GET' }
+		);
+		return (await latest.json()).commit.rev;
+	};
+	const listed = () => directory.get(`${hidden}/${b.did}`);
+	const accepted = await raw('accepted');
+	await owner.sync();
+	assert.equal(listed(), accepted);
+	await member(false);
+	await contributor.shared.notes.put(hidden, 'probe', note('refused'));
+	await assert.rejects(contributor.sync(), { code: 'permission-required' });
+	const refused = await raw('refused', true);
+	assert.notEqual(accepted, refused);
+	await owner.sync();
+	assert.notEqual(listed(), refused);
+	console.log(
+		'ok own PDS persisted a downgraded write, authority did not list its revision; previous hint retained:',
+		listed() === accepted
+	);
+	await member(true);
+	await owner.sync();
+	assert.notEqual(listed(), refused);
+	assert.deepEqual((await contributor.data.getSpace(hidden)).unconfirmedWriters, [b.did]);
+	assert.deepEqual(
+		(await owner.shared.view()).entries.map((e) => e.value.text),
+		['accepted']
+	);
+	await contributor.shared.notes.put(hidden, 'probe', note('restored'));
+	await assert.rejects(contributor.sync(), { code: 'permission-required' });
+	const restored = await raw('restored', true);
+	await owner.sync();
+	assert.equal(listed(), restored);
+	assert.equal((await contributor.data.getSpace(hidden)).unconfirmedWriters, undefined);
+	assert.deepEqual(
+		(await owner.shared.view()).entries.map((e) => e.value.text),
+		['restored']
+	);
+	console.log(
+		'ok regrant alone did not publish the refused revision; a newer authorized write recovered discovery'
+	);
 } finally {
 	await Promise.all(databases.map((data) => data.close()));
 }
