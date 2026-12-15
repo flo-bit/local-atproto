@@ -1,5 +1,18 @@
 # @svelte-atproto/local
 
+## 0.2.0
+
+### Minor Changes
+
+- 901172f: Use the existing collection API, offline queue, subscriptions and sync for explicitly joined small private Spaces. Configure `sharedCollections` and call `joinSpace(fullUri)` per instance. Verified incremental reads require a published private policy, not a published member list. Check `unconfirmedWriters` for discovery status and `data.drafts.list()` for recoverable unsent work after loss. Personal defaults and scopes are unchanged. Close old builds before upgrading to IndexedDB v4.
+
+### Patch Changes
+
+- Updated dependencies [901172f]
+- Updated dependencies [901172f]
+- Updated dependencies [901172f]
+  - @atmo-dev/local-atproto@0.2.0
+
 ## 0.1.2
 
 ### Patch Changes
