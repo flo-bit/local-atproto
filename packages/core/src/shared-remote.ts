@@ -192,29 +192,36 @@ export async function authorize(
 		if (record.$type !== collection) throw blocked();
 		return record;
 	}
+	// A viewer can explicitly request just the authority's authenticated repo.
+	// The credential proves access, not policy privacy or a right to contribute.
 	let writable: boolean | undefined;
-	try {
-		const { policy } = (await published('com.atproto.space.policy', 'self')) as {
-			policy: Record<string, unknown>;
-		};
-		if (
-			policy?.$type !== 'com.atproto.memberspace.policy' ||
-			(policy.publicRead !== undefined && policy.publicRead !== false) ||
-			(policy.publicWrite !== undefined && policy.publicWrite !== false) ||
-			(policy.publishMembers !== undefined && typeof policy.publishMembers !== 'boolean')
-		)
-			throw blocked();
-		if (did === authority) writable = true;
-		else if (policy.publishMembers === true) {
-			const member = await published('com.atproto.memberspace.member', did);
-			if (member.read !== true || (member.write !== undefined && typeof member.write !== 'boolean'))
+	if (row.joined?.authorityOnly) writable = false;
+	else
+		try {
+			const { policy } = (await published('com.atproto.space.policy', 'self')) as {
+				policy: Record<string, unknown>;
+			};
+			if (
+				policy?.$type !== 'com.atproto.memberspace.policy' ||
+				(policy.publicRead !== undefined && policy.publicRead !== false) ||
+				(policy.publicWrite !== undefined && policy.publicWrite !== false) ||
+				(policy.publishMembers !== undefined && typeof policy.publishMembers !== 'boolean')
+			)
 				throw blocked();
-			writable = member.write === true;
+			if (did === authority) writable = true;
+			else if (policy.publishMembers === true) {
+				const member = await published('com.atproto.memberspace.member', did);
+				if (
+					member.read !== true ||
+					(member.write !== undefined && typeof member.write !== 'boolean')
+				)
+					throw blocked();
+				writable = member.write === true;
+			}
+		} catch (error) {
+			if (error instanceof SpacesError && error.code !== 'invalid-snapshot') throw error;
+			throw blocked();
 		}
-	} catch (error) {
-		if (error instanceof SpacesError && error.code !== 'invalid-snapshot') throw error;
-		throw blocked();
-	}
 	async function directory() {
 		return listWriters(async (cursor) => {
 			const response = await request(authority, home.origin, 'listWriters', {
@@ -308,6 +315,7 @@ export async function authorize(
 		},
 		async read(known: readonly Did[]) {
 			const joined = row.joined;
+			if (joined?.authorityOnly) return new Map([[authority, await snapshot(authority)]]);
 			const writers = await directory();
 			if (!writers.has(authority)) throw invalid();
 			const repos = new Map<Did, RepoSnapshot>();

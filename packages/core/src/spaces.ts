@@ -713,8 +713,7 @@ export class Spaces {
 	 * A space's member list. Owner-only and online-only: these call the server directly and
 	 * are not queued. Needs the `manage=update` grant for `put` and `remove`.
 	 *
-	 * Adding a member lets that account read and write the space through its own server.
-	 * For shared reads, see `joinSpace()` (requires a published private policy).
+	 * shareReadOnly grants read access to the whole private Space, without changing policy.
 	 */
 	members(space: string) {
 		const { uri, authority } = this.#resolve(space);
@@ -737,6 +736,18 @@ export class Spaces {
 			list: async (): Promise<Member[]> => {
 				const { remote, controller } = online();
 				return remote.listMembers(uri, controller.signal);
+			},
+			shareReadOnly: async (did: Did): Promise<void> => {
+				const { remote, controller } = online();
+				if (!isDid(did) || did === authority)
+					throw new SpacesError('invalid-record', 'Expected another account DID.');
+				const info = await this.getSpace(uri);
+				if (!info || info.shared || info.state !== 'synced')
+					throw new SpacesError('busy', 'Sync the personal Space before sharing.');
+				await remote.checkPolicy(uri, controller.signal, true);
+				controller.signal.throwIfAborted();
+				await remote.putMembers(uri, [{ did, read: true, write: false }], controller.signal);
+				await restrict([did], 'pause');
 			},
 			put: async (members: readonly Member[]): Promise<void> => {
 				const { remote, controller } = online();
@@ -766,7 +777,7 @@ export class Spaces {
 		};
 	}
 	/** Select a shared Space for this instance. Never changes policy or membership. */
-	async joinSpace(uri: string): Promise<SpaceInfo> {
+	async joinSpace(uri: string, options: { authorityOnly?: boolean } = {}): Promise<SpaceInfo> {
 		this.#assertOpen();
 		if (!uri.startsWith('at:space/') || !this.#collections.length)
 			throw new SpacesError(
@@ -778,7 +789,9 @@ export class Spaces {
 		const ref = this.#resolve(uri);
 		if (ref.authority === this.did && this.#running) await this.#running.catch(() => {});
 		this.#assertOpen();
-		const row = await this.#storage.join(ref, this.#collections);
+		if (options.authorityOnly && ref.authority === this.did)
+			throw new SpacesError('unsafe-space', 'Use the personal Space for your own records.');
+		const row = await this.#storage.join(ref, this.#collections, options.authorityOnly);
 		this.#assertOpen();
 		this.#joined.set(uri, row.joined!.generation);
 		await this.#changed([uri], 'local');
@@ -1813,7 +1826,9 @@ const isLoading = (row: SpaceRow) =>
 	row.remote &&
 	!row.create &&
 	!row.error &&
-	(row.digest === undefined || row.policyCheckedAt === undefined);
+	(row.joined
+		? row.joined.status === 'new'
+		: row.digest === undefined || row.policyCheckedAt === undefined);
 /** Freeze a value and everything in it. */
 function deepFreeze<T>(value: T): T {
 	if (value && typeof value === 'object' && !Object.isFrozen(value)) {

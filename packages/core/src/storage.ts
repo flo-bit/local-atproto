@@ -14,6 +14,7 @@ import {
 } from './types.js';
 
 export interface Joined {
+	authorityOnly?: boolean;
 	generation: string;
 	status: NonNullable<SpaceInfo['shared']>;
 	writable?: boolean;
@@ -215,7 +216,7 @@ async function restrictExisting(identity: Identity, uri: string, action: 'pause'
 			if (action === 'pause') {
 				const tx = db.transaction('spaces', 'readwrite');
 				const row = await tx.store.get(uri);
-				if (row?.joined && visible(row)) {
+				if (row?.joined && !row.joined.authorityOnly && visible(row)) {
 					row.joined.status = 'paused';
 					row.joined.writable = false;
 					await tx.store.put(row);
@@ -341,11 +342,16 @@ export class Storage {
 		}
 	}
 
-	join(ref: SpaceRef, collections: Nsid[]) {
+	join(ref: SpaceRef, collections: Nsid[], authorityOnly = false) {
 		return this.tx(['meta', 'spaces', 'records', 'conflicts', 'drafts'], async (tx) => {
 			const spaces = tx.objectStore('spaces'),
 				row = (await spaces.get(ref.uri)) ?? discovered(ref);
 			if (row.joined && row.joined.status !== 'lost') {
+				if (!!row.joined.authorityOnly !== authorityOnly)
+					throw new SpacesError(
+						'unsafe-space',
+						'Forget the previous selection before switching modes.'
+					);
 				if (String(row.joined.collections) !== String(collections)) {
 					// A changed projection must not reuse unchanged checkpoints. Retire
 					// removed collections without ever sending their outbox under new grants.
@@ -385,7 +391,13 @@ export class Storage {
 			}
 			if (await tx.objectStore('conflicts').index('space').count(ref.uri))
 				throw new SpacesError('busy', 'Resolve personal conflicts before sharing.');
-			row.joined = { generation: crypto.randomUUID(), status: 'new', collections, writers: {} };
+			row.joined = {
+				generation: crypto.randomUUID(),
+				status: 'new',
+				collections,
+				writers: {},
+				...(authorityOnly ? { authorityOnly, writable: false } : {})
+			};
 			delete row.digest;
 			delete row.error;
 			delete row.retryAt;
@@ -572,7 +584,8 @@ export class Storage {
 			const dirty = (await store.index('dirty').getAllKeys(1)).filter(([uri]) => uri === row.uri);
 			let uncertain = false;
 			if (grant) {
-				if (grant.writable !== undefined) row.joined.writable = grant.writable;
+				if (row.joined.authorityOnly) row.joined.writable = false;
+				else if (grant.writable !== undefined) row.joined.writable = grant.writable;
 				else if (row.joined.writable !== false || resume) delete row.joined.writable;
 				if (!unconfirmed.size) delete row.joined.refetch;
 				for (const key of dirty) {
@@ -591,7 +604,7 @@ export class Storage {
 							unconfirmed.has(meta.did) ||
 							['blocked', 'paused'].includes(row.joined.status))));
 			row.joined.status = paused ? 'paused' : 'active';
-			row.policyCheckedAt = Date.now();
+			if (!row.joined.authorityOnly) row.policyCheckedAt = Date.now();
 			active();
 			await tx.objectStore('spaces').put(row);
 			return { copies, paused, joined: row.joined };
@@ -703,7 +716,7 @@ export class Storage {
 					if (op.generation !== space.joined?.generation)
 						throw new SpacesError('closed', 'Stale shared Space.');
 					if (space.joined) {
-						if (space.joined.writable === false)
+						if (space.joined.authorityOnly || space.joined.writable === false)
 							throw new SpacesError('permission-required', 'This Space is read-only.');
 						if (!visible(space))
 							throw new SpacesError('access-unconfirmed', 'Verify shared access first.');

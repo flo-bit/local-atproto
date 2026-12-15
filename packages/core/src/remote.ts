@@ -266,14 +266,27 @@ export function createRemote(auth: SpacesAuth, spaceType: Nsid) {
 		 * the policy and member list as records inside the space, readable by its members) do
 		 * not widen who can read the space, and are accepted.
 		 */
-		async checkPolicy(space: string, signal: AbortSignal): Promise<void> {
+		async checkPolicy(
+			space: string,
+			signal: AbortSignal,
+			requireHiddenMembers = false
+		): Promise<void> {
 			const policy = await getSpace(space, signal);
 			if (policy.$type !== MEMBER_POLICY)
 				throw new SpacesError(
 					'unsafe-space',
 					'This space has another kind of policy than this app uses. It was left untouched.'
 				);
-			if (policy.publicRead === true || policy.publicWrite === true)
+			if (
+				requireHiddenMembers &&
+				policy.publishMembers !== undefined &&
+				policy.publishMembers !== false
+			)
+				throw new SpacesError('unsafe-space', 'This Space does not keep membership private.');
+			if (
+				(policy.publicRead !== undefined && policy.publicRead !== false) ||
+				(policy.publicWrite !== undefined && policy.publicWrite !== false)
+			)
 				throw new SpacesError('unsafe-space', 'This space is public. Nothing was written to it.');
 		},
 		async deleteSpace(space: string, signal: AbortSignal): Promise<boolean> {

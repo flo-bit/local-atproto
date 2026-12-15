@@ -41,10 +41,13 @@ export async function syncJoined(
 	const access = await exchange();
 	const known = Object.keys(row.joined!.writers) as SpacesAuth['did'][];
 	const repos = await access.read(known);
-	for (const did of [row.authority, auth.did, ...known])
+	for (const did of row.joined!.authorityOnly
+		? [row.authority]
+		: [row.authority, auth.did, ...known])
 		if (!repos.has(did)) throw new SpacesError('invalid-snapshot', 'Missing writer repository.');
 	await guard();
 	await install(repos, access);
+	if (row.joined!.authorityOnly) return;
 	for (const record of await storage.pending(uri)) {
 		if (
 			record.author !== storage.identity.did ||
