@@ -101,6 +101,65 @@ async function device(did = BOB, authorityOnly = false) {
 		}
 	};
 }
+it('grants one read membership only after checking a private owner policy', async () => {
+	const data = await openSpaces({ did: ALICE, spaceType: SPACE_TYPE });
+	opened.push(data);
+	await data.createSpace({ key: 'book' });
+	await data.collection(schema).put(space, 'same', note('private'));
+	await data.connect({ did: ALICE, client: pds.client(ALICE) });
+	const members = data.members(space);
+	await expect(members.shareReadOnly(BOB)).rejects.toMatchObject({ code: 'busy' });
+	await data.sync();
+	const original = pds.spaces.get(space)!;
+	const policy = original.policy;
+	for (const unsafe of [
+		{ publicRead: true },
+		{ publicWrite: true },
+		{ publishMembers: true },
+		{ $type: 'other' }
+	]) {
+		original.policy = { ...policy, ...unsafe };
+		await expect(members.shareReadOnly(BOB)).rejects.toMatchObject({ code: 'unsafe-space' });
+	}
+	original.policy = policy;
+	expect(await members.list()).toEqual([]);
+	await members.shareReadOnly(BOB);
+	expect(await members.list()).toEqual([{ did: BOB, read: true, write: false }]);
+	expect(original.policy).toEqual({ $type: 'com.atproto.memberspace.policy' });
+	expect((await data.getSpace(space))?.shared).toBeUndefined();
+});
+it('rejects late authority bytes across forget/rejoin and disconnect', async () => {
+	const owner = await device(ALICE);
+	const ref = await owner.data.blobs.add(new Blob(['image'], { type: 'image/png' }));
+	const { data, sync } = await device(BOB, true);
+	change(ALICE, 'owner');
+	remote.get(key(ALICE, NOTE, 'same'))!.image = ref;
+	const options = { space, author: ALICE };
+	for (const disconnect of [false, true]) {
+		await sync();
+		await data.connect({ did: BOB, client: pds.client(BOB) });
+		let release!: () => void;
+		authorityBlob.mockImplementationOnce(async () => {
+			await new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			return new TextEncoder().encode('image');
+		});
+		const late = data.blobs.get(ref, options);
+		await until(() => !!release);
+		let stopping;
+		if (disconnect) stopping = data.disconnect();
+		else {
+			await data.forgetSpace(space);
+			await data.joinSpace(space, { authorityOnly: true });
+		}
+		release();
+		await expect(late).rejects.toMatchObject({ code: 'disconnected' });
+		await stopping;
+		await sync();
+		expect(await data.blobs.get(ref, { ...options, cachedOnly: true })).toBeUndefined();
+	}
+});
 it('isolates verified authority bytes, including offline reopen, changed references and late denial', async () => {
 	const owner = await device(ALICE);
 	const ref = await owner.data.blobs.add(new Blob(['image'], { type: 'image/png' }));

@@ -36,7 +36,7 @@ Run serially: Cirrus starts one workerd PDS per account. The separate browser ru
 
 `shared.mjs` and `sandbox/shared-browser.mjs` use `shared-device.mjs` to drive the built root API one pass at a time. Two disposable users on **different Cirrus PDSes on one network** complete Chromium consent. The fixture explicitly requests all four collection actions, management for Alice only, and creates a private memberspace publishing policy and grants inside the Space. Both runs use real delegation, credential verification, KEM, MAC-authenticated STAR reads and private writes.
 
-The Node lane uses fake IndexedDB and injects a dropped create reply, unsupported operation listing, a truncated writer archive, a missing policy MAC, a log gap and late responses across erase/rejoin. It checks private repos, empty public listings and both published and hidden grants. On downgrade with hidden members the writer PDS stored a change after explicit resume, but notification returned 403. The owner kept the last confirmed value. Regrant alone did not publish the new head; a later authorized edit restored discovery.
+The Node lane uses fake IndexedDB and injects a dropped create reply, unsupported operation listing, a truncated writer archive, a missing policy MAC, a log gap and late responses across erase/rejoin. It checks private repos, empty public listings and both published and hidden grants. On downgrade with hidden members the writer PDS stored a change after explicit resume, but notification returned 403. Both removal and write downgrade returned an explicit `repoRemoved` and withdrew the projection without deleting the writer's repo. Regrant alone did not publish the new head; a later authorized edit restored discovery.
 
 Measured in one disposable Cirrus run with 1,068 owner records (4,308,927-byte STAR) and a smaller member repo. Counts are HTTP responses and body bytes observed by the fixture, including authorization, not headers, TLS, uploads or server-to-server traffic. The single change and simulated log gap were on the smaller writer. The gap fixture removes operations from a genuine page after counting its bytes.
 
@@ -48,6 +48,8 @@ Measured in one disposable Cirrus run with 1,068 owner records (4,308,927-byte S
 | Gap recovery  |        11 |      5,405 |    1 |               2 |
 
 The browser lane builds the Vite client, checks the shared transport stays lazy and caps aggregate gzip JS at 150,000 bytes. Two Chromium contexts run real OAuth, DPoP and IndexedDB. They converge after offline creates, edits, deletion and recreation. A fresh offline tab reads a pending edit without an OAuth agent (only static assets supplied by the fixture). `404 SpaceNotFound` hides both tabs' copies. Regrant alone sends nothing, explicit `resumePending` sends once. Erase/rejoin, `400 SpaceDeleted` purge and no public POSTs are checked.
+
+The browser also uses separate personal grants, adding only an authority-wildcard read grant for other people's Spaces. A personal page created without policy publication is shared read-only. The recipient is denied before sharing, reads a verified PNG, sees an owner edit and reopens offline in a fresh tab. Removal hides the tab's copy; a new consent after regrant reads the page and image again. No policy update.
 
 Neither run establishes immediate revocation of existing credentials, normal DNS/TLS or production CORS, cold offline startup, or shared sync on reference.
 

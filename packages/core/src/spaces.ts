@@ -640,7 +640,7 @@ export class Spaces {
 			ref.size > MAX_BLOB_BYTES
 		)
 			throw new SpacesError('invalid-record', 'Invalid shared blob reference.');
-		ref = structuredClone(ref);
+		ref = { $type: 'blob', ref: { $link: ref.ref.$link }, size: ref.size, mimeType: ref.mimeType };
 		const cached = await this.#storage.authorityBlob(row, ref, active);
 		active();
 		if (cached) return new Blob([cached], { type: ref.mimeType });
@@ -696,11 +696,17 @@ export class Spaces {
 		if (options.space) {
 			const generation = this.#generation;
 			const { uri, authority } = this.#resolve(options.space);
+			const selection = this.#joined.get(uri);
 			const row = await this.#storage.space(uri);
 			if (authority !== this.did) {
 				if (generation !== this.#generation)
 					throw new SpacesError('disconnected', 'Connection changed.');
-				if (!row?.joined?.authorityOnly || options.author !== authority || !this.#selected(row))
+				if (
+					!row?.joined?.authorityOnly ||
+					row.joined.generation !== selection ||
+					options.author !== authority ||
+					!this.#selected(row)
+				)
 					throw new SpacesError('access-unconfirmed', 'Select the authority and Space first.');
 				return this.#authorityBlob(row, ref, !!options.cachedOnly);
 			}
