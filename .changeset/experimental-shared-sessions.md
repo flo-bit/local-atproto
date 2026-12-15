@@ -1,5 +1,6 @@
 ---
 '@atmo-dev/local-atproto': minor
+'@svelte-atproto/local': minor
 ---
 
-Add experimental shared sessions for bounded private memberspaces. Join by full URI, discover verified authors, read their entries and queue offline appends to the active viewer's own repo. A separate IndexedDB store isolates shared data and invalidates revoked sessions across tabs. The database upgrades to v2; close older builds before upgrading.
+Use the existing collection API, offline queue, subscriptions and sync for explicitly joined small private Spaces. Configure `sharedCollections` and call `joinSpace(fullUri)` per instance. Readers need a published private member-list policy and member writes need a verified published grant. Personal defaults and scopes are unchanged. Close old builds before upgrading to IndexedDB v3.

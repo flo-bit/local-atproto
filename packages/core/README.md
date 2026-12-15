@@ -35,9 +35,8 @@ spaceScopes({ spaceType: 'com.example.notes.page', collections: ['com.example.no
 - Sync lists the account's spaces with their commit digests and fetches only the ones that changed: one request per 100 spaces when nothing changed.
 - Last server write wins per record; the local loser is kept as a conflict copy.
 - Content-addressed blob cache with final CIDs before upload.
-- Owner-only by default. [Experimental shared sessions](https://github.com/flo-bit/local-atproto/blob/main/GUIDE.md#experimental-shared-sessions) use `data.joinSpace(uri, { experimental: true, schema })` and a separate `shared.sync({ session })` for verified multi-author reads and offline appends. Requires a private member-list policy published inside the Space.
-- Shared-only app? Import `openSharedSpace({ did, spaceType, uri, experimental: true, schema })` and `forgetSharedSpace({ did, spaceType, uri })` from `@atmo-dev/local-atproto/shared`. It uses the same cache and verified sync without importing owner sync, STAR or blob transfers. Accepts atcute lexicons 2 and 3 record schemas; call `close()` on account change.
-- `@atmo-dev/local-atproto/testing` exports an in-memory server for owner tests. `@atmo-dev/local-atproto/shared/testing` exports `createSharedFixture` for synthetic `.invalid` viewers only.
+- Personal by default. For [small shared Spaces](https://github.com/flo-bit/local-atproto/blob/main/GUIDE.md#small-shared-spaces), configure `sharedCollections` and call `data.joinSpace(fullUri)` on each open, including as owner. Use the same collection API, subscriptions, conflicts and `data.sync()`. Verified reads require a published private member-list policy. Member writes require published member grants too. Neither is enabled automatically.
+- `@atmo-dev/local-atproto/testing` exports an in-memory server for owner tests.
 
 The core never performs OAuth or persists credentials. Use [`@svelte-atproto/local`](https://www.npmjs.com/package/@svelte-atproto/local) for Svelte stores and the browser sign-in lifecycle.
 
