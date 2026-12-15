@@ -36,7 +36,16 @@ Run serially: Cirrus starts one workerd PDS per account. The separate browser ru
 
 `shared.mjs` and `sandbox/shared-browser.mjs` use `shared-device.mjs` to drive the built root API one pass at a time. Two disposable users on **different Cirrus PDSes on one network** complete Chromium consent. The fixture explicitly requests all four collection actions, management for Alice only, and creates a private memberspace publishing policy and grants inside the Space. Both runs use real delegation, credential verification, KEM, MAC-authenticated STAR reads and private writes.
 
-The Node lane uses fake IndexedDB and injects a dropped create reply, a truncated writer archive, a missing policy MAC and late responses across erase/rejoin. It checks a 100-record STAR archive, both private repos, empty public listings and a real write downgrade. A read credential alone did not prevent a downgraded writer's PDS accepting a change and the authority refusing its notification. The library therefore verifies the member's published write permission before sending.
+The Node lane uses fake IndexedDB and injects a dropped create reply, unsupported operation listing, a truncated writer archive, a missing policy MAC, a log gap and late responses across erase/rejoin. It checks private repos, empty public listings and both published and hidden grants. On downgrade with hidden members the writer PDS stored a change after explicit resume, but notification returned 403. The owner kept the last confirmed value. Regrant alone did not publish the new head; a later authorized edit restored discovery.
+
+Measured in one disposable Cirrus run with 1,068 owner records (4,308,927-byte STAR) and a smaller member repo. Counts are HTTP responses and body bytes observed by the fixture, including authorization, not headers, TLS, uploads or server-to-server traffic. The single change and simulated log gap were on the smaller writer. The gap fixture removes operations from a genuine page after counting its bytes.
+
+| Owner refresh | Responses | Body bytes | STAR | Operation pages |
+| ------------- | --------: | ---------: | ---: | --------------: |
+| Fresh         |        10 |  4,313,426 |    2 |               0 |
+| Unchanged     |         8 |      3,335 |    0 |               1 |
+| One change    |        10 |      4,606 |    0 |               2 |
+| Gap recovery  |        11 |      5,405 |    1 |               2 |
 
 The browser lane builds the Vite client, checks the shared transport stays lazy and caps aggregate gzip JS at 150,000 bytes. Two Chromium contexts run real OAuth, DPoP and IndexedDB. They converge after offline creates, edits, deletion and recreation. A fresh offline tab reads a pending edit without an OAuth agent (only static assets supplied by the fixture). `404 SpaceNotFound` hides both tabs' copies. Regrant alone sends nothing, explicit `resumePending` sends once. Erase/rejoin, `400 SpaceDeleted` purge and no public POSTs are checked.
 

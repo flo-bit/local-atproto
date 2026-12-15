@@ -24,7 +24,7 @@ await notes.list(); // every note in every space, one local read
 ```
 
 - [Guide](./GUIDE.md): the API, sync and conflicts, scopes, what an app must publish, limits.
-- [Small shared Spaces](./GUIDE.md#small-shared-spaces): set `sharedCollections`, then `await data.joinSpace(uri)` on either side. Use the same `notes.list({ space: uri })`, `put`, `delete` and `data.sync()`. Rows include `author`; only your own contributions are editable. A published private policy is required, plus published member grants for member writes.
+- [Small shared Spaces](./GUIDE.md#small-shared-spaces): set `sharedCollections`, then `await data.joinSpace(uri)` on either side. Use the same `notes.list({ space: uri })`, `put`, `delete` and `data.sync()`. Rows include `author`; only your own contributions are editable. A published private policy is required, not a published member list. Check `unconfirmedWriters` for contributions not confirmed by the authority.
 - [`@atmo-dev/local-atproto`](./packages/core/README.md): the framework-neutral core.
 - [`@svelte-atproto/local`](./packages/svelte/README.md): Svelte stores and `@svelte-atproto/oauth` integration.
 - [atmo notes](https://notes.atmo.works): a real app using the core, one space per page.
