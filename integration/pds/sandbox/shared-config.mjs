@@ -8,7 +8,7 @@ export const scope = (owner) =>
 	formatSpacePermissionScope({
 		type: spaceType,
 		collections: [collection],
-		actions: ['read', 'create'],
+		actions: [], // All four record actions, in the provider's canonical form.
 		manage: owner ? ['create', 'update', 'delete'] : []
 	});
 export const metadata = {

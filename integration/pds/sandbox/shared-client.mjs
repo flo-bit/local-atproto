@@ -12,7 +12,7 @@ import {
 	WellKnownHandleResolver
 } from '@atcute/identity-resolver';
 import * as v from '@atcute/lexicons/validations';
-import { openSharedSpace } from '@atmo-dev/local-atproto/shared';
+import { deviceCopy } from '../shared-device.mjs';
 import {
 	createSpace,
 	putSpaceMember,
@@ -61,7 +61,11 @@ window.notebook = {
 			await createSpace(session, {
 				spaceType,
 				skey: crypto.randomUUID(),
-				policy: { $type: 'com.atproto.memberspace.policy', publishPolicy: true }
+				policy: {
+					$type: 'com.atproto.memberspace.policy',
+					publishPolicy: true,
+					publishMembers: true
+				}
 			})
 		).space;
 	},
@@ -73,17 +77,41 @@ window.notebook = {
 		await deleteSpace(session, uri);
 	},
 	async open(uri) {
-		book?.close();
-		book = await openSharedSpace({ did: session.did, spaceType, uri, experimental: true, schema });
+		await book?.data.close();
+		book = await deviceCopy({ session }, spaceType, uri, schema);
 		this.invalidations = 0;
-		book.subscribe(() => this.invalidations++);
+		book.data.subscribe(() => this.invalidations++);
 	},
 	view: () => book.view(),
+	async edit(uri, rkey, text) {
+		if (text === null) await book.notes.delete(uri, rkey);
+		else await book.notes.put(uri, rkey, { text });
+	},
+	async offline(did, uri) {
+		const copy = await deviceCopy(
+			{
+				session: {
+					did,
+					handle() {
+						throw Error('offline');
+					}
+				}
+			},
+			spaceType,
+			uri,
+			schema
+		);
+		try {
+			return await copy.view();
+		} finally {
+			await copy.data.close();
+		}
+	},
 	append: (text) => book.append({ text }),
 	forget: () => book.forget(),
 	async sync(resumePending = false) {
 		try {
-			await book.sync({ session, resumePending });
+			await book.sync(resumePending);
 			return 'ok';
 		} catch (error) {
 			if (!error.code) throw error;

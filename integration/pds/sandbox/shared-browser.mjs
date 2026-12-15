@@ -22,7 +22,8 @@ const assets = new Map();
 let bytes = 0;
 for (const chunk of output) {
 	if (chunk.type !== 'chunk') continue;
-	assert.doesNotMatch(chunk.code, /policyCheckedAt|applySnapshot|pruneBlobs|lastFullAt/);
+	if (chunk.isEntry)
+		assert.doesNotMatch(chunk.code, /authorizeSpaceSync/, 'Shared protocol must stay lazy');
 	bytes += gzipSync(chunk.code, { level: 9 }).length;
 	assets.set('/' + chunk.fileName, { contentType: 'text/javascript', body: chunk.code });
 	if (chunk.isEntry)
@@ -32,7 +33,7 @@ for (const chunk of output) {
 		});
 }
 console.log(`Built shared browser client: ${bytes} gzip bytes including lazy chunks`);
-assert.ok(bytes > 0 && bytes < 60000, 'Unexpected shared client size; check owner-only imports');
+assert.ok(bytes > 0 && bytes < 150000, 'Unexpected unified client size');
 await using net = await createTerrarium();
 using mount = net.mount(new URL(origin).host, async (request) =>
 	request.url === metadata.client_id ? Response.json(metadata) : new Response(null, { status: 404 })
@@ -143,6 +144,25 @@ try {
 	console.log(
 		'ok offline reopen in the loaded shell, four verified entries, empty public listings'
 	);
+	const key = entries.find((e) => e.value.text === 'two').rkey;
+	await bob.context().setOffline(true);
+	await call(bob, 'edit', uri, key, 'edited');
+	// The fixture supplies only static build assets, no session or remote data.
+	const cold = await bob.context().newPage();
+	await cold.goto(origin);
+	assert.equal(await cold.evaluate(() => navigator.onLine), false);
+	const reopened = await call(cold, 'offline', b.did, uri);
+	assert.ok(reopened.entries.some((e) => e.rkey === key && e.value.text === 'edited' && e.pending));
+	await cold.close();
+	await bob.context().setOffline(false);
+	await converge(['one', 'edited', 'three', 'four']);
+	await call(bob, 'edit', uri, key, null);
+	await converge(['one', 'three', 'four']);
+	await call(bob, 'edit', uri, key, 'two');
+	await converge([...texts]);
+	console.log(
+		'ok fresh offline tab without an OAuth agent, edits, verified deletion and recreation'
+	);
 	const tab = await bob.context().newPage();
 	await tab.goto(origin);
 	assert.equal((await call(tab, 'restore', b.did)).did, b.did);
@@ -179,7 +199,7 @@ try {
 	const sent = sends();
 	await quarantine('quarantined');
 	await member(true);
-	await sync(bob, 'access-unconfirmed');
+	await sync(bob, 'permission-required');
 	assert.equal(sends(), sent);
 	await sync(bob, 'ok', true);
 	assert.equal(sends(), sent + 1);

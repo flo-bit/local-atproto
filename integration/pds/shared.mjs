@@ -1,7 +1,7 @@
 // Two disposable Cirrus hosts, the built package, real credential exchanges and verified reads.
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
-import { openSpaces } from '@atmo-dev/local-atproto';
+import { deviceCopy } from './shared-device.mjs';
 import {
 	createSpace,
 	deleteSpace,
@@ -19,7 +19,7 @@ const requests = [];
 let largestPage = 0;
 async function record(url, response) {
 	const { origin, pathname } = new URL(url);
-	if (response.ok && pathname.endsWith('.listRecords'))
+	if (response.ok && pathname.endsWith('.getRepo'))
 		largestPage = Math.max(largestPage, (await response.clone().arrayBuffer()).byteLength);
 	const code = response.ok
 		? 'ok'
@@ -41,13 +41,14 @@ async function device(name) {
 		formatSpacePermissionScope({
 			type: spaceType,
 			collections: [collection],
-			actions: ['read', 'create'],
+			actions: [], // All four record actions, in the provider's canonical form.
 			manage: name === 'alice' ? ['create', 'update', 'delete'] : []
 		})
 	];
 	const { handler } = await consent(net, user, scopes, resources);
 	let dropNextCreate = false,
-		hold;
+		hold,
+		corrupt;
 	const auth = {
 		did,
 		async handle(path, init) {
@@ -68,6 +69,19 @@ async function device(name) {
 			assert.equal(init.cache, 'no-store');
 			assert(!new Headers(init.headers).get('authorization')?.startsWith('Bearer '));
 			const response = await record(url, await net.fetch(new Request(url, init)));
+			if (
+				corrupt &&
+				response.ok &&
+				new URL(url).pathname.endsWith('.getRepo') &&
+				new URL(url).searchParams.get('repo') === corrupt.did
+			) {
+				const headers = new Headers(response.headers);
+				const bytes = await response.arrayBuffer();
+				if (corrupt.mac) headers.delete('signature');
+				const result = new Response(corrupt.mac ? bytes : bytes.slice(0, -20), { headers });
+				corrupt = undefined;
+				return result;
+			}
 			if (hold && response.ok && new URL(url).pathname.endsWith('.' + hold.method)) {
 				const gate = hold;
 				hold = undefined;
@@ -78,16 +92,18 @@ async function device(name) {
 		}
 	};
 	async function open(space) {
-		const data = await openSpaces({ did, spaceType });
-		databases.push(data);
-		const shared = await data.joinSpace(space, { experimental: true, schema });
-		return { data, shared, sync: () => shared.sync(options) };
+		const shared = await deviceCopy(options, spaceType, space, schema);
+		databases.push(shared.data);
+		return { data: shared.data, shared, sync: shared.sync };
 	}
 	return {
 		did,
 		endpoint,
 		auth,
 		open,
+		corrupt(did, mac) {
+			corrupt = { did, mac };
+		},
 		pause(method) {
 			hold = { method, started: Promise.withResolvers(), release: Promise.withResolvers() };
 			return hold;
@@ -106,7 +122,8 @@ try {
 		skey: crypto.randomUUID(),
 		policy: {
 			$type: 'com.atproto.memberspace.policy',
-			publishPolicy: true
+			publishPolicy: true,
+			publishMembers: true
 		}
 	});
 	const grant = () => putSpaceMember(a.auth, space, b.did, { read: true, write: true });
@@ -177,9 +194,20 @@ try {
 		assert.deepEqual((await res.json()).records, []);
 	}
 	console.log('ok separate private repositories and empty public listings');
+	a.corrupt(b.did, false);
+	await assert.rejects(alice.sync(), { code: 'invalid-snapshot' });
+	assert.deepEqual((await alice.shared.view()).entries, all);
+	b.corrupt(a.did, true);
+	await assert.rejects(bob.sync(), { code: 'access-unconfirmed' });
+	assert.deepEqual((await bob.shared.view()).entries, []);
+	await bob.sync();
+	assert.deepEqual((await bob.shared.view()).entries, all);
+	console.log(
+		'ok truncated writer archive retained previous snapshot; missing policy MAC hid the cache'
+	);
 	// Groups can wrap a failed generation guard inside a network error. Exercise the
 	// actual SDK between successful HTTP responses, not just its mocked methods.
-	for (const method of ['authorizeSpaceSync', 'listRecords']) {
+	for (const method of ['authorizeSpaceSync', 'getRepo']) {
 		if (method === 'authorizeSpaceSync') await bob.shared.append(note('obsolete'));
 		const start = requests.length;
 		const gate = b.pause(method);
@@ -192,11 +220,11 @@ try {
 			const second = await b.open(space);
 			await second.shared.forget();
 			bob = await b.open(space);
-			await bob.sync();
 		} finally {
 			gate.release.resolve();
 		}
 		await assert.rejects(late, { code: 'closed' });
+		await bob.sync();
 		assert.deepEqual((await bob.shared.view()).entries, all);
 		assert(
 			!requests
@@ -227,7 +255,7 @@ try {
 	await grant();
 	bob = await b.open(space);
 	await bob.sync();
-	await assert.rejects(otherTab.sync(), { code: 'closed' });
+	await assert.rejects(otherTab.shared.forget(), { code: 'closed' });
 	assert(
 		!requests.slice(before).some((e) => ['createRecord', 'putRecord', 'applyWrites'].includes(e[1]))
 	);
@@ -240,8 +268,8 @@ try {
 	assert(!rejoined.some((e) => e.value.text === 'queued'));
 	console.log('ok removal, quarantine, explicit purge and fresh rejoin without stale sends');
 
-	// Fill Alice's page cheaply in batches, leaving the 100th record for the real
-	// append, create and verified read-back. JSON escapes inflate the page to >9 MB.
+	// Fill Alice's repo in batches, leaving the 100th record for the real
+	// create and verified read-back. The STAR transfer avoids JSON escaping.
 	assert.equal(rejoined.filter((e) => e.author === a.did).length, 3);
 	const escaped = '\u0001'.repeat(16_000);
 	for (let batch = 0; batch < 12; batch++) {
@@ -267,9 +295,19 @@ try {
 	assert.equal(page.filter((e) => e.value.text === escaped).length, 96);
 	assert.equal(page.find((e) => e.rkey === key).value.text, text);
 	assert(page.every((e) => !e.pending && e.cid));
-	assert(largestPage > 9_000_000);
-	console.log(`ok 100 records, ${largestPage} JSON bytes, verified multibyte read-back`);
+	assert(largestPage > 1_500_000);
+	console.log(`ok 100 records, ${largestPage} STAR bytes, verified multibyte read-back`);
 
+	await putSpaceMember(a.auth, space, b.did, { read: true, write: false });
+	await bob.shared.append(note('read only'));
+	await assert.rejects(bob.sync(), { code: 'permission-required' });
+	assert.equal((await bob.shared.view()).status, 'paused');
+	await grant();
+	const sent = requests.length;
+	await assert.rejects(bob.sync(), { code: 'permission-required' });
+	assert(!requests.slice(sent).some((e) => e[1] === 'createRecord'));
+	await bob.sync(true);
+	console.log('ok real read-only downgrade, regrant waits for consent');
 	await bob.shared.append(note('offline before deletion'));
 	await deleteSpace(a.auth, space);
 	await assert.rejects(bob.sync(), { code: 'access-lost' });
