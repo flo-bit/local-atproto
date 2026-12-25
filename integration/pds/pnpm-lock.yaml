@@ -162,6 +162,9 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+overrides:
+  miniflare>ws: 8.23.4
+
 patchedDependencies:
   '@saeris/terrarium@0.15.0': a454e54516c24730b03f5168ce947296a37e05792200456a25b64e2230d137e0
 
@@ -2782,20 +2785,8 @@ packages:
   wrappy@1.0.2:
     resolution: {integrity: sha512-l4Sp/DRseor9wL6EvV2+TuQn63dMkPjZ/sp9XkghTEbV9KlPS1xUsZ3u7/IQO4wxtcFB4bgpQPRcR3QCvezPcQ==}
 
-  ws@8.21.0:
-    resolution: {integrity: sha512-Vsp28b7DRcimFQvrqu2Wek3z1iYxDCWqHYB8Qsnk/S4RfaCQzPGPyBNuVjJV3cd6UiKtUtp6sNM77gWvzcCH+g==}
-    engines: {node: '>=10.0.0'}
-    peerDependencies:
-      bufferutil: ^4.0.1
-      utf-8-validate: '>=5.0.2'
-    peerDependenciesMeta:
-      bufferutil:
-        optional: true
-      utf-8-validate:
-        optional: true
-
-  ws@8.23.1:
-    resolution: {integrity: sha512-1rzWDSN0NOi3tpwgHsQExjWRoKUGtjCkJ2gZRaaRtzhYLboMytOI9pj9PU7yCgY37auqdd4OyLofZDbkeuZmPA==}
+  ws@8.23.4:
+    resolution: {integrity: sha512-fCvBW950sCPQdxt9hnxMvBNfEuoVX+yoX47AfFV1lrNkH2UVa51ek9M44MbNYqJ8yL6akB3JNdzSYGjeDv3DMw==}
     engines: {node: '>=10.0.0'}
     peerDependencies:
       bufferutil: ^4.0.1
@@ -3603,7 +3594,7 @@ snapshots:
 
   '@atproto/ws-client@0.2.4':
     dependencies:
-      ws: 8.23.1
+      ws: 8.23.4
     transitivePeerDependencies:
       - bufferutil
       - utf-8-validate
@@ -3625,7 +3616,7 @@ snapshots:
       http-errors: 2.0.1
       mime-types: 3.0.2
       rate-limiter-flexible: 2.4.2
-      ws: 8.23.1
+      ws: 8.23.4
     transitivePeerDependencies:
       - bufferutil
       - supports-color
@@ -4468,7 +4459,7 @@ snapshots:
       miniflare: 5.20261104.0-beta(@types/node@26.6.11)
       node-forge: 1.4.4
       valibot: 1.5.0(typescript@7.0.2)
-      ws: 8.23.1
+      ws: 8.23.4
     optionalDependencies:
       '@atproto/pds': 0.6.6(supports-color@10.2.2)
       msw: 3.0.5(@types/node@26.6.11)(supports-color@10.2.2)(typescript@7.0.2)(vite@8.4.2(@types/node@26.6.11)(jiti@2.7.0)(yaml@2.9.1))
@@ -5178,7 +5169,7 @@ snapshots:
       sharp: 0.35.5(@types/node@26.6.11)
       undici: 7.30.1
       workerd: 1.20261104.1
-      ws: 8.21.0
+      ws: 8.23.4
       youch: 4.1.0-beta.10
     transitivePeerDependencies:
       - '@types/node'
@@ -5793,9 +5784,7 @@ snapshots:
 
   wrappy@1.0.2: {}
 
-  ws@8.21.0: {}
-
-  ws@8.23.1: {}
+  ws@8.23.4: {}
 
   y18n@5.0.8: {}
 

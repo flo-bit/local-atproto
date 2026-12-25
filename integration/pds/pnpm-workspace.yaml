@@ -6,6 +6,9 @@ allowBuilds:
   better-sqlite3: true
   protobufjs: false
   workerd: false
+# miniflare pins ws exactly. Drop this once its own pin is 8.23.4 or later.
+overrides:
+  'miniflare>ws': 8.23.4
 patchedDependencies:
   '@saeris/terrarium@0.15.0': patches/@saeris__terrarium@0.15.0.patch
 minimumReleaseAgeExclude:
